@@ -1,7 +1,7 @@
 //! RustySec CLI (Phase 4): agent chat with policy-gated typed tools,
 //! instruction-file context, skills engine, enforced token budgets
 //! (exit 4), persistent tool cache, evidence slices, usage depth, and
-//! a hidden mock benchmark. scan/session are planned-phase stubs.
+//! a hidden mock benchmark, Phase 5 external adapters + guided scan. session is a Phase 6 stub.
 //! No raw shell path exists here; tools run only through the policy gate.
 
 mod benchmark;
@@ -27,11 +27,12 @@ use rustysec_token::{
 };
 use rustysec_tools::cache::{CacheSettings, CacheStoreEntry, CachedEnvelope, ToolCache};
 use rustysec_tools::evidence::{EvidenceBlob, EvidenceProvider};
+use rustysec_tools::external::ExternalSettings;
 use rustysec_tools::policy::{
     ApprovalDecision, ApprovalHandler, ApprovalRecord, ApprovalRequest, AuditRecord, AuditSink,
     EvidenceSink, ExecutionRecord, GateConfig,
 };
-use rustysec_tools::registry::phase2_registry;
+use rustysec_tools::registry::phase5_registry;
 use rustysec_tools::scope::{NetworkScope, canonicalize_roots};
 use rustysec_tools::{PolicyGate, sha256_hex};
 use std::collections::BTreeMap;
@@ -57,13 +58,14 @@ struct ChatOptions {
     trust_project_skills: bool,
     allow_missing_tools: bool,
     forced_references: Vec<String>,
+    pinned_tools: Vec<String>,
 }
 
 #[derive(Parser, Debug)]
 #[command(
     name = "rustysec",
     version,
-    about = "RustySec — CLI-first, token-efficient AI cybersecurity agent (Phase 4: agent chat, skills, audit, budgets, cache, config, usage)",
+    about = "RustySec — CLI-first, token-efficient AI cybersecurity agent (Phase 5: external tool adapters, scan, skills, audit, budgets, cache)",
     long_about = "RustySec Phase 4 provides a bounded agent loop with policy-gated typed tools \
 (read-only filesystem tools and Git read-only shell templates), instruction-file context \
 (instructions/*.md), a skills engine that discovers/validates/routes your existing SKILL.md \
@@ -71,7 +73,7 @@ skills (no catalog is shipped), enforced token budgets with soft warnings and ha
 budgeted context assembly with deterministic compression, a persistent tool-output cache \
 with age disclosure, evidence-slice retrieval, approval prompts, scope enforcement, a basic \
 guided audit command, configuration management, and token/cost usage reporting by phase/task \
-with cache and estimator statistics. scan/session are planned for later phases and exit 2.\n\n\
+with cache and estimator statistics. session is planned for Phase 6 and exits 2. Phase 5 adds external adapters (gitleaks, semgrep, subfinder, httpx, nuclei; user-installed only), a guided scan command, and tools list|doctor.\n\n\
 Exit codes: 0 success · 1 general error · 2 usage/config error (incl. stubs) · \
 3 policy/scope block · 4 budget/context hard stop · 5 provider error · \
 6 tool/no-progress/limit · 130 user interrupt.\n\n\
@@ -171,10 +173,33 @@ enum Command {
         #[arg(long)]
         since: Option<String>,
     },
-    /// Planned: Phase 5 external-tool scanning (not implemented yet)
+    /// Guided external-tool scan of an in-scope target (requires --scope)
     Scan {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
+        /// Target domain/host/URL (must be in the scope file)
+        target: String,
+        /// Pin a scanner step (repeatable): subfinder_enum|httpx_probe|nuclei_scan
+        #[arg(long = "tool")]
+        tools: Vec<String>,
+        /// Pre-approve a risk class for this run (repeatable)
+        #[arg(long = "approve-class")]
+        approve_class: Vec<String>,
+        #[arg(long = "skill")]
+        skills: Vec<String>,
+        #[arg(long = "no-skills")]
+        no_skills: bool,
+        #[arg(long = "skills-dir")]
+        skills_dirs: Vec<PathBuf>,
+        #[arg(long = "trust-project-skills")]
+        trust_project_skills: bool,
+        #[arg(long = "allow-missing-tools")]
+        allow_missing_tools: bool,
+        #[arg(long = "reference")]
+        references: Vec<String>,
+    },
+    /// External tool adapters: list/doctor (offline, no API key needed)
+    Tools {
+        #[command(subcommand)]
+        action: ToolsAction,
     },
     /// Basic guided read-only audit of a local path
     Audit {
@@ -210,6 +235,9 @@ enum Command {
         /// Force a reference slice: <skill>:<file> (repeatable, debugging)
         #[arg(long = "reference")]
         references: Vec<String>,
+        /// Pin a local scanner step (repeatable): gitleaks_scan|semgrep_scan
+        #[arg(long = "tool")]
+        tools: Vec<String>,
     },
     /// Skills engine: list/show/validate/lint/explain (offline)
     Skills {
@@ -299,6 +327,14 @@ enum SkillsAction {
         #[arg(long = "trust-project-skills")]
         trust_project_skills: bool,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum ToolsAction {
+    /// List adapters with risk class and availability
+    List,
+    /// Version probes, paths, and install hints (offline)
+    Doctor,
 }
 
 #[derive(Subcommand, Debug)]
@@ -419,7 +455,40 @@ fn run(cli: &Cli) -> CliResult<u8> {
             runs,
             out,
         }) => benchmark_command(cli, *mock, *live, *runs, out.as_deref()),
-        Some(Command::Scan { .. }) => stub("scan", "Phase 5"),
+        Some(Command::Scan {
+            target,
+            tools,
+            approve_class,
+            skills,
+            no_skills,
+            skills_dirs,
+            trust_project_skills,
+            allow_missing_tools,
+            references,
+        }) => scan_command(
+            cli,
+            target,
+            tools,
+            &ChatOptions {
+                no_tools: false,
+                roots: Vec::new(),
+                approve_class: approve_class.clone(),
+                audit_path: None,
+                mode_override: if cli.mode.is_none() {
+                    Some(Mode::BugBounty)
+                } else {
+                    None
+                },
+                pinned_skills: skills.clone(),
+                no_skills: *no_skills,
+                skills_dirs: skills_dirs.clone(),
+                trust_project_skills: *trust_project_skills,
+                allow_missing_tools: *allow_missing_tools,
+                forced_references: references.clone(),
+                pinned_tools: tools.clone(),
+            },
+        ),
+        Some(Command::Tools { action }) => tools_command(cli, action),
         Some(Command::Skills { action }) => skills_command(cli, action),
         Some(Command::Session { .. }) => stub("session", "Phase 6"),
         Some(Command::Config { action }) => config_command(cli, action),
@@ -450,6 +519,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
                 trust_project_skills: *trust_project_skills,
                 allow_missing_tools: *allow_missing_tools,
                 forced_references: references.clone(),
+                pinned_tools: Vec::new(),
             },
         ),
         Some(Command::Audit {
@@ -464,8 +534,20 @@ fn run(cli: &Cli) -> CliResult<u8> {
             trust_project_skills,
             allow_missing_tools,
             references,
+            tools,
         }) => {
-            let words: Vec<String> = prompt
+            let audit_prompt = if tools.is_empty() {
+                prompt.clone()
+            } else {
+                Some(format!(
+                    "{} Use these pinned local scanner tools where available: {}.",
+                    prompt
+                        .clone()
+                        .unwrap_or_else(|| DEFAULT_AUDIT_PROMPT.to_string()),
+                    tools.join(", ")
+                ))
+            };
+            let words: Vec<String> = audit_prompt
                 .clone()
                 .unwrap_or_else(|| DEFAULT_AUDIT_PROMPT.to_string())
                 .split_whitespace()
@@ -490,6 +572,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
                     trust_project_skills: *trust_project_skills,
                     allow_missing_tools: *allow_missing_tools,
                     forced_references: references.clone(),
+                    pinned_tools: tools.clone(),
                 },
             )
         }
@@ -499,7 +582,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
 
 fn stub(name: &str, phase: &str) -> CliResult<u8> {
     eprintln!(
-        "rustysec {name}: not implemented yet (planned: {phase}). Phase 4 provides chat, skills, audit, config, and usage."
+        "rustysec {name}: not implemented yet (planned: {phase}). Phase 5 provides chat, scan, tools, skills, audit, config, and usage."
     );
     Ok(2)
 }
@@ -726,12 +809,229 @@ fn benchmark_command(
 
 // ---------------------------------------------------------------- skills ---
 
-fn available_tool_names() -> std::collections::HashSet<String> {
-    phase2_registry()
-        .names()
+/// Operator external-adapter settings from `[tools]` config (Phase 5).
+fn external_settings_from_config(cfg: &rustysec_core::Config) -> ExternalSettings {
+    let mut settings = ExternalSettings {
+        disabled: cfg.tools.disabled_tools.clone(),
+        semgrep_registry_opt_in: cfg.tools.semgrep_registry_opt_in,
+        rate_per_second: cfg.tools.external_rate_per_second,
+        ..ExternalSettings::default()
+    };
+    for (tool, path) in [
+        ("gitleaks_scan", &cfg.tools.gitleaks_path),
+        ("semgrep_scan", &cfg.tools.semgrep_path),
+        ("subfinder_enum", &cfg.tools.subfinder_path),
+        ("httpx_probe", &cfg.tools.httpx_path),
+        ("nuclei_scan", &cfg.tools.nuclei_path),
+    ] {
+        if let Some(path) = path {
+            settings
+                .binary_paths
+                .insert(tool.to_string(), config_load::expand_home(path));
+        }
+    }
+    settings.gitleaks_config = cfg
+        .tools
+        .gitleaks_config
+        .as_ref()
+        .map(|p| config_load::expand_home(p));
+    settings.semgrep_rules_dir = cfg
+        .tools
+        .semgrep_rules_dir
+        .as_ref()
+        .map(|p| config_load::expand_home(p));
+    settings.nuclei_templates_dir = cfg
+        .tools
+        .nuclei_templates_dir
+        .as_ref()
+        .map(|p| config_load::expand_home(p));
+    settings.nuclei_custom_templates_dir = cfg
+        .tools
+        .nuclei_custom_templates_dir
+        .as_ref()
+        .map(|p| config_load::expand_home(p));
+    settings.subfinder_provider_config = cfg
+        .tools
+        .subfinder_provider_config
+        .as_ref()
+        .map(|p| config_load::expand_home(p));
+    settings
+}
+
+fn available_tool_names(cfg: &rustysec_core::Config) -> std::collections::HashSet<String> {
+    let settings = external_settings_from_config(cfg);
+    let mut names: std::collections::HashSet<String> = phase5_registry(&settings)
+        .available_names()
         .iter()
         .map(|s| s.to_string())
-        .collect()
+        .collect();
+    // Skills may name the binary (e.g. `subfinder`) instead of the
+    // adapter tool (`subfinder_enum`); both flip with detection.
+    for d in rustysec_tools::external::descriptors(&settings) {
+        if d.availability.is_available() {
+            names.insert(d.binary.to_string());
+        }
+    }
+    names
+}
+
+/// `tools list|doctor` (offline): adapter availability from binary
+/// detection + version probes. Missing tools print install hints;
+/// nothing is ever auto-installed (SEC-12).
+fn tools_command(cli: &Cli, action: &ToolsAction) -> CliResult<u8> {
+    let loaded = load_config(cli)?;
+    require_valid(&loaded)?;
+    let settings = external_settings_from_config(&loaded.config);
+    let descriptors = rustysec_tools::external::descriptors(&settings);
+    if cli.json {
+        let items: Vec<serde_json::Value> = descriptors
+            .iter()
+            .map(|d| {
+                serde_json::json!({
+                    "tool": d.tool,
+                    "binary": d.binary,
+                    "risk_class": d.risk_class.as_str(),
+                    "cache_class": d.cache_class,
+                    "availability": d.availability.label(),
+                    "available": d.availability.is_available(),
+                    "install_hint": d.install_hint,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({"tools": items})).unwrap()
+        );
+        return Ok(0);
+    }
+    for d in &descriptors {
+        println!(
+            "{:<16} binary={:<10} risk={:<16} cache={:<16} {}",
+            d.tool,
+            d.binary,
+            d.risk_class.as_str(),
+            d.cache_class,
+            d.availability.label()
+        );
+        if matches!(action, ToolsAction::Doctor) && !d.availability.is_available() {
+            println!("                 hint: {}", d.install_hint);
+        }
+    }
+    if matches!(action, ToolsAction::Doctor) {
+        println!(
+            "rate cap: {} req/s injected (scope may lower); nuclei templates: {}; semgrep rules: {}",
+            settings.rate_per_second,
+            settings
+                .nuclei_templates_dir
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "user default dir".into()),
+            settings
+                .semgrep_rules_dir
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| {
+                    if settings.semgrep_registry_opt_in {
+                        "registry opt-in (p/default)".into()
+                    } else {
+                        "not configured".into()
+                    }
+                })
+        );
+    }
+    Ok(0)
+}
+
+/// Guided scan (Phase 5, §9): scope required before any model call
+/// (exit 3), pinned missing tools exit 6, then the agent pipeline
+/// subfinder -> httpx -> nuclei with Rust-generated target lists.
+fn scan_command(cli: &Cli, target: &str, tools: &[String], options: &ChatOptions) -> CliResult<u8> {
+    let loaded = load_config(cli)?;
+    require_valid(&loaded)?;
+    let cfg = &loaded.config;
+    let scope_path = cli
+        .scope
+        .clone()
+        .or_else(|| {
+            cfg.scope
+                .scope_file
+                .as_ref()
+                .map(|p| config_load::expand_home(p))
+        })
+        .or_else(|| {
+            cfg.security
+                .default_scope_path
+                .as_ref()
+                .map(|p| config_load::expand_home(p))
+        });
+    let Some(scope_path) = scope_path else {
+        return Err(CliError::new(
+            3,
+            "scan requires a network scope file (--scope scope.toml); network-active work without a declared scope is blocked. Scope is enforcement, not legal permission — only scan targets you are authorized to test.",
+        ));
+    };
+    let scope_text = std::fs::read_to_string(&scope_path).map_err(|e| {
+        CliError::new(
+            2,
+            format!("cannot read scope file {}: {e}", scope_path.display()),
+        )
+    })?;
+    let scope = NetworkScope::parse(&scope_text).map_err(|e| {
+        CliError::new(
+            2,
+            format!("invalid scope file {}: {e}", scope_path.display()),
+        )
+    })?;
+    if !scope.verdict(target).allowed() && !scope.domain_query_verdict(target).allowed() {
+        return Err(CliError::new(
+            3,
+            format!(
+                "scan target {target} is not in the configured scope allowlist (or is excluded)"
+            ),
+        ));
+    }
+    let settings = external_settings_from_config(cfg);
+    let descriptors = rustysec_tools::external::descriptors(&settings);
+    for tool in tools {
+        match descriptors.iter().find(|d| d.tool == tool) {
+            None => {
+                return Err(CliError::new(
+                    2,
+                    format!(
+                        "unknown scanner tool '{tool}' (subfinder_enum|httpx_probe|nuclei_scan)"
+                    ),
+                ));
+            }
+            Some(d) if !d.availability.is_available() => {
+                return Err(CliError::new(
+                    6,
+                    format!(
+                        "pinned tool {tool} is {} — {}",
+                        d.availability.label(),
+                        d.install_hint
+                    ),
+                ));
+            }
+            _ => {}
+        }
+    }
+    let steps = if tools.is_empty() {
+        "subfinder_enum, then httpx_probe on in-scope hosts, then nuclei_scan (default profile)"
+            .to_string()
+    } else {
+        tools.join(", then ")
+    };
+    if !cli.quiet {
+        eprintln!(
+            "rustysec: scan plan for {target}: {steps}; rate cap {} req/s; approvals per autonomy; target lists are generated from scope",
+            settings.rate_per_second
+        );
+    }
+    let prompt = format!(
+        "Scan the in-scope target {target} using only these scanner steps in order: {steps}.          Hand off only in-scope results between steps, cite evidence IDs, summarize findings by severity,          and never widen scope or follow redirects to out-of-scope hosts."
+    );
+    let words: Vec<String> = prompt.split_whitespace().map(|w| w.to_string()).collect();
+    chat_command(cli, &words, options)
 }
 
 /// Discovery roots in precedence order (D3-2): --skills-dir flags →
@@ -796,7 +1096,8 @@ fn scan_skills(
     trust_project_flag: bool,
 ) -> CliResult<rustysec_skills::SkillIndex> {
     let roots = skill_roots(loaded, flag_dirs, trust_project_flag);
-    rustysec_skills::scan_roots(&roots, &available_tool_names()).map_err(|e| CliError::new(2, e))
+    rustysec_skills::scan_roots(&roots, &available_tool_names(&loaded.config))
+        .map_err(|e| CliError::new(2, e))
 }
 
 /// Resolve + load instructions/*.md. Explicitly configured dir must exist;
@@ -2336,6 +2637,30 @@ fn chat_command(cli: &Cli, prompt_words: &[String], options: &ChatOptions) -> Cl
         }
     }
 
+    // Pinned scanner tools must exist (exit 6, never silently skip).
+    if !options.pinned_tools.is_empty() {
+        let settings = external_settings_from_config(cfg);
+        let descriptors = rustysec_tools::external::descriptors(&settings);
+        for tool in &options.pinned_tools {
+            match descriptors.iter().find(|d| d.tool == tool) {
+                None => {
+                    return Err(CliError::new(2, format!("unknown scanner tool '{tool}'")));
+                }
+                Some(d) if !d.availability.is_available() => {
+                    return Err(CliError::new(
+                        6,
+                        format!(
+                            "pinned tool {tool} is {} — {}",
+                            d.availability.label(),
+                            d.install_hint
+                        ),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+
     // API key: environment only, checked before any network call.
     let key_env = cfg.provider.api_key_env.clone();
     let api_key = match std::env::var(&key_env) {
@@ -2445,7 +2770,7 @@ fn chat_command(cli: &Cli, prompt_words: &[String], options: &ChatOptions) -> Cl
 
     let gate = if tools_enabled {
         let mut gate = PolicyGate::new(
-            phase2_registry(),
+            phase5_registry(&external_settings_from_config(cfg)),
             GateConfig {
                 mode,
                 autonomy,

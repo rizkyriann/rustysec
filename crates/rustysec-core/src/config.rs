@@ -587,11 +587,7 @@ impl Config {
         for name in &self.tools.disabled_tools {
             if !matches!(
                 name.as_str(),
-                "gitleaks_scan"
-                    | "semgrep_scan"
-                    | "subfinder_enum"
-                    | "httpx_probe"
-                    | "nuclei_scan"
+                "gitleaks_scan" | "semgrep_scan" | "subfinder_enum" | "httpx_probe" | "nuclei_scan"
             ) {
                 errors.push(format!(
                     "tools.disabled_tools entry '{name}' is not a known external adapter"

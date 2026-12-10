@@ -714,25 +714,23 @@ impl PolicyGate {
                     }
                 }
             }
-            ScopeCheck::NetworkMulti(targets) => {
-                match self.network_verdict(risk, targets, false) {
-                    Ok(verdict) => (verdict, Vec::new()),
-                    Err((verdict, summary)) => {
-                        return self.finish_blocked(
-                            &execution_id,
-                            tool_name,
-                            risk,
-                            &args_redacted,
-                            prepared.target.clone(),
-                            verdict,
-                            ErrorCode::Scope,
-                            summary,
-                            None,
-                            false,
-                        );
-                    }
+            ScopeCheck::NetworkMulti(targets) => match self.network_verdict(risk, targets, false) {
+                Ok(verdict) => (verdict, Vec::new()),
+                Err((verdict, summary)) => {
+                    return self.finish_blocked(
+                        &execution_id,
+                        tool_name,
+                        risk,
+                        &args_redacted,
+                        prepared.target.clone(),
+                        verdict,
+                        ErrorCode::Scope,
+                        summary,
+                        None,
+                        false,
+                    );
                 }
-            }
+            },
             ScopeCheck::NetworkDomain(domain) => {
                 match self.network_verdict(risk, std::slice::from_ref(domain), true) {
                     Ok(verdict) => (verdict, Vec::new()),
@@ -1217,8 +1215,8 @@ mod tests {
                     ScopeCheck::None
                 },
                 cache_extra: Vec::new(),
-            revalidate: false,
-        execute: Box::new(|_ctx: &ToolContext, _| {
+                revalidate: false,
+                execute: Box::new(|_ctx: &ToolContext, _| {
                     ToolOutcome::ok(
                         "dummy ok",
                         serde_json::json!({}),

@@ -134,9 +134,10 @@ routing = "auto" # auto | deterministic (auto allows capped cheap-model fallback
 reference_cap_tokens = 600
 
 # ---------------------------------------------------------------------------
-# Tool execution (live in Phase 2. PRD §14). Typed calls only; no raw LLM
-# shell exists. Phase 2 ships five read-only filesystem tools plus Git
-# read-only shell templates (git_status/git_diff/git_log).
+# Tool execution (live in Phase 2, adapters Phase 5. PRD §14). Typed
+# calls only; no raw LLM shell exists. Five read-only filesystem tools,
+# Git read-only shell templates, and five external adapters (gitleaks,
+# semgrep, subfinder, httpx, nuclei) over user-installed binaries.
 # Permissions below set the default approval behavior per risk class in
 # Assisted mode: auto | approval | deny. Manual mode approves everything;
 # Autonomous may auto-run pre-approved classes but intrusive/shell-template
@@ -151,9 +152,25 @@ rate_limit_per_target_per_minute = 60
 rate_limit_global_per_minute = 240
 max_output_capture_mb = 16 # raw capture cap per execution; truncation is disclosed in the envelope
 
+# Phase 5 adapters: binaries are user-installed only (never downloaded).
+# Paths below are operator config; the model can never set them.
+# gitleaks_path = "/usr/local/bin/gitleaks"
+# semgrep_path = "/usr/local/bin/semgrep"
+# subfinder_path = "/usr/local/bin/subfinder"
+# httpx_path = "/usr/local/bin/httpx"
+# nuclei_path = "/usr/local/bin/nuclei"
+# gitleaks_config = "~/.config/rustysec/gitleaks.toml" # trusted config only
+# semgrep_rules_dir = "~/.config/rustysec/semgrep-rules" # local rules (default)
+semgrep_registry_opt_in = false # registry packs need explicit opt-in (network + licensing)
+# nuclei_templates_dir = "~/nuclei-templates" # user-installed templates
+# nuclei_custom_templates_dir = "~/my-nuclei-templates" # intrusive profile
+# subfinder_provider_config = "~/.config/subfinder/provider-config.yaml"
+external_rate_per_second = 10 # injected cap; scope file may only lower it
+disabled_tools = [] # e.g. ["nuclei_scan"]
+
 [tools.permissions]
 read-only = "auto"
-network-passive = "auto"
+network-passive = "approval"
 network-active = "approval"
 intrusive = "approval"
 filesystem-write = "approval"

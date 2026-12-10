@@ -143,7 +143,16 @@ pub fn plan_for_call(
     resolved_paths: &[PathBuf],
     roots: &[PathBuf],
 ) -> Option<CachePlan> {
-    plan_for_call_extra(settings, tool, args, target, scope_hash, resolved_paths, roots, &[])
+    plan_for_call_extra(
+        settings,
+        tool,
+        args,
+        target,
+        scope_hash,
+        resolved_paths,
+        roots,
+        &[],
+    )
 }
 
 /// Phase 5 variant carrying tool-version / template / rules hashes.

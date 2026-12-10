@@ -192,7 +192,7 @@ impl Tool for EvidenceSlice {
             scope_check: ScopeCheck::None,
             cache_extra: Vec::new(),
             revalidate: false,
-        execute: Box::new(move |ctx, _resolved| {
+            execute: Box::new(move |ctx, _resolved| {
                 let Some(provider) = &ctx.evidence else {
                     return ToolOutcome::error(
                         ErrorCode::ToolFailed,

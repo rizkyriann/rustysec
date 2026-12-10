@@ -42,7 +42,15 @@ Targets (PRD §24.3, hypotheses): ≥40% fewer input tokens and ≥30% fewer API
 - All tasks: input -70.6%, calls -33.3% → input target met in mock, call target met in mock.
 - Multi-step B3+B5: input -64.2%, calls -22.2% → targets NOT both met in mock.
 
-These are mock-measured context/call numbers under the script assumptions below. They are not a live claim. The 2026-12-10 live Groq run did not prove the hypothesis (see docs/decisions/0005-live-test-fixes.md); live re-test with a fresh key via environment is the authoritative measurement.
+These are mock-measured context/call numbers under the script assumptions below. They are not a live claim; the live Groq run (fresh key via environment) is the authoritative measurement and has not been run yet.
+
+## Phase 5 scanner envelopes (mock)
+
+| Tool | Records | Raw est. tokens | Envelope est. tokens | Cap | Within cap |
+|---|---:|---:|---:|---:|---|
+| subfinder_enum | 1000 | 11223 | 512 | 1000 | true |
+| httpx_probe | 1000 | 28668 | 1076 | 1200 | true |
+| nuclei_scan | 100 | 3440 | 1465 | 1500 | true |
 
 ## Script assumptions
 
@@ -56,4 +64,5 @@ These are mock-measured context/call numbers under the script assumptions below.
 - Baseline still redacts secrets and enforces scope/approvals (plan §12.2); raw output is unfiltered-but-redacted and safety-capped, biasing baseline cheaper.
 - B3 fourth step is fs_hash instead of git history: the committed fixture is not a git repository and the harness does not spawn git.
 - Mock numbers measure context size and scripted call count only; live provider numbers require the gated live procedure.
+- Phase 5 scanner envelopes measured over generated fixture records (1000 hosts, 100 findings); raw baseline is unfiltered JSONL size, mock only.
 

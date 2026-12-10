@@ -45,12 +45,84 @@ fn help_documents_exit_codes_and_stubs() {
 #[test]
 fn stub_commands_exit_2() {
     let dir = tempfile::tempdir().unwrap();
-    for (cmd, phase) in [("scan", "Phase 5"), ("session", "Phase 6")] {
-        let out = run(dir.path(), &[cmd, "--whatever", "x"], &[]);
-        assert_eq!(out.status.code(), Some(2), "{cmd}");
-        assert!(stderr(&out).contains(phase), "{cmd}: {}", stderr(&out));
-        assert!(stderr(&out).contains("not implemented yet"));
+    let out = run(dir.path(), &["session", "--whatever", "x"], &[]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("Phase 6"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("not implemented yet"));
+}
+
+#[test]
+fn phase5_tools_and_scan_exit_codes() {
+    let dir = tempfile::tempdir().unwrap();
+    // tools list/doctor offline, graceful when binaries are missing.
+    for args in [
+        vec!["tools", "list"],
+        vec!["tools", "doctor"],
+        vec!["--json", "tools", "list"],
+    ] {
+        let out = run(dir.path(), &args, &[]);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {}", stderr(&out));
+        let text = stdout(&out);
+        for tool in [
+            "gitleaks_scan",
+            "semgrep_scan",
+            "subfinder_enum",
+            "httpx_probe",
+            "nuclei_scan",
+        ] {
+            assert!(text.contains(tool), "{args:?} missing {tool}: {text}");
+        }
     }
+    // scan without scope: exit 3 before any model/key check.
+    let out = run(dir.path(), &["scan", "example.com"], &[]);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert!(stderr(&out).contains("scope"), "{}", stderr(&out));
+    // scan out-of-scope target: exit 3.
+    let scope = dir.path().join("scope.toml");
+    std::fs::write(
+        &scope,
+        "allowlist=[\"example.com\",\"*.example.com\"]\nexclusions=[\"admin.example.com\"]\n",
+    )
+    .unwrap();
+    let scope_arg = scope.to_string_lossy().to_string();
+    let out = run(
+        dir.path(),
+        &["--scope", &scope_arg, "scan", "evil.com"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    // Pinned disabled tool: exit 6 with hint, never silently skipped.
+    let config = dir.path().join("config.toml");
+    std::fs::write(&config, "[tools]\ndisabled_tools=[\"httpx_probe\"]\n").unwrap();
+    let config_arg = config.to_string_lossy().to_string();
+    let out = run(
+        dir.path(),
+        &[
+            "--config",
+            &config_arg,
+            "--scope",
+            &scope_arg,
+            "scan",
+            "example.com",
+            "--tool",
+            "httpx_probe",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(6), "{}", stderr(&out));
+    assert!(stderr(&out).contains("httpx_probe"), "{}", stderr(&out));
+    // In-scope scan without key: clean key error after plan print.
+    let out = run(
+        dir.path(),
+        &["--scope", &scope_arg, "scan", "example.com"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("RUSTYSEC_API_KEY"),
+        "{}",
+        stderr(&out)
+    );
 }
 
 #[test]
@@ -891,5 +963,74 @@ fn instructions_relative_to_config_file_from_foreign_cwd() {
         !stderr(&out).contains("instructions directory not found"),
         "{}",
         stderr(&out)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn mock_e2e_scan_pipeline_with_fake_httpx() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    // Fake httpx: version probe + fixture JSONL, records argv.
+    let fake = dir.path().join("httpx");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then echo \"httpx version 1.6.0\"; exit 0; fi\necho '{\"url\":\"https://www.example.com\",\"host\":\"www.example.com\",\"status_code\":200,\"title\":\"Example\",\"tech\":[\"nginx\"]}'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let scope = dir.path().join("scope.toml");
+    std::fs::write(
+        &scope,
+        "allowlist=[\"example.com\",\"*.example.com\"]\nexclusions=[\"admin.example.com\"]\n",
+    )
+    .unwrap();
+    let (url, captured) = mock_provider(vec![
+        sse_tool_call(
+            "call_1",
+            "httpx_probe",
+            "{\"targets\":[\"www.example.com\"]}",
+        ),
+        sse_final("Scan done: www.example.com alive (200, nginx), evidence cited."),
+    ]);
+    let cfg = dir.path().join("config.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[provider]\nbase_url = \"{url}\"\n[models]\ncheap=\"mock-cheap\"\nstandard=\"mock-standard\"\nstrong=\"mock-strong\"\n[agent]\nmode=\"bug-bounty\"\nautonomy=\"assisted\"\n[tools]\nhttpx_path=\"{}\"\n",
+            fake.display()
+        ),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_rustysec"))
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--scope",
+            scope.to_str().unwrap(),
+            "scan",
+            "example.com",
+            "--tool",
+            "httpx_probe",
+            "--approve-class",
+            "network-active",
+        ])
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path().join(".config"))
+        .env("XDG_DATA_HOME", dir.path().join(".local/share"))
+        .env("RUSTYSEC_API_KEY", "synthetic-key-0000")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("Scan done"), "{}", stdout(&out));
+    let requests = captured.lock().unwrap().join("\n");
+    assert!(
+        requests.contains("httpx_probe"),
+        "tool advertised: {requests}"
+    );
+    assert!(
+        requests.contains("www.example.com"),
+        "envelope reached model"
     );
 }

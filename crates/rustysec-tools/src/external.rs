@@ -178,7 +178,9 @@ pub fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
             let token = &text[start..i];
             let parts: Vec<&str> = token.split('.').collect();
             if parts.len() >= 2
-                && parts.iter().all(|p| !p.is_empty() && p.parse::<u64>().is_ok())
+                && parts
+                    .iter()
+                    .all(|p| !p.is_empty() && p.parse::<u64>().is_ok())
             {
                 let get = |idx: usize| parts.get(idx).and_then(|p| p.parse().ok()).unwrap_or(0);
                 return Some((get(0), get(1), get(2)));
@@ -780,7 +782,10 @@ pub fn parse_gitleaks(bytes: &[u8], suppressions: Vec<String>) -> Result<ToolOut
     for record in &records {
         let rule = clean_field(record.get("RuleID"), 120);
         let file = clean_field(record.get("File"), 300);
-        let line = record.get("StartLine").and_then(|v| v.as_u64()).unwrap_or(0);
+        let line = record
+            .get("StartLine")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
         let fingerprint = clean_field(record.get("Fingerprint"), 200);
         let key = format!("{rule}|{file}|{line}|{fingerprint}");
         if !seen.insert(key) {
@@ -1028,8 +1033,8 @@ fn run_semgrep(
 /// Parse semgrep `--json` output: severity/rule aggregation, snippets
 /// stripped, messages capped + redacted.
 pub fn parse_semgrep(bytes: &[u8], suppressions: Vec<String>) -> Result<ToolOutcome, String> {
-    let value: Value = serde_json::from_slice(bytes)
-        .map_err(|e| format!("invalid semgrep JSON: {e}"))?;
+    let value: Value =
+        serde_json::from_slice(bytes).map_err(|e| format!("invalid semgrep JSON: {e}"))?;
     let results = value
         .get("results")
         .and_then(|v| v.as_array())
@@ -1194,7 +1199,15 @@ fn run_subfinder(
     let rate = adapter.rate(ctx).to_string();
     let max_time = (ctx.timeout.as_secs() / 60).max(1).to_string();
     let mut argv: Vec<&str> = vec![
-        "-d", domain, "-oJ", "-silent", "-duc", "-rl", &rate, "-max-time", &max_time,
+        "-d",
+        domain,
+        "-oJ",
+        "-silent",
+        "-duc",
+        "-rl",
+        &rate,
+        "-max-time",
+        &max_time,
     ];
     let provider_s;
     if let Some(config) = &adapter.settings.subfinder_provider_config {
@@ -1377,8 +1390,23 @@ fn run_httpx(adapter: &Adapter, intent: &[String], ctx: &ToolContext) -> ToolOut
     // cap, no redirect following (-fr absent), update check off,
     // fixed timeout/retries, tech+TLS+title only.
     let mut argv: Vec<&str> = vec![
-        "-l", &target_s, "-json", "-silent", "-duc", "-rl", &rate, "-t", "10", "-timeout",
-        "10", "-retries", "0", "-tech-detect", "-tls-grab", "-title", "-status-code",
+        "-l",
+        &target_s,
+        "-json",
+        "-silent",
+        "-duc",
+        "-rl",
+        &rate,
+        "-t",
+        "10",
+        "-timeout",
+        "10",
+        "-retries",
+        "0",
+        "-tech-detect",
+        "-tls-grab",
+        "-title",
+        "-status-code",
         "-follow-redirects=false",
     ];
     let deny: Vec<String> = scope
@@ -1499,7 +1527,9 @@ pub fn parse_httpx(
         &["hosts"],
     );
     let mut outcome = ToolOutcome::ok(
-        format!("httpx: {total} alive in-scope host(s), {out_of_scope} out-of-scope result(s) excluded"),
+        format!(
+            "httpx: {total} alive in-scope host(s), {out_of_scope} out-of-scope result(s) excluded"
+        ),
         data,
         Counts::new(total, shown),
         bytes.to_vec(),
@@ -1579,7 +1609,8 @@ impl Tool for NucleiScan {
                 .and_then(|d| crate::cache::dir_metadata_hash(d))
                 .unwrap_or_else(|| "user-default-templates".into()),
         };
-        let normalized = json!({"targets": targets, "profile": a.profile, "revalidate": a.revalidate});
+        let normalized =
+            json!({"targets": targets, "profile": a.profile, "revalidate": a.revalidate});
         let label = format!("{} target(s) profile={}", targets.len(), a.profile);
         let profile = a.profile.clone();
         Ok(PreparedCall {
@@ -1592,9 +1623,7 @@ impl Tool for NucleiScan {
             scope_check: ScopeCheck::NetworkMulti(targets.clone()),
             cache_extra: vec![format!("nuclei@{}", adapter.version()), templates_hash],
             revalidate: a.revalidate,
-            execute: Box::new(move |ctx, _resolved| {
-                run_nuclei(&adapter, &targets, &profile, ctx)
-            }),
+            execute: Box::new(move |ctx, _resolved| run_nuclei(&adapter, &targets, &profile, ctx)),
         })
     }
 }
@@ -1784,8 +1813,14 @@ pub fn parse_nuclei(
 
 /// Register all five adapters (detection runs once here).
 pub fn register_adapters(registry: &mut crate::Registry, settings: &ExternalSettings) {
-    registry.register(Box::new(GitleaksScan(Adapter::new("gitleaks_scan", settings))));
-    registry.register(Box::new(SemgrepScan(Adapter::new("semgrep_scan", settings))));
+    registry.register(Box::new(GitleaksScan(Adapter::new(
+        "gitleaks_scan",
+        settings,
+    ))));
+    registry.register(Box::new(SemgrepScan(Adapter::new(
+        "semgrep_scan",
+        settings,
+    ))));
     registry.register(Box::new(SubfinderEnum(Adapter::new(
         "subfinder_enum",
         settings,
@@ -1885,16 +1920,16 @@ mod tests {
         );
         // Empty outputs are ok, not parse failures.
         assert_eq!(parse_gitleaks(b"[]", vec![]).unwrap().counts.total, 0);
-        assert_eq!(
-            parse_subfinder(b"", &scope()).unwrap().counts.total,
-            0
-        );
+        assert_eq!(parse_subfinder(b"", &scope()).unwrap().counts.total, 0);
     }
 
     #[test]
     fn version_parsing_and_detection_states() {
         assert_eq!(parse_version("gitleaks version 8.21.2"), Some((8, 21, 2)));
-        assert_eq!(parse_version("[INF] Current Version: 3.3.0"), Some((3, 3, 0)));
+        assert_eq!(
+            parse_version("[INF] Current Version: 3.3.0"),
+            Some((3, 3, 0))
+        );
         assert_eq!(parse_version("no version here"), None);
         let settings = ExternalSettings::default();
         // Missing binary via override to nonexistent path = probe failure,
@@ -1903,10 +1938,8 @@ mod tests {
         s.disabled = vec!["httpx_probe".into()];
         assert_eq!(detect(&s, "httpx_probe"), Availability::Disabled);
         let mut s = settings;
-        s.binary_paths.insert(
-            "httpx_probe".into(),
-            PathBuf::from("/nonexistent/httpx"),
-        );
+        s.binary_paths
+            .insert("httpx_probe".into(), PathBuf::from("/nonexistent/httpx"));
         assert!(matches!(
             detect(&s, "httpx_probe"),
             Availability::ProbeFailed(_)
@@ -1977,7 +2010,13 @@ mod tests {
         let mut settings = ExternalSettings::default();
         // Fake httpx/nuclei/subfinder emitting fixture JSONL.
         for (tool, binary, version, fixture_tool, file) in [
-            ("subfinder_enum", "subfinder", "2.6.0", "subfinder", "hosts.jsonl"),
+            (
+                "subfinder_enum",
+                "subfinder",
+                "2.6.0",
+                "subfinder",
+                "hosts.jsonl",
+            ),
             ("httpx_probe", "httpx", "1.6.0", "httpx", "hosts.jsonl"),
             ("nuclei_scan", "nuclei", "3.3.0", "nuclei", "findings.jsonl"),
         ] {
@@ -1990,8 +2029,8 @@ mod tests {
             settings.binary_paths.insert(tool.into(), path);
         }
         // Fake gitleaks writing the report file named after -r.
-        let gitleaks_fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/gitleaks/report.json");
+        let gitleaks_fixture =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gitleaks/report.json");
         let body = format!(
             "prev=\"\"; for a in \"$@\"; do if [ \"$prev\" = \"-r\" ]; then cp \"{}\" \"$a\"; fi; prev=\"$a\"; done; exit 1",
             gitleaks_fixture.display()
@@ -2050,7 +2089,12 @@ mod tests {
             &mut ApproveOnce,
             0,
         );
-        assert_eq!(out.envelope.status, crate::envelope::Status::Ok, "{:?}", out.envelope.summary);
+        assert_eq!(
+            out.envelope.status,
+            crate::envelope::Status::Ok,
+            "{:?}",
+            out.envelope.summary
+        );
         assert_eq!(out.envelope.counts.total, 2);
 
         // Nuclei custom profile = intrusive: pre-approval cannot cover it.
@@ -2068,17 +2112,15 @@ mod tests {
         assert!(!out.envelope.data.to_string().contains("synthetic-secret"));
 
         // Flag injection via target rejected at validation.
-        let out = gate.process(
-            "httpx_probe",
-            r#"{"targets":["-oJ"]}"#,
-            &mut ApproveOnce,
-            0,
-        );
+        let out = gate.process("httpx_probe", r#"{"targets":["-oJ"]}"#, &mut ApproveOnce, 0);
         assert_eq!(out.envelope.error_code, Some(ErrorCode::Validation));
 
         // Argv snapshots: policy flags always injected.
         let argv_log = std::fs::read_to_string(dir.path().join("argv.log")).unwrap();
-        assert!(argv_log.contains("-rl 5"), "scope rate 300/min => 5/s: {argv_log}");
+        assert!(
+            argv_log.contains("-rl 5"),
+            "scope rate 300/min => 5/s: {argv_log}"
+        );
         assert!(argv_log.contains("-follow-redirects=false"), "{argv_log}");
         assert!(argv_log.contains("--redact"), "{argv_log}");
     }
@@ -2088,8 +2130,8 @@ mod tests {
     fn nuclei_argv_governance_flags() {
         let dir = tempfile::tempdir().unwrap();
         let mut settings = ExternalSettings::default();
-        let fixture_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/nuclei/findings.jsonl");
+        let fixture_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nuclei/findings.jsonl");
         let path = fake_binary(
             dir.path(),
             "nuclei",
@@ -2107,7 +2149,18 @@ mod tests {
         assert_eq!(out.envelope.status, crate::envelope::Status::Ok);
         assert_eq!(out.envelope.counts.total, 2);
         let argv_log = std::fs::read_to_string(dir.path().join("argv.log")).unwrap();
-        for flag in ["-ni", "-or", "-ot", "-duc", "-etags", "dos,fuzz", "-tags", "-exclude-hosts", "admin.example.com", "-disable-redirects"] {
+        for flag in [
+            "-ni",
+            "-or",
+            "-ot",
+            "-duc",
+            "-etags",
+            "dos,fuzz",
+            "-tags",
+            "-exclude-hosts",
+            "admin.example.com",
+            "-disable-redirects",
+        ] {
             assert!(argv_log.contains(flag), "missing {flag}: {argv_log}");
         }
         assert!(!argv_log.contains("-update"), "no template download path");

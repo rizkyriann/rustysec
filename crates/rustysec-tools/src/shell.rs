@@ -87,7 +87,7 @@ impl Tool for ShellTemplate {
             scope_check: ScopeCheck::Filesystem(vec![path]),
             cache_extra: Vec::new(),
             revalidate: false,
-        execute: Box::new(move |ctx, resolved| run_template(&a, ctx, &resolved[0])),
+            execute: Box::new(move |ctx, resolved| run_template(&a, ctx, &resolved[0])),
         })
     }
 }

@@ -418,9 +418,7 @@ impl NetworkScope {
         if self.verdict(&domain) == ScopeVerdict::Excluded {
             return ScopeVerdict::Excluded;
         }
-        if self.verdict(&domain).allowed()
-            || self.verdict(&format!("probe.{domain}")).allowed()
-        {
+        if self.verdict(&domain).allowed() || self.verdict(&format!("probe.{domain}")).allowed() {
             ScopeVerdict::InScope
         } else {
             ScopeVerdict::OutOfScope
@@ -431,11 +429,7 @@ impl NetworkScope {
     /// deduplicated, sorted, capped; out-of-scope/excluded intent is
     /// dropped and counted, never widened. Returns
     /// (targets, dropped_out_of_scope, truncated_by_cap).
-    pub fn generate_targets(
-        &self,
-        intent: &[String],
-        cap: usize,
-    ) -> (Vec<String>, usize, bool) {
+    pub fn generate_targets(&self, intent: &[String], cap: usize) -> (Vec<String>, usize, bool) {
         let mut seen = std::collections::BTreeSet::new();
         let mut dropped = 0usize;
         for raw in intent {
@@ -557,8 +551,14 @@ rate_limit_per_target_per_minute = 30
         .unwrap();
         // Domain query: apex + wildcard cover enumeration; excluded apex no.
         assert_eq!(s.domain_query_verdict("example.com"), ScopeVerdict::InScope);
-        assert_eq!(s.domain_query_verdict("other.com"), ScopeVerdict::OutOfScope);
-        assert_eq!(s.domain_query_verdict("admin.example.com"), ScopeVerdict::Excluded);
+        assert_eq!(
+            s.domain_query_verdict("other.com"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            s.domain_query_verdict("admin.example.com"),
+            ScopeVerdict::Excluded
+        );
         // Generation: scope ∩ intent, dedup, exclusions dropped+counted.
         let (targets, dropped, truncated) = s.generate_targets(
             &[

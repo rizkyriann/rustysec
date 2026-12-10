@@ -130,6 +130,77 @@ pub struct BenchmarkReport {
     pub hypothesis: Hypothesis,
     pub script_assumptions: Vec<String>,
     pub deviations: Vec<String>,
+    /// Phase 5 scanner envelope sizes vs raw output (mock, plan §11).
+    pub scanner_envelopes: Vec<ScannerEnvelope>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScannerEnvelope {
+    pub tool: String,
+    pub records: u64,
+    pub raw_est_tokens: u64,
+    pub envelope_est_tokens: u64,
+    pub cap_tokens: u64,
+    pub within_cap: bool,
+}
+
+/// Deterministic scanner-envelope measurement over generated fixture
+/// records (mock): raw JSONL size vs the filtered envelope the model
+/// would receive. Scope fixture is example.com; no network, no tools.
+fn scanner_envelopes() -> Vec<ScannerEnvelope> {
+    use rustysec_tools::external::{parse_httpx, parse_nuclei, parse_subfinder};
+    use rustysec_tools::scope::NetworkScope;
+    let scope = NetworkScope::parse(
+        "allowlist=[\"example.com\",\"*.example.com\"]\nexclusions=[\"admin.example.com\"]\n",
+    )
+    .expect("benchmark scope");
+    let mut subfinder = String::new();
+    let mut httpx = String::new();
+    let mut nuclei = String::new();
+    for i in 0..1000 {
+        subfinder.push_str(&format!(
+            "{{\"host\":\"h{i}.example.com\",\"source\":\"crtsh\"}}\n"
+        ));
+        httpx.push_str(&format!(
+            "{{\"url\":\"https://h{i}.example.com\",\"host\":\"h{i}.example.com\",\"status_code\":200,\"title\":\"Host {i}\",\"tech\":[\"nginx\"]}}\n"
+        ));
+        if i < 100 {
+            nuclei.push_str(&format!(
+                "{{\"template-id\":\"tpl-{i}\",\"info\":{{\"name\":\"Finding {i}\",\"severity\":\"medium\"}},\"matched-at\":\"https://h{i}.example.com\",\"host\":\"h{i}.example.com\"}}\n"
+            ));
+        }
+    }
+    let measure = |tool: &str, raw: &str, outcome: rustysec_tools::ToolOutcome, cap: u64| {
+        let envelope_est = mock_estimate(&outcome.data.to_string());
+        ScannerEnvelope {
+            tool: tool.to_string(),
+            records: outcome.counts.total,
+            raw_est_tokens: mock_estimate(raw),
+            envelope_est_tokens: envelope_est,
+            cap_tokens: cap,
+            within_cap: envelope_est <= cap + 128,
+        }
+    };
+    vec![
+        measure(
+            "subfinder_enum",
+            &subfinder,
+            parse_subfinder(subfinder.as_bytes(), &scope).expect("parse"),
+            1000,
+        ),
+        measure(
+            "httpx_probe",
+            &httpx,
+            parse_httpx(httpx.as_bytes(), &scope).expect("parse"),
+            1200,
+        ),
+        measure(
+            "nuclei_scan",
+            &nuclei,
+            parse_nuclei(nuclei.as_bytes(), &scope).expect("parse"),
+            1500,
+        ),
+    ]
 }
 
 fn fixtures_dir() -> Result<PathBuf, String> {
@@ -937,7 +1008,9 @@ pub fn run_mock(runs: usize) -> Result<BenchmarkReport, String> {
             "Baseline still redacts secrets and enforces scope/approvals (plan §12.2); raw output is unfiltered-but-redacted and safety-capped, biasing baseline cheaper.".into(),
             "B3 fourth step is fs_hash instead of git history: the committed fixture is not a git repository and the harness does not spawn git.".into(),
             "Mock numbers measure context size and scripted call count only; live provider numbers require the gated live procedure.".into(),
+            "Phase 5 scanner envelopes measured over generated fixture records (1000 hosts, 100 findings); raw baseline is unfiltered JSONL size, mock only.".into(),
         ],
+        scanner_envelopes: scanner_envelopes(),
     })
 }
 
@@ -1028,6 +1101,17 @@ pub fn render_markdown(report: &BenchmarkReport) -> String {
          They are not a live claim; the live Groq run (fresh key via environment) is the \
          authoritative measurement and has not been run yet.\n",
     );
+    out.push_str("\n## Phase 5 scanner envelopes (mock)\n\n");
+    out.push_str(
+        "| Tool | Records | Raw est. tokens | Envelope est. tokens | Cap | Within cap |\n",
+    );
+    out.push_str("|---|---:|---:|---:|---:|---|\n");
+    for s in &report.scanner_envelopes {
+        out.push_str(&format!(
+            "| {} | {} | {} | {} | {} | {} |\n",
+            s.tool, s.records, s.raw_est_tokens, s.envelope_est_tokens, s.cap_tokens, s.within_cap
+        ));
+    }
     out.push_str("\n## Script assumptions\n\n");
     for item in &report.script_assumptions {
         out.push_str(&format!("- {item}\n"));
