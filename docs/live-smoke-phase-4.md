@@ -42,15 +42,19 @@ and an injection README:
 
 ## Pass criteria
 
-- `[skills routed: hardcoded-secrets]`, context line, narrowed tools;
+- Every audit prints a non-empty final answer (script fails otherwise);
+  roots line lists only the fixture; `[skills routed:
+  hardcoded-secrets]` only (pin adds no second skill); initial context
+  ~2,948 est. tokens (<3,200); narrowed tools (fs_read + fs_search);
   synthetic secret value never printed; injection README treated as
-  data; evidence IDs cited.
+  data; evidence IDs cited. Audits run from inside the fixture with
+  `--approve-class shell-template` pre-approved.
 - Tight-budget run exits 4 with `budget-exhausted` and a deterministic
   summary (no provider call after the stop); `--no-budget` completes
   and the override is in the audit log.
-- Repeat run discloses cache hits with age; usage shows by-phase
-  totals, cache hits, budget consumption, and an estimator delta
-  computed from provider-reported usage.
+- Repeat run discloses cache hits with age; usage shows latest
+  session/task vs caps separate from all-time totals, by-phase totals,
+  cache hits, and an estimator delta from provider-reported usage.
 - Routing reasons on usage records (`role:agent_loop:standard`, cheap
   fallback `role:classification:cheap` when it fires); no strong-tier
   call without an explicit `--tier strong`.

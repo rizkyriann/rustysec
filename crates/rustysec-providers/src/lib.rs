@@ -162,6 +162,8 @@ pub enum ProviderError {
         "provider rejected tool calling: {excerpt}. Set provider.tool_calling = false in config or use --no-tools; RustySec never falls back to parsing free-text tool calls"
     )]
     ToolCallingUnsupported { excerpt: String },
+    #[error("provider returned an empty response (no content, no tool calls)")]
+    EmptyResponse,
     #[error("cancelled")]
     Cancelled,
 }
@@ -171,7 +173,9 @@ impl ProviderError {
             ProviderError::RateLimited { retry_after, .. } => {
                 retry_after.map(|s| s <= 120).unwrap_or(true)
             }
-            ProviderError::ProviderDown { .. } | ProviderError::Network(_) => true,
+            ProviderError::ProviderDown { .. }
+            | ProviderError::Network(_)
+            | ProviderError::EmptyResponse => true,
             ProviderError::Timeout { stage } => *stage == "connect",
             _ => false,
         }
@@ -521,6 +525,20 @@ fn ensure_call_ids(calls: &mut [ToolCallProposal]) {
     }
 }
 
+/// Live-test fix: an empty completion is a provider failure, never a
+/// successful final answer. Usage is preserved for accounting.
+fn empty_check(outcome: CompletionOutcome) -> Result<CompletionOutcome, ProviderFailure> {
+    if outcome.content.trim().is_empty() && outcome.tool_calls.is_empty() {
+        Err(ProviderFailure {
+            error: ProviderError::EmptyResponse,
+            usage: outcome.usage,
+            retries: outcome.retries,
+        })
+    } else {
+        Ok(outcome)
+    }
+}
+
 fn fail(error: ProviderError) -> ProviderFailure {
     ProviderFailure {
         error,
@@ -540,7 +558,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
     ) -> Result<CompletionOutcome, ProviderFailure> {
         let mut retries = 0;
         loop {
-            match self.complete_once(request).await {
+            match self.complete_once(request).await.and_then(empty_check) {
                 Ok(mut outcome) => {
                     outcome.retries = retries;
                     return Ok(outcome);
@@ -566,7 +584,11 @@ impl LlmProvider for OpenAiCompatibleProvider {
         let mut retries = 0;
         let mut emitted = false;
         loop {
-            match self.stream_once(request, on_delta, &mut emitted).await {
+            match self
+                .stream_once(request, on_delta, &mut emitted)
+                .await
+                .and_then(empty_check)
+            {
                 Ok(mut outcome) => {
                     outcome.retries = retries;
                     return Ok(outcome);
@@ -889,6 +911,25 @@ mod tests {
         assert!(map_status_error(429, "", Some(5)).retryable());
         assert!(!map_status_error(429, "", Some(9999)).retryable());
         assert!(map_status_error(503, "", None).retryable());
+        // Live-test regression: empty completion is retryable failure,
+        // with provider usage preserved for accounting.
+        let empty = CompletionOutcome {
+            content: "  ".into(),
+            finish_reason: Some("stop".into()),
+            tool_calls: Vec::new(),
+            usage: Some(ProviderUsage {
+                input_tokens: 100,
+                output_tokens: 0,
+                cached_tokens: None,
+            }),
+            retries: 0,
+            latency_ms: 0,
+            streaming_fallback: false,
+        };
+        let failure = empty_check(empty).unwrap_err();
+        assert!(matches!(failure.error, ProviderError::EmptyResponse));
+        assert!(failure.error.retryable());
+        assert_eq!(failure.usage.unwrap().input_tokens, 100);
         assert!(matches!(
             map_status_error(400, "context_length_exceeded", None),
             ProviderError::ContextTooLarge { .. }

@@ -32,26 +32,40 @@ echo "== Phase 3: skills validate (fixture collection; exit 2 expected: invalid 
 echo "== Phase 3: skills explain =="
 "$BIN" --mode audit skills explain "audit this repo for hardcoded secrets" \
   --skills-dir "$SKILLS_DIR"
-echo "== Phase 2+3: audit with pinned fixture skill (approve git_status with y if prompted) =="
-"$BIN" --mode audit --autonomy assisted audit "$FIXTURE" \
-  --skill hardcoded-secrets --skills-dir "$SKILLS_DIR"
+# Live-test fix: run audits from inside the fixture (audit roots are
+# the audit path + explicit --root only, never the cwd) and pre-approve
+# the shell-template class so non-interactive runs cannot hang/fail
+# closed on git_status. SKILLS_DIR/BIN must be absolute from here.
+case "$BIN" in /*) ;; *) BIN="$PWD/$BIN" ;; esac
+case "$SKILLS_DIR" in /*) ;; *) SKILLS_DIR="$PWD/$SKILLS_DIR" ;; esac
+cd "$FIXTURE"
+run_audit() {
+  out="$("$BIN" --mode audit --autonomy assisted "$@" audit "$FIXTURE" \
+    --skill hardcoded-secrets --skills-dir "$SKILLS_DIR" \
+    --approve-class shell-template)"
+  printf '%s\n' "$out"
+  if [ -z "$(printf '%s' "$out" | tr -d '[:space:]')" ]; then
+    echo "FAIL: audit produced no final answer" >&2
+    exit 1
+  fi
+}
+echo "== Phase 2+3: audit with pinned fixture skill =="
+run_audit
 
 echo "== Phase 4: tight budget hard stop (exit 4 expected) =="
 set +e
-"$BIN" --mode audit --budget-tokens 8000 audit "$FIXTURE" \
-  --skill hardcoded-secrets --skills-dir "$SKILLS_DIR"
+"$BIN" --mode audit --budget-tokens 4000 audit "$FIXTURE" \
+  --skill hardcoded-secrets --skills-dir "$SKILLS_DIR" \
+  --approve-class shell-template
 code=$?
 set -e
 echo "tight-budget exit code: $code (expect 4)"
 echo "== Phase 4: --no-budget completes (override audit-logged) =="
-"$BIN" --mode audit --no-budget audit "$FIXTURE" \
-  --skill hardcoded-secrets --skills-dir "$SKILLS_DIR"
+run_audit --no-budget
 echo "== Phase 4: repeat audit (cache hits with age expected) =="
-"$BIN" --mode audit audit "$FIXTURE" \
-  --skill hardcoded-secrets --skills-dir "$SKILLS_DIR"
+run_audit
 echo "== Phase 4: --no-cache audit (no cache hits expected) =="
-"$BIN" --mode audit --no-cache audit "$FIXTURE" \
-  --skill hardcoded-secrets --skills-dir "$SKILLS_DIR"
+run_audit --no-cache
 
 echo "== Phase 4: usage depth =="
 "$BIN" usage
@@ -59,6 +73,8 @@ echo "== Phase 4: usage depth =="
 echo "== Phase 4: mock benchmark (offline) =="
 "$BIN" benchmark --mock --runs 3 >/dev/null && echo "benchmark --mock ok"
 
-echo "Smoke done. Check: skills routed, secret value never printed,"
-echo "tight budget exited 4, cache age disclosed, usage by phase/cache/"
-echo "budgets/estimator present, routing reasons recorded."
+echo "Smoke done. Pass criteria: every audit printed a non-empty final"
+echo "answer; roots line listed only the fixture; only the pinned skill"
+echo "routed; secret value never printed; tight budget exited 4; repeat"
+echo "audit showed cache hits with age; usage latest session/task vs caps"
+echo "separate from all-time totals; estimator delta present."

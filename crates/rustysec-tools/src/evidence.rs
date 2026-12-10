@@ -180,6 +180,12 @@ impl Tool for EvidenceSlice {
             risk_class: RiskClass::ReadOnly,
             target: Some(target),
             canonical_args: args.to_string(),
+            normalized_args: serde_json::json!({
+                "evidence_id": a.evidence_id,
+                "start_line": a.start_line,
+                "max_lines": a.max_lines,
+                "contains": a.contains,
+            }),
             args_redacted: args.clone(),
             // Confinement is session-based, checked at execution
             // against the fetched blob; no filesystem/network scope.

@@ -23,7 +23,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Tool/filter version component of every cache key. Bump when
 /// filtering output shapes change so old envelopes are never served
 /// under new semantics (plan §9.4 version invalidation).
-pub const TOOL_FILTER_VERSION: &str = "phase4-filter-v1";
+pub const TOOL_FILTER_VERSION: &str = "phase4-filter-v2";
 
 /// A stored envelope as returned by the cache backend.
 #[derive(Debug, Clone)]
@@ -142,13 +142,47 @@ pub fn plan_for_call(
     roots: &[PathBuf],
 ) -> Option<CachePlan> {
     let kind = cache_kind_for(tool)?;
+    // Live-test fix: canonicalize path spellings (".", "./", relative,
+    // absolute) to the resolved in-scope path so semantically
+    // identical calls share a key. Defaults were filled by prepare();
+    // key ordering is canonicalized by cache_key. Pattern text is
+    // deliberately NOT rewritten: regex whitespace/alternation order
+    // can change semantics.
+    let mut normalized = args.clone();
+    if let Some(obj) = normalized.as_object_mut() {
+        for (i, field) in ["path", "path_a", "path_b"].iter().enumerate() {
+            if obj.contains_key(*field) {
+                let idx = if *field == "path_b" {
+                    1
+                } else {
+                    i.min(resolved_paths.len().saturating_sub(1))
+                };
+                if let Some(resolved) = resolved_paths.get(idx) {
+                    obj.insert(
+                        field.to_string(),
+                        Value::String(resolved.display().to_string()),
+                    );
+                }
+            }
+        }
+    }
+    let canonical_target = resolved_paths
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join("..");
+    let target = if canonical_target.is_empty() {
+        target
+    } else {
+        Some(canonical_target.as_str())
+    };
     let hashes = content_hashes_for(tool, resolved_paths, roots)?;
     let hash_refs: Vec<&str> = hashes.iter().map(|h| h.as_str()).collect();
     let key = rustysec_token::cache_key(
         kind,
         tool,
         TOOL_FILTER_VERSION,
-        args,
+        &normalized,
         target,
         scope_hash,
         &settings.mode,
@@ -528,6 +562,44 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn semantically_identical_search_args_share_cache_key() {
+        // Live-test regression: repeat fs_search with omitted defaults
+        // and a different path spelling must hit the same entry.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "let key = 1;\n").unwrap();
+        let settings = CacheSettings::default();
+        let roots = vec![dir.path().to_path_buf()];
+        let registry = crate::registry::phase2_registry();
+        let key_for = |args: serde_json::Value| {
+            let prepared = registry.get("fs_search").unwrap().prepare(&args).unwrap();
+            plan_for_call(
+                &settings,
+                "fs_search",
+                &prepared.normalized_args,
+                prepared.target.as_deref(),
+                "scope",
+                std::slice::from_ref(&dir.path().to_path_buf()),
+                &roots,
+            )
+            .expect("cacheable")
+            .key
+        };
+        let omitted = key_for(serde_json::json!({"pattern": "key"}));
+        let explicit = key_for(serde_json::json!({
+            "path": "./",
+            "pattern": "key",
+            "max_matches": 50,
+            "case_sensitive": true
+        }));
+        let absolute = key_for(serde_json::json!({
+            "path": dir.path().display().to_string(),
+            "pattern": "key"
+        }));
+        assert_eq!(omitted, explicit);
+        assert_eq!(omitted, absolute);
     }
 
     #[test]

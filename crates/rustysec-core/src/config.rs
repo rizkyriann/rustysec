@@ -194,7 +194,7 @@ pub struct Paths {
 impl Default for Paths {
     fn default() -> Self {
         Self {
-            instructions_dir: "instructions".into(),
+            instructions_dir: String::new(), // empty = auto-discover (exe/config/user dirs)
             skills_dir: "skills".into(),
             user_skills_dir: None,
         }

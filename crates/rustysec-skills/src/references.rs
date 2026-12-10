@@ -45,6 +45,13 @@ pub fn reference_slices(
             let is_forced = forced
                 .iter()
                 .any(|f| f == &format!("{}:{}", meta.name, reference));
+            // Live-test fix: reference slices load only on explicit
+            // need (--reference), never by keyword guess. Keyword
+            // loading cost context and taught the model to invent
+            // reference/<skill>/... filesystem paths.
+            if !is_forced {
+                continue;
+            }
             let sections = split_sections(&text);
             for (heading, body) in sections {
                 if used >= cap_tokens {
@@ -55,7 +62,10 @@ pub fn reference_slices(
                 if !is_forced && !matches {
                     continue;
                 }
-                let slice = format!("## {heading}\n{body}");
+                let slice = format!(
+                    "[Reference slice already loaded by Rust from skill `{}`;                      do not search or read reference files with filesystem tools.]\n## {heading}\n{body}",
+                    meta.name
+                );
                 let clean = crate::instructions::strip_html_comments(&slice);
                 let redacted = rustysec_core::redact::redact(&clean);
                 let est = rustysec_token::estimate_tokens(&redacted);
@@ -169,10 +179,21 @@ mod tests {
         )
         .unwrap();
         let entry = index.get("hardcoded-secrets").unwrap();
-        let slices = reference_slices(&[entry], "check aws keys in repo", 600, &[]);
-        assert_eq!(slices.len(), 1, "{slices:?}");
-        assert!(slices[0].text.contains("AKIA"));
-        assert!(!slices[0].text.contains("Cooking"));
+        // No explicit need: nothing loads.
+        assert!(reference_slices(&[entry], "check aws keys in repo", 600, &[]).is_empty());
+        let slices = reference_slices(
+            &[entry],
+            "check aws keys in repo",
+            600,
+            &["hardcoded-secrets:patterns.md".to_string()],
+        );
+        assert!(!slices.is_empty(), "{slices:?}");
+        assert!(slices.iter().any(|s| s.text.contains("AKIA")));
+        assert!(
+            slices
+                .iter()
+                .all(|s| s.text.contains("already loaded by Rust"))
+        );
         assert_eq!(slices[0].priority, 7);
     }
 }

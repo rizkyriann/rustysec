@@ -218,9 +218,8 @@ impl ContextAssembler {
             4,
             "rust".into(),
             format!(
-                "Mode: {}. Autonomy: {}. Filesystem roots: {}. {}. \
-Advertised tools: {}. Stay inside the configured scope; wording is 'in the configured scope', never 'authorized'. \
-Tool proposals pass a Rust policy gate (schema, scope, approval, rate limit, audit); a blocked envelope is final for that call.",
+                "Mode {}. Autonomy {}. Roots: {}. {}. Tools: {}. \
+Stay in the configured scope (never say 'authorized'). Rust policy gate decides every tool call; blocked is final.",
                 self.mode,
                 self.autonomy,
                 self.roots.join(", "),
@@ -1018,8 +1017,10 @@ mod tests {
         assert!(pos("instruction:security-policy") < pos("mode-summary"));
         assert!(pos("mode-summary") < pos("skill:hardcoded-secrets"));
         assert!(pos("skill:hardcoded-secrets") < pos("working-memory"));
-        // Audit mode selects reporting-policy; tool-policy when advertised.
-        assert!(system.contains("instruction:reporting-policy"));
+        // Live-test slimming: audit mode alone does not select
+        // reporting/scope policy; tool-policy when advertised.
+        assert!(!system.contains("instruction:reporting-policy"));
+        assert!(!system.contains("instruction:scope-policy"));
         assert!(system.contains("instruction:tool-policy"));
     }
 

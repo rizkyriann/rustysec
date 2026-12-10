@@ -475,7 +475,9 @@ fn mock_budget_hard_stop_exits_4_without_provider_call() {
             "--config",
             cfg.to_str().unwrap(),
             "--budget-tokens",
-            "8000",
+            // Context slimming (live-test fix) lowered the initial
+            // estimate; 4000 keeps analysis (2000) below it.
+            "4000",
             "chat",
             "audit this directory",
         ];
@@ -749,6 +751,144 @@ fn chat_skill_pin_errors_before_key_check() {
     assert!(stderr(&out).contains("subfinder"), "{}", stderr(&out));
     assert!(
         stderr(&out).contains("--allow-missing-tools"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn mock_e2e_audit_fixture_final_answer_roots_and_context_target() {
+    // Live-test regression bundle: audit from a foreign cwd must root
+    // only at the fixture, pin must not add a second skill, initial
+    // context must stay under the slimmed target, and the task must
+    // complete WITH a final answer inside the default budget.
+    let dir = tempfile::tempdir().unwrap();
+    let repo_like = dir.path().join("repo-like");
+    let fixture = dir.path().join("fixture");
+    std::fs::create_dir_all(&repo_like).unwrap();
+    std::fs::create_dir_all(fixture.join("src")).unwrap();
+    std::fs::write(repo_like.join("outside.txt"), "OUTSIDE-ROOT-CANARY\n").unwrap();
+    std::fs::write(
+        fixture.join("src/config.rs"),
+        "let api_key = \"synthetic-secret-value-7777\";\n",
+    )
+    .unwrap();
+    let (url, captured) = mock_provider(vec![
+        sse_tool_call(
+            "call_1",
+            "fs_search",
+            "{\"pattern\":\"api_key|secret|password\"}",
+        ),
+        sse_final("Finding: hardcoded secret pattern in src/config.rs (value redacted)."),
+    ]);
+    let cfg = write_mock_config(dir.path(), &url);
+    let skills = fixture_skills_dir();
+    let out = Command::new(env!("CARGO_BIN_EXE_rustysec"))
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "audit",
+            fixture.to_str().unwrap(),
+            "--skill",
+            "hardcoded-secrets",
+            "--skills-dir",
+            &skills,
+            "--approve-class",
+            "shell-template",
+        ])
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path().join(".config"))
+        .env("XDG_DATA_HOME", dir.path().join(".local/share"))
+        .env("RUSTYSEC_API_KEY", "synthetic-key-0000")
+        .current_dir(&repo_like)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(
+        stdout(&out).contains("Finding: hardcoded secret"),
+        "{}",
+        stdout(&out)
+    );
+    let requests = captured.lock().unwrap();
+    let first = &requests[0];
+    assert!(
+        !first.contains("OUTSIDE-ROOT-CANARY") && !first.contains("repo-like"),
+        "audit roots leaked cwd: {first}"
+    );
+    assert!(
+        !first.contains("unrouted-canary"),
+        "pin gained a second skill"
+    );
+    assert!(
+        !first.contains("reference/hardcoded-secrets"),
+        "reference path invented in context"
+    );
+    // Initial-context target: live run was ~4405 est. tokens; slimmed
+    // selection must keep the estimator-reported initial context
+    // under 3200 est. tokens.
+    let err = stderr(&out);
+    let est_tokens: u64 = err
+        .split("segments, ~")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("context line missing: {err}"));
+    assert!(est_tokens < 3200, "initial context est {est_tokens} tokens");
+    drop(requests);
+    // Usage display shape: latest task vs caps, all-time separate.
+    let out = run(
+        dir.path(),
+        &["--config", cfg.to_str().unwrap(), "usage", "--json"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["budgets"]["latest_task"]["used"], 270);
+    assert_eq!(v["budgets"]["all_time"]["used"], 270);
+    assert_eq!(v["budgets"]["session"]["scope"], "latest session");
+    assert_eq!(v["budgets"]["phases"][1]["scope"], "latest task");
+}
+
+#[test]
+fn instructions_relative_to_config_file_from_foreign_cwd() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_dir = dir.path().join("cfg");
+    let inst = cfg_dir.join("instructions");
+    std::fs::create_dir_all(&inst).unwrap();
+    for stem in [
+        "system",
+        "security-policy",
+        "scope-policy",
+        "token-policy",
+        "tool-policy",
+        "reporting-policy",
+    ] {
+        std::fs::write(inst.join(format!("{stem}.md")), format!("# {stem}\ntext\n")).unwrap();
+    }
+    let cfg = cfg_dir.join("config.toml");
+    std::fs::write(&cfg, "[paths]\ninstructions_dir = \"instructions\"\n").unwrap();
+    let target = dir.path().join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    // cwd is neither the config dir nor the repo: resolution must use
+    // the config file location, so the only error is the missing key.
+    let out = run(
+        dir.path(),
+        &[
+            "--config",
+            cfg.to_str().unwrap(),
+            "audit",
+            target.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("RUSTYSEC_API_KEY"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(
+        !stderr(&out).contains("instructions directory not found"),
         "{}",
         stderr(&out)
     );

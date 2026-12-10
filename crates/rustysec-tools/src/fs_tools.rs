@@ -5,7 +5,7 @@
 use crate::envelope::{Counts, ErrorCode};
 use crate::{PreparedCall, RateLimitClass, ScopeCheck, Tool, ToolError, ToolOutcome, ToolSpec};
 use rustysec_core::{Mode, RiskClass};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -64,6 +64,7 @@ fn prepared(
     tool: &'static str,
     target: String,
     args: &Value,
+    normalized_args: Value,
     scope_paths: Vec<String>,
     execute: crate::ExecuteFn,
 ) -> PreparedCall {
@@ -71,7 +72,8 @@ fn prepared(
         tool: tool.to_string(),
         risk_class: RiskClass::ReadOnly,
         target: Some(target),
-        canonical_args: args.to_string(),
+        canonical_args: normalized_args.to_string(),
+        normalized_args,
         args_redacted: args.clone(),
         scope_check: ScopeCheck::Filesystem(scope_paths),
         execute,
@@ -81,7 +83,7 @@ fn prepared(
 // ------------------------------------------------------------------- fs_list
 
 pub struct FsList;
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ListArgs {
     #[serde(default = "dot")]
@@ -122,6 +124,7 @@ impl Tool for FsList {
             "fs_list",
             target.clone(),
             args,
+            serde_json::to_value(&a).unwrap_or_else(|_| args.clone()),
             vec![a.path.clone()],
             Box::new(move |ctx, resolved| {
                 let root = &resolved[0];
@@ -271,7 +274,7 @@ impl Tool for FsList {
 // ------------------------------------------------------------------- fs_read
 
 pub struct FsRead;
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ReadArgs {
     path: String,
@@ -311,6 +314,7 @@ impl Tool for FsRead {
             "fs_read",
             target.clone(),
             args,
+            serde_json::to_value(&a).unwrap_or_else(|_| args.clone()),
             vec![a.path.clone()],
             Box::new(move |ctx, resolved| {
                 let path = &resolved[0];
@@ -415,7 +419,7 @@ impl Tool for FsRead {
 // ----------------------------------------------------------------- fs_search
 
 pub struct FsSearch;
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct SearchArgs {
     #[serde(default = "dot")]
@@ -467,6 +471,7 @@ impl Tool for FsSearch {
             "fs_search",
             target.clone(),
             args,
+            serde_json::to_value(&a).unwrap_or_else(|_| args.clone()),
             vec![a.path.clone()],
             Box::new(move |ctx, resolved| {
                 let root = &resolved[0];
@@ -611,7 +616,7 @@ impl Tool for FsSearch {
 // ------------------------------------------------------------------- fs_hash
 
 pub struct FsHash;
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct HashArgs {
     path: String,
@@ -635,6 +640,7 @@ impl Tool for FsHash {
             "fs_hash",
             target.clone(),
             args,
+            serde_json::to_value(&a).unwrap_or_else(|_| args.clone()),
             vec![a.path.clone()],
             Box::new(move |_ctx, resolved| {
                 use sha2::{Digest, Sha256};
@@ -688,7 +694,7 @@ impl Tool for FsHash {
 // ------------------------------------------------------------------- fs_diff
 
 pub struct FsDiff;
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct DiffArgs {
     path_a: String,
@@ -802,6 +808,7 @@ impl Tool for FsDiff {
             "fs_diff",
             target,
             args,
+            serde_json::to_value(&a).unwrap_or_else(|_| args.clone()),
             vec![a.path_a.clone(), a.path_b.clone()],
             Box::new(move |ctx, resolved| {
                 let lines_a = match read_text_capped(&resolved[0]) {

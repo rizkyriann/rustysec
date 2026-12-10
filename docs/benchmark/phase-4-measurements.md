@@ -34,3 +34,17 @@ Notes:
   pending a fresh key via env — see `docs/live-smoke-phase-4.md`. All
   automated verification uses mock providers. The Phase 1 key was
   exposed in chat and must never be reused.
+
+## Live run 2026-12-10 (Groq openai/gpt-oss-20b) — LIVE numbers
+
+- 10 calls, in=43,835 out=5,541 cached=4,096, est. cost $0.0046.
+- Estimator median input delta +0.1% vs provider-reported (n=8);
+  prompt cache reported once (cached=4,096).
+- Audit outcomes: repo-cwd audit exhausted the 20,000 analysis budget
+  (exit 4, no final answer); fixture audit exited 0 with an empty
+  final completion; repeat fixture audit exited 4 after 3 tool calls,
+  cache hits=0. Initial context ~4,405 est. tokens.
+- Fixes: docs/decisions/0005-live-test-fixes.md (mock/offline
+  verified; initial context now ~2,948 est. tokens, asserted <3,200).
+- **Hypothesis status: NOT proven live.** Live re-test pending a
+  fresh key via environment; do not reuse the exposed key.

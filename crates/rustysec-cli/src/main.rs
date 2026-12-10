@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 
 const EXAMPLE_CONFIG: &str = include_str!("../../../examples/config.toml");
 
-const DEFAULT_AUDIT_PROMPT: &str = "Audit this local path read-only: summarize its structure, flag secret-pattern matches (never print secret values), risky configuration, and obvious security issues. Cite evidence IDs for observations. This is a basic guided review, not a findings report.";
+const DEFAULT_AUDIT_PROMPT: &str = "Audit this local path read-only: summarize its structure, flag secret-pattern matches (never print secret values), risky configuration, and obvious security issues. Cite evidence IDs for observations. This is a basic guided review only.";
 
 #[derive(Debug, Default, Clone)]
 struct ChatOptions {
@@ -853,20 +853,34 @@ fn load_instructions_cached(
 }
 
 fn resolve_instructions(cli: &Cli, loaded: &Loaded) -> CliResult<rustysec_skills::InstructionSet> {
-    let configured = &loaded.config.paths.instructions_dir;
-    let explicit = loaded
-        .sources
-        .get("paths.instructions_dir")
-        .map(|s| s != "default")
-        .unwrap_or(false);
-    if explicit {
-        let dir = config_load::expand_home(configured);
-        return load_instructions_cached(&dir, cli.no_cache);
+    // Live-test fix: resolution must work from any cwd. An explicit
+    // relative `paths.instructions_dir` resolves against the config
+    // file that supplied it (never the cwd); empty/unset auto-discovers
+    // exe-relative ancestors, then the user config dir. If an explicit
+    // relative dir does not exist, auto-discovery candidates are still
+    // tried before erroring, and the error lists every searched path.
+    let configured = loaded.config.paths.instructions_dir.trim();
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if !configured.is_empty() {
+        let expanded = config_load::expand_home(configured);
+        if expanded.is_absolute() {
+            candidates.push(expanded);
+        } else if let Some(config_file) = loaded.leaf_files.get("paths.instructions_dir") {
+            if let Some(parent) = config_file.parent() {
+                let base = if parent.is_absolute() {
+                    parent.to_path_buf()
+                } else {
+                    std::env::current_dir()
+                        .unwrap_or_else(|_| PathBuf::from("."))
+                        .join(parent)
+                };
+                candidates.push(base.join(&expanded));
+            }
+        }
     }
-    let mut candidates: Vec<PathBuf> = vec![PathBuf::from(configured)];
     if let Ok(exe) = std::env::current_exe() {
         let mut dir = exe.parent().map(|p| p.to_path_buf());
-        for _ in 0..5 {
+        for _ in 0..6 {
             if let Some(d) = &dir {
                 candidates.push(d.join("instructions"));
                 dir = d.parent().map(|p| p.to_path_buf());
@@ -874,6 +888,7 @@ fn resolve_instructions(cli: &Cli, loaded: &Loaded) -> CliResult<rustysec_skills
         }
     }
     candidates.push(config_load::home_dir().join(".config/rustysec/instructions"));
+    candidates.dedup();
     let mut searched: Vec<String> = Vec::new();
     for candidate in &candidates {
         searched.push(candidate.display().to_string());
@@ -884,7 +899,7 @@ fn resolve_instructions(cli: &Cli, loaded: &Loaded) -> CliResult<rustysec_skills
     Err(CliError::new(
         2,
         format!(
-            "instructions directory not found (searched: {}); set paths.instructions_dir to the directory containing system.md, security-policy.md, scope-policy.md, token-policy.md, tool-policy.md, reporting-policy.md",
+            "instructions directory not found (searched: {}); set paths.instructions_dir (absolute, or relative to the config file) to the directory containing system.md, security-policy.md, scope-policy.md, token-policy.md, tool-policy.md, reporting-policy.md",
             searched.join(", ")
         ),
     ))
@@ -1548,21 +1563,62 @@ fn usage_command(cli: &Cli, session: &Option<String>, since: &Option<String>) ->
             }
         }
     };
+    // Live-test fix: budget caps are per session/task, so compare
+    // them only against the latest (or selected) session/task.
+    // All-time totals are reported separately, never vs a cap.
+    let latest_row = rows.iter().max_by(|a, b| a.created_at.cmp(&b.created_at));
+    let latest_session_id = session
+        .clone()
+        .or_else(|| latest_row.map(|r| r.session_id.clone()));
+    let latest_task_id = rows
+        .iter()
+        .filter(|r| Some(&r.session_id) == latest_session_id.as_ref())
+        .max_by(|a, b| a.created_at.cmp(&b.created_at))
+        .map(|r| r.task_id.clone());
+    let sum_used = |pred: &dyn Fn(&UsageRow) -> bool| -> u64 {
+        rows.iter()
+            .filter(|r| pred(r))
+            .map(|r| r.input_tokens + r.output_tokens)
+            .sum()
+    };
+    let latest_session_used = sum_used(&|r| Some(&r.session_id) == latest_session_id.as_ref());
+    let latest_task_used = sum_used(&|r| {
+        Some(&r.session_id) == latest_session_id.as_ref()
+            && Some(&r.task_id) == latest_task_id.as_ref()
+    });
     let phase_used = |phase: &str| -> u64 {
-        by_phase
-            .iter()
-            .find(|(k, _)| k == phase)
-            .map(|(_, t)| t.input_tokens + t.output_tokens)
-            .unwrap_or(0)
+        sum_used(&|r| {
+            r.phase == phase
+                && Some(&r.session_id) == latest_session_id.as_ref()
+                && Some(&r.task_id) == latest_task_id.as_ref()
+        })
     };
     let budgets_json = serde_json::json!({
         "enabled": limits.enabled,
         "override": budget_override_detail(cli, &loaded.config),
         "session": {
-            "used": totals.input_tokens + totals.output_tokens,
+            "used": latest_session_used,
             "limit": limits.session,
-            "remaining": limits.session.saturating_sub(totals.input_tokens + totals.output_tokens),
-            "scope": if session.is_some() { "selected session" } else { "all recorded usage" },
+            "remaining": limits.session.saturating_sub(latest_session_used),
+            "scope": if session.is_some() { "selected session" } else { "latest session" },
+            "session_id": latest_session_id,
+        },
+        "latest_session": {
+            "session_id": latest_session_id,
+            "used": latest_session_used,
+            "limit": limits.session,
+            "remaining": limits.session.saturating_sub(latest_session_used),
+        },
+        "latest_task": {
+            "session_id": latest_session_id,
+            "task_id": latest_task_id,
+            "used": latest_task_used,
+            "limit": limits.task,
+            "remaining": limits.task.saturating_sub(latest_task_used),
+        },
+        "all_time": {
+            "used": totals.input_tokens + totals.output_tokens,
+            "scope": "all recorded usage (not compared to per-session/task caps)",
         },
         "task_limit": limits.task,
         "phases": BudgetPhase::all().iter().map(|phase| {
@@ -1573,6 +1629,7 @@ fn usage_command(cli: &Cli, session: &Option<String>, since: &Option<String>) ->
                 "used": used,
                 "limit": limit,
                 "remaining": limit.saturating_sub(used),
+                "scope": "latest task",
             })
         }).collect::<Vec<_>>(),
         "soft_warning_fraction": limits.soft_fraction,
@@ -1726,18 +1783,28 @@ fn usage_command(cli: &Cli, session: &Option<String>, since: &Option<String>) ->
         "cache: hits={} entries={} bytes={} expired={} (persisted hits only; misses tracked per run, hit rate not reported here)",
         cache_stats.hits, cache_stats.entries, cache_stats.total_bytes, cache_stats.expired_entries
     );
-    let session_used = totals.input_tokens + totals.output_tokens;
     println!(
-        "budgets{}: session {}/{} tokens (remaining {}), task limit {} tokens{}",
+        "all-time recorded usage: {} tokens (not compared to per-session/task caps)",
+        totals.input_tokens + totals.output_tokens
+    );
+    println!(
+        "budgets{}: {} session {}/{} tokens (remaining {}), latest task {}/{} tokens (remaining {}){}",
         if limits.enabled {
             ""
         } else {
             " (hard stops disabled: --no-budget)"
         },
-        session_used,
+        if session.is_some() {
+            "selected"
+        } else {
+            "latest"
+        },
+        latest_session_used,
         limits.session,
-        limits.session.saturating_sub(session_used),
+        limits.session.saturating_sub(latest_session_used),
+        latest_task_used,
         limits.task,
+        limits.task.saturating_sub(latest_task_used),
         if cli.budget_tokens.is_some() {
             " (override)"
         } else {
@@ -1748,7 +1815,7 @@ fn usage_command(cli: &Cli, session: &Option<String>, since: &Option<String>) ->
         let used = phase_used(phase.as_str());
         let limit = limits.phase_limit(phase);
         println!(
-            "  phase {}: {}/{} tokens (remaining {})",
+            "  phase {} (latest task): {}/{} tokens (remaining {})",
             phase.as_str(),
             used,
             limit,
@@ -2128,12 +2195,16 @@ fn chat_command(cli: &Cli, prompt_words: &[String], options: &ChatOptions) -> Cl
         .parse()
         .map_err(|e: String| CliError::new(2, e))?;
 
-    // Scope roots: cwd + config roots + --root + audit path. Validated
-    // before any model call; invalid roots/scope exit 2.
-    let mut root_paths: Vec<PathBuf> =
-        vec![std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))];
-    for root in &cfg.scope.roots {
-        root_paths.push(config_load::expand_home(root));
+    // Scope roots (live-test fix): chat uses cwd + config roots +
+    // --root. Audit is confined to the audit path + explicit --root
+    // only — cwd/config roots are NOT silently added, so auditing a
+    // fixture from inside another repo cannot scan that repo.
+    let mut root_paths: Vec<PathBuf> = Vec::new();
+    if options.audit_path.is_none() {
+        root_paths.push(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        for root in &cfg.scope.roots {
+            root_paths.push(config_load::expand_home(root));
+        }
     }
     for root in &options.roots {
         root_paths.push(root.clone());
@@ -3532,7 +3603,7 @@ fn repl(cli: &Cli, ctx: &mut ChatContext, runtime: &tokio::runtime::Runtime) -> 
                         .unwrap_or(0);
                     let limit = ctx.budget_limits.phase_limit(phase);
                     eprintln!(
-                        "  phase {}: {}/{} tokens (remaining {})",
+                        "  phase {} (latest task): {}/{} tokens (remaining {})",
                         phase.as_str(),
                         phase_used,
                         limit,

@@ -144,6 +144,9 @@ pub struct PreparedCall {
     pub target: Option<String>,
     /// Canonical JSON of validated arguments (dedup key material).
     pub canonical_args: String,
+    /// Typed arguments with defaults filled (cache/dedup key material;
+    /// live-test fix: omitted-vs-explicit defaults must hit cache).
+    pub normalized_args: Value,
     /// Arguments with secrets redacted, for audit storage.
     pub args_redacted: Value,
     pub scope_check: ScopeCheck,

@@ -782,6 +782,7 @@ impl<'a> Agent<'a> {
         let mut final_text = String::new();
         let mut termination = TerminationReason::Completed;
         let mut cache_hits = 0u64;
+        let mut final_only = false;
         // Deterministic hard-stop detail (budget/context), if any.
         let mut stop_detail: Option<String> = None;
 
@@ -816,6 +817,33 @@ impl<'a> Agent<'a> {
             // Pre-flight hard stop (D4-2): refuse before any network
             // traffic when estimate + reserve would breach a budget.
             let reserve = tracker.limits().output_reserve;
+            // Final-answer reserve (live-test fix): after evidence is
+            // gathered, a tool-proposing call is allowed only if one
+            // more final-synthesis call still fits afterwards. At the
+            // threshold this call becomes final-only (no tools), so
+            // the budget cannot be spent entirely on tool steps with
+            // nothing left to answer with.
+            if self.config.optimization.phase4_mechanisms() && tool_calls > 0 && !final_only {
+                let limits = tracker.limits();
+                let remaining = [
+                    limits
+                        .analysis
+                        .saturating_sub(tracker.phase_used(BudgetPhase::Analysis)),
+                    limits.task.saturating_sub(tracker.task_used()),
+                    limits.session.saturating_sub(tracker.session_used()),
+                ]
+                .into_iter()
+                .min()
+                .unwrap_or(0);
+                let needed = est_input.saturating_mul(115) / 100 + reserve;
+                let final_needed = est_input.saturating_mul(125) / 100 + reserve;
+                if needed.saturating_add(final_needed) > remaining {
+                    final_only = true;
+                    memory
+                        .ledger
+                        .push("final-answer reserve reached; forcing final synthesis".into());
+                }
+            }
             if let Err(exceeded) = preflight(
                 &mut tracker,
                 BudgetPhase::Analysis,
@@ -824,15 +852,27 @@ impl<'a> Agent<'a> {
                 on_event,
             ) {
                 termination = TerminationReason::BudgetExhausted;
-                stop_detail = Some(exceeded.to_string());
+                stop_detail = Some(format!(
+                    "{exceeded}; deterministic summary follows (no budget for a final model call)"
+                ));
                 break 'outer;
+            }
+            let mut messages = assembled.messages;
+            if final_only {
+                messages.push(rustysec_providers::Message::user(
+                    "Budget reserve reached: do not call tools. Give the final answer now from the evidence already gathered, citing evidence IDs and stating any uncertainty.",
+                ));
             }
             let request = CompletionRequest {
                 model: self.config.model.clone(),
-                messages: assembled.messages,
-                tools: tool_schemas.clone(),
+                messages,
+                tools: if final_only {
+                    Vec::new()
+                } else {
+                    tool_schemas.clone()
+                },
                 temperature: None,
-                max_output_tokens: None,
+                max_output_tokens: Some(if final_only { 1024 } else { 1536 }),
             };
             let partial = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
             let partial_cb = partial.clone();
@@ -915,6 +955,22 @@ impl<'a> Agent<'a> {
                 est_input,
             );
 
+            if outcome.tool_calls.is_empty() && outcome.content.trim().is_empty() {
+                // Live-test fix: empty completion is not success, even
+                // from a provider that did not flag it.
+                termination = TerminationReason::ProviderError;
+                stop_detail =
+                    Some("provider returned an empty response (no content, no tool calls)".into());
+                memory.ledger.push("provider error: empty response".into());
+                break 'outer;
+            }
+            if final_only && !outcome.tool_calls.is_empty() {
+                termination = TerminationReason::BudgetExhausted;
+                stop_detail = Some(
+                    "final-answer reserve reached and model still proposed tools; deterministic summary follows".into(),
+                );
+                break 'outer;
+            }
             if outcome.tool_calls.is_empty() {
                 // The answer already produced is preserved, but a
                 // post-call breach still terminates budget-exhausted
@@ -982,8 +1038,14 @@ impl<'a> Agent<'a> {
                         target: None,
                     },
                 );
-                let dedup_key =
-                    format!("{}:{}", proposal.name, canonical_args(&proposal.arguments));
+                let dedup_key = format!(
+                    "{}:{}",
+                    proposal.name,
+                    serde_json::from_str::<serde_json::Value>(&proposal.arguments)
+                        .ok()
+                        .and_then(|args| self.gate.normalized_args(&proposal.name, &args))
+                        .unwrap_or_else(|| canonical_args(&proposal.arguments))
+                );
                 if self.config.optimization != OptimizationProfile::Baseline
                     && let Some((cached, at, args_redacted)) = dedup.get(&dedup_key).cloned()
                 {
@@ -1248,6 +1310,8 @@ mod tests {
         EndlessUnique(std::sync::atomic::AtomicU64),
         /// Endless identical fs_list proposals.
         EndlessIdentical,
+        /// Tool proposals until tools are withdrawn (final-only).
+        ToolsUntilFinal(std::sync::atomic::AtomicU64),
     }
 
     type CapturedRequests = std::sync::Arc<Mutex<Vec<(String, Vec<String>)>>>;
@@ -1333,6 +1397,21 @@ mod tests {
                     )
                 }
                 Script::EndlessIdentical => outcome("", vec![call("call_x", "fs_list", "{}")]),
+                Script::ToolsUntilFinal(n) => {
+                    if request.tools.is_empty() {
+                        outcome("Final answer from gathered evidence.", vec![])
+                    } else {
+                        let i = n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        outcome(
+                            "",
+                            vec![call(
+                                &format!("call_{i}"),
+                                "fs_search",
+                                &format!("{{\"pattern\":\"p{i}\"}}"),
+                            )],
+                        )
+                    }
+                }
             };
             if !out.content.is_empty() {
                 on_delta(&out.content);
@@ -2067,5 +2146,88 @@ mod tests {
             .await;
         assert_eq!(out.termination, TerminationReason::Completed);
         assert_eq!(out.blocked_calls, 0);
+    }
+
+    #[tokio::test]
+    async fn final_answer_reserve_forces_synthesis_before_exhaustion() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "p0 p1 p2 p3 p4\n").unwrap();
+        let (mut gate, mut config) = setup(dir.path(), 24);
+        config.budget_limits = BudgetLimits {
+            session: 100_000,
+            task: 100_000,
+            planning: 4_000,
+            analysis: 4_000,
+            validation: 8_000,
+            reporting: 8_000,
+            output_reserve: 100,
+            ..BudgetLimits::default()
+        };
+        let provider = MockProvider {
+            script: Mutex::new(Script::ToolsUntilFinal(std::sync::atomic::AtomicU64::new(
+                0,
+            ))),
+            classify_reply: None,
+            captured: Default::default(),
+        };
+        let captured = provider.captured.clone();
+        let mut agent = Agent::new(config, &mut gate);
+        let mut recorder = TestRecorder::default();
+        let mut deny = DenyAll;
+        let out = agent
+            .run_task(
+                &provider,
+                "audit this directory",
+                &[],
+                &mut deny,
+                &mut recorder,
+                &events(),
+                0,
+            )
+            .await;
+        assert_eq!(
+            out.termination,
+            TerminationReason::Completed,
+            "{}",
+            out.summary
+        );
+        assert!(
+            out.final_text.contains("Final answer"),
+            "{}",
+            out.final_text
+        );
+        assert!(captured.lock().unwrap().last().unwrap().1.is_empty());
+    }
+
+    #[tokio::test]
+    async fn empty_response_is_provider_error_not_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut gate, config) = setup(dir.path(), 24);
+        let provider = MockProvider {
+            script: Mutex::new(Script::Queue(VecDeque::from(vec![outcome("", vec![])]))),
+            classify_reply: None,
+            captured: Default::default(),
+        };
+        let mut agent = Agent::new(config, &mut gate);
+        let mut recorder = TestRecorder::default();
+        let mut deny = DenyAll;
+        let out = agent
+            .run_task(
+                &provider,
+                "audit this directory",
+                &[],
+                &mut deny,
+                &mut recorder,
+                &events(),
+                0,
+            )
+            .await;
+        assert_eq!(out.termination, TerminationReason::ProviderError);
+        assert_ne!(out.termination.exit_code(), 0);
+        assert!(
+            out.final_text.contains("empty response"),
+            "{}",
+            out.final_text
+        );
     }
 }

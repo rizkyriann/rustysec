@@ -310,6 +310,16 @@ impl PolicyGate {
     pub fn set_task(&mut self, task_id: &str) {
         self.task_id = task_id.to_string();
     }
+    /// Normalized (defaults-filled) args JSON for dedup keys, or
+    /// `None` for unknown/invalid calls. Pure validation; executes
+    /// nothing and grants nothing.
+    pub fn normalized_args(&self, tool_name: &str, args: &Value) -> Option<String> {
+        self.registry
+            .get(tool_name)?
+            .prepare(args)
+            .ok()
+            .map(|p| p.normalized_args.to_string())
+    }
     pub fn session_approvals(&self) -> &[SessionApproval] {
         &self.session_approvals
     }
@@ -823,7 +833,7 @@ impl PolicyGate {
             Some((_, settings)) if settings.active() => crate::cache::plan_for_call(
                 settings,
                 tool_name,
-                &args,
+                &prepared.normalized_args,
                 prepared.target.as_deref(),
                 &self.cache_scope_hash(),
                 &resolved_paths,
@@ -1144,6 +1154,7 @@ mod tests {
                 risk_class: self.risk,
                 target: Some(target.clone()),
                 canonical_args: args.to_string(),
+                normalized_args: args.clone(),
                 args_redacted: args.clone(),
                 scope_check: if self.network {
                     ScopeCheck::Network(target)

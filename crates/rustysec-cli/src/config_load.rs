@@ -65,6 +65,9 @@ pub struct Loaded {
     /// Secret-like keys found in config files (values never retained).
     pub secret_violations: Vec<String>,
     pub files_used: Vec<PathBuf>,
+    /// leaf path -> config file that supplied it (for resolving
+    /// relative paths against the config file, not the cwd).
+    pub leaf_files: BTreeMap<String, PathBuf>,
     pub paths: Paths,
 }
 
@@ -212,6 +215,7 @@ pub fn load_with_env(
     let mut unknown_keys = Vec::new();
     let mut secret_violations = Vec::new();
     let mut files_used = Vec::new();
+    let mut leaf_files: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut warnings = Vec::new();
 
     let file_sources: Vec<(PathBuf, &str)> = match &overrides.config_path {
@@ -242,13 +246,16 @@ pub fn load_with_env(
             })?;
         let mut file_leaves = Vec::new();
         leaf_paths(&value, "", &mut file_leaves);
-        for leaf in file_leaves {
-            let known_leaf = known.contains(&leaf) || leaf.starts_with("tools.permissions.");
-            if !known_leaf && !unknown_keys.contains(&leaf) {
-                unknown_keys.push(leaf);
+        for leaf in &file_leaves {
+            let known_leaf = known.contains(leaf) || leaf.starts_with("tools.permissions.");
+            if !known_leaf && !unknown_keys.contains(leaf) {
+                unknown_keys.push(leaf.clone());
             }
         }
         scan_secret_keys(&value, "", &mut secret_violations);
+        for leaf in &file_leaves {
+            leaf_files.insert(leaf.clone(), path.clone());
+        }
         merge_into(&mut merged, &value, "", source, &mut sources);
         if source == "project" {
             warnings.push(format!(
@@ -366,6 +373,7 @@ pub fn load_with_env(
         unknown_keys,
         secret_violations,
         files_used,
+        leaf_files,
         paths,
     })
 }

@@ -7,7 +7,7 @@ use crate::{
     PreparedCall, RateLimitClass, ScopeCheck, Tool, ToolContext, ToolError, ToolOutcome, ToolSpec,
 };
 use rustysec_core::{Mode, RiskClass};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 pub struct ShellTemplate;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ShellArgs {
     template: String,
@@ -77,6 +77,12 @@ impl Tool for ShellTemplate {
             risk_class: RiskClass::ShellTemplate,
             target: Some(target),
             canonical_args: args.to_string(),
+            normalized_args: json!({
+                "template": a.template,
+                "path": path,
+                "staged": a.staged,
+                "max_count": a.max_count,
+            }),
             args_redacted: args.clone(),
             scope_check: ScopeCheck::Filesystem(vec![path]),
             execute: Box::new(move |ctx, resolved| run_template(&a, ctx, &resolved[0])),

@@ -14,7 +14,10 @@ only for judgment, with compact structured context. See
 > formalized (no automatic strong escalation), and `rustysec usage`
 > reports by phase/task with cache and estimator statistics. A
 > deterministic mock benchmark compares baseline / Phase 3 / optimized
-> configurations (mock-measured; live numbers pending a fresh key).
+> configurations (mock-measured). Live run 2026-12-10 found audit/
+> budget/context defects, fixed pre-Phase 5 (docs/decisions/0005);
+> the token/call hypothesis is not proven live — re-test pending a
+> fresh key.
 > On top of Phase 3 instruction/skill loading and the Phase 2 bounded
 > agent loop. There are **no external security tools yet** (Phase 5);
 > `scan` and `session` are stubs that exit 2.

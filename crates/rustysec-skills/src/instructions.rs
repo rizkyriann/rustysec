@@ -138,15 +138,19 @@ impl InstructionSet {
         has_scope: bool,
         reporting_intent: bool,
     ) -> Vec<Segment> {
+        // Live-test slimming: scope-policy loads only with a network
+        // scope or bug-bounty mode (filesystem roots + gate summary are
+        // in mode-summary; security-policy always loads). Reporting
+        // loads only on reporting intent, not merely audit mode.
         let mut out = vec![self.get("system"), self.get("security-policy")];
-        if mode != Mode::Learn || has_scope || tools_advertised {
+        if has_scope || mode == Mode::BugBounty {
             out.push(self.get("scope-policy"));
         }
         out.push(self.get("token-policy"));
         if tools_advertised {
             out.push(self.get("tool-policy"));
         }
-        if mode == Mode::Audit || reporting_intent {
+        if reporting_intent {
             out.push(self.get("reporting-policy"));
         }
         out
@@ -199,11 +203,27 @@ mod tests {
                 "instruction:token-policy"
             ]
         );
-        // Audit with tools: everything.
-        assert_eq!(set.select(Mode::Audit, true, false, false).len(), 6);
-        // Learn with tools: scope+tool join, reporting does not.
+        // Audit with tools, no network scope/reporting intent:
+        // system+security+token+tool (live-test slimming).
+        assert_eq!(
+            names(set.select(Mode::Audit, true, false, false)),
+            vec![
+                "instruction:system",
+                "instruction:security-policy",
+                "instruction:token-policy",
+                "instruction:tool-policy"
+            ]
+        );
+        // Network scope or bug-bounty adds scope; reporting intent
+        // adds reporting.
+        assert_eq!(set.select(Mode::Audit, true, true, true).len(), 6);
+        assert!(
+            names(set.select(Mode::BugBounty, true, false, false))
+                .contains(&"instruction:scope-policy".to_string())
+        );
+        // Learn with tools: tool joins, scope/reporting do not.
         let learn_tools = names(set.select(Mode::Learn, true, false, false));
-        assert!(learn_tools.contains(&"instruction:scope-policy".to_string()));
+        assert!(!learn_tools.contains(&"instruction:scope-policy".to_string()));
         assert!(learn_tools.contains(&"instruction:tool-policy".to_string()));
         assert!(!learn_tools.contains(&"instruction:reporting-policy".to_string()));
         // Comments stripped.

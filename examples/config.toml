@@ -113,7 +113,9 @@ recent_turns = 8 # verbatim recent turns kept alongside compressed state
 # installation/repo; user skills are distinguished from built-ins and are
 # never auto-installed from the network (FR-SKILL-5, SEC-12).
 [paths]
-instructions_dir = "instructions"
+# instructions_dir = "instructions" # empty/unset = auto-discover (exe-relative,
+# config-file-relative, then ~/.config/rustysec/instructions). A relative
+# value resolves against the config file's directory, never the cwd.
 skills_dir = "skills"
 # user_skills_dir = "~/.config/rustysec/skills" # default user skills location
 

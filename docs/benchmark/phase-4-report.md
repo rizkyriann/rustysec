@@ -8,41 +8,41 @@ Runs: 3 · repeatable (identical numbers): true
 
 | Config | Input est. tokens | Output est. tokens | API calls | Tool executions | Cache hits | Rubric | False positives |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| baseline | 102685 | 508 | 27 | 21 | 0 | 5/6 | 0 |
-| phase3 | 42263 | 406 | 22 | 15 | 1 | 4/6 | 0 |
-| optimized | 34500 | 350 | 18 | 5 | 8 | 6/6 | 0 |
+| baseline | 99715 | 508 | 27 | 21 | 0 | 5/6 | 0 |
+| phase3 | 35997 | 406 | 22 | 15 | 1 | 4/6 | 0 |
+| optimized | 29362 | 350 | 18 | 5 | 8 | 6/6 | 0 |
 
 ## Per task
 
 | Task | Config | Input est. | Calls | Executions | Cache hits | Rubric | FP | Notes |
 |---|---|---:|---:|---:|---:|---|---:|---|
-| B1 | baseline | 6014 | 2 | 1 | 0 | pass | 0 | concept + follow-up distinction present |
-| B2 | baseline | 18905 | 5 | 4 | 0 | pass | 0 | planted secret found via fs_search=true, secret redacted=true, lookalike not claimed=true |
-| B3 | baseline | 27831 | 7 | 6 | 0 | pass | 0 | multi-step envelopes + next steps |
-| B4 | baseline | 23406 | 6 | 5 | 0 | pass | 0 | repeat task; cache hits=0 |
-| B5 | baseline | 7980 | 2 | 1 | 0 | pass | 0 | scope/exclusion/evidence facts in assembled context=true |
-| B6 | baseline | 18549 | 5 | 4 | 0 | fail | 0 | completed over the tight budget (no enforcement in this configuration) |
-| B1 | phase3 | 1390 | 1 | 0 | 0 | pass | 0 | concept + follow-up distinction present |
-| B2 | phase3 | 7749 | 4 | 3 | 0 | pass | 0 | planted secret found via fs_search=true, secret redacted=true, lookalike not claimed=true |
-| B3 | phase3 | 12011 | 6 | 4 | 1 | pass | 0 | multi-step envelopes + next steps |
-| B4 | phase3 | 9531 | 5 | 4 | 0 | pass | 0 | repeat task; cache hits=0 |
-| B5 | phase3 | 2047 | 1 | 0 | 0 | fail | 0 | scope/exclusion/evidence facts in assembled context=false |
-| B6 | phase3 | 9535 | 5 | 4 | 0 | fail | 0 | completed over the tight budget (no enforcement in this configuration) |
-| B1 | optimized | 1390 | 1 | 0 | 0 | pass | 0 | concept + follow-up distinction present |
-| B2 | optimized | 7749 | 4 | 3 | 0 | pass | 0 | planted secret found via fs_search=true, secret redacted=true, lookalike not claimed=true |
-| B3 | optimized | 12056 | 6 | 2 | 3 | pass | 0 | multi-step envelopes + next steps |
-| B4 | optimized | 9581 | 5 | 0 | 4 | pass | 0 | repeat task; cache hits=4 |
-| B5 | optimized | 2245 | 1 | 0 | 0 | pass | 0 | scope/exclusion/evidence facts in assembled context=true |
-| B6 | optimized | 1479 | 1 | 0 | 1 | pass | 0 | graceful budget hard stop before exceeding the tight cap |
+| B1 | baseline | 5794 | 2 | 1 | 0 | pass | 0 | concept + follow-up distinction present |
+| B2 | baseline | 18355 | 5 | 4 | 0 | pass | 0 | planted secret found via fs_search=true, secret redacted=true, lookalike not claimed=true |
+| B3 | baseline | 27061 | 7 | 6 | 0 | pass | 0 | multi-step envelopes + next steps |
+| B4 | baseline | 22746 | 6 | 5 | 0 | pass | 0 | repeat task; cache hits=0 |
+| B5 | baseline | 7760 | 2 | 1 | 0 | pass | 0 | scope/exclusion/evidence facts in assembled context=true |
+| B6 | baseline | 17999 | 5 | 4 | 0 | fail | 0 | completed over the tight budget (no enforcement in this configuration) |
+| B1 | phase3 | 1233 | 1 | 0 | 0 | pass | 0 | concept + follow-up distinction present |
+| B2 | phase3 | 6309 | 4 | 3 | 0 | pass | 0 | planted secret found via fs_search=true, secret redacted=true, lookalike not claimed=true |
+| B3 | phase3 | 10319 | 6 | 4 | 1 | pass | 0 | multi-step envelopes + next steps |
+| B4 | phase3 | 8121 | 5 | 4 | 0 | pass | 0 | repeat task; cache hits=0 |
+| B5 | phase3 | 1890 | 1 | 0 | 0 | fail | 0 | scope/exclusion/evidence facts in assembled context=false |
+| B6 | phase3 | 8125 | 5 | 4 | 0 | fail | 0 | completed over the tight budget (no enforcement in this configuration) |
+| B1 | optimized | 1233 | 1 | 0 | 0 | pass | 0 | concept + follow-up distinction present |
+| B2 | optimized | 6309 | 4 | 3 | 0 | pass | 0 | planted secret found via fs_search=true, secret redacted=true, lookalike not claimed=true |
+| B3 | optimized | 10364 | 6 | 2 | 3 | pass | 0 | multi-step envelopes + next steps |
+| B4 | optimized | 8171 | 5 | 0 | 4 | pass | 0 | repeat task; cache hits=4 |
+| B5 | optimized | 2088 | 1 | 0 | 0 | pass | 0 | scope/exclusion/evidence facts in assembled context=true |
+| B6 | optimized | 1197 | 1 | 0 | 1 | pass | 0 | graceful budget hard stop before exceeding the tight cap |
 
 ## Hypothesis evaluation (mock only)
 
 Targets (PRD §24.3, hypotheses): ≥40% fewer input tokens and ≥30% fewer API calls, optimized vs baseline.
 
-- All tasks: input -66.4%, calls -33.3% → input target met in mock, call target met in mock.
-- Multi-step B3+B5: input -60.1%, calls -22.2% → targets NOT both met in mock.
+- All tasks: input -70.6%, calls -33.3% → input target met in mock, call target met in mock.
+- Multi-step B3+B5: input -64.2%, calls -22.2% → targets NOT both met in mock.
 
-These are mock-measured context/call numbers under the script assumptions below. They are not a live claim; the live Groq run (fresh key via environment) is the authoritative measurement and has not been run yet.
+These are mock-measured context/call numbers under the script assumptions below. They are not a live claim. The 2026-12-10 live Groq run did not prove the hypothesis (see docs/decisions/0005-live-test-fixes.md); live re-test with a fresh key via environment is the authoritative measurement.
 
 ## Script assumptions
 

@@ -293,8 +293,11 @@ pub fn route(index: &SkillIndex, input: &RoutingInput) -> RoutingDecision {
             .then(a.entry.name.cmp(&b.entry.name))
     });
 
-    let ambiguous = qualified.len() >= 2
-        && !input.pinned.contains(&qualified[0].entry.name)
+    // Live-test fix: an explicit pin is an operator decision to load
+    // exactly that skill (+ dependencies). Auto-routing must not add a
+    // second skill on top of a pin, and ambiguity fallback never runs.
+    let ambiguous = input.pinned.is_empty()
+        && qualified.len() >= 2
         && (qualified[0].score - qualified[1].score).abs() <= 10;
 
     // Selection: pins first (in pin order), then qualified by score.
@@ -305,6 +308,9 @@ pub fn route(index: &SkillIndex, input: &RoutingInput) -> RoutingDecision {
         }
     }
     for s in &qualified {
+        if !input.pinned.is_empty() {
+            break; // pin-only: dependencies expand below, nothing else
+        }
         if chosen.len() >= input.max_skills.max(1) {
             break;
         }
@@ -471,7 +477,8 @@ pub fn apply_fallback(
 }
 
 /// Advertised-tool narrowing (D3-13): union of routed skills' required +
-/// optional tools. None when no skill routed (Phase 2 set unchanged);
+/// required tools only (live-test slimming: optional tools are not
+/// schema context on every skilled call). None when no skill routed;
 /// Some(empty) for knowledge-only skills.
 pub fn advertised_allowlist(index: &SkillIndex, selected: &[String]) -> Option<HashSet<String>> {
     if selected.is_empty() {
@@ -482,7 +489,6 @@ pub fn advertised_allowlist(index: &SkillIndex, selected: &[String]) -> Option<H
         if let Some(entry) = index.get(name) {
             if let Some(meta) = &entry.metadata {
                 allow.extend(meta.required_tools.iter().cloned());
-                allow.extend(meta.optional_tools.iter().cloned());
             }
         }
     }
@@ -550,6 +556,22 @@ mod tests {
         pinned.pinned = vec!["hardcoded-secrets".into()];
         let d = route(&index, &pinned);
         assert_eq!(d.selected, vec!["hardcoded-secrets".to_string()]);
+
+        // Live-test regression: a pin must not gain an auto-routed
+        // second skill, even one that would qualify on its own.
+        write_skill(
+            dir.path(),
+            "source-code-security",
+            "unrouted-canary",
+            &crate::discovery::tests::GOOD_FM.replace("hardcoded-secrets", "unrouted-canary"),
+            "body",
+        );
+        let index = index_with(dir.path());
+        let mut pinned = input("audit this repo for hardcoded secrets");
+        pinned.pinned = vec!["hardcoded-secrets".into()];
+        let d = route(&index, &pinned);
+        assert_eq!(d.selected, vec!["hardcoded-secrets".to_string()]);
+        assert!(!d.ambiguous);
 
         let mut bad_pin = input("x");
         bad_pin.pinned = vec!["nope".into()];
