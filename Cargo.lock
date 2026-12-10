@@ -1383,6 +1383,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustysec-report"
+version = "0.1.0"
+dependencies = [
+ "rustysec-core",
+ "rustysec-storage",
+ "rustysec-token",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "rustysec-skills"
 version = "0.1.0"
 dependencies = [

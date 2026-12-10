@@ -129,6 +129,8 @@ const ASSIGN_KEYS: &[&str] = &[
     "auth_token",
     "password",
     "passwd",
+    "private_key",
+    "client_secret",
     "secret",
     "token",
     "authorization",

@@ -9,6 +9,7 @@ members = [
     "crates/rustysec-context",
     "crates/rustysec-agent",
     "crates/rustysec-skills",
+    "crates/rustysec-report",
     "crates/rustysec-cli",
 ]
 
