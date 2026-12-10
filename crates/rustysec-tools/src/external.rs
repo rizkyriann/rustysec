@@ -217,8 +217,10 @@ fn is_executable(path: &Path) -> bool {
     }
 }
 
-/// Detect one adapter binary: config override → PATH, then a 5s
-/// argv version probe. No shell, no install attempts.
+/// Detect one adapter binary: config override → PATH, then a 15s
+/// argv version probe (semgrep --version alone takes ~5s cold on
+/// low-resource hardware; live-verified 2026-12-10). No shell, no
+/// install attempts.
 pub fn detect(settings: &ExternalSettings, tool: &str) -> Availability {
     let def = def_for(tool);
     if settings.disabled.iter().any(|d| d == tool) {
@@ -244,7 +246,7 @@ pub fn detect(settings: &ExternalSettings, tool: &str) -> Availability {
         &path,
         def.version_args,
         None,
-        Duration::from_secs(5),
+        Duration::from_secs(15),
         64 * 1024,
         None,
         &[],

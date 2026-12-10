@@ -106,3 +106,42 @@ fresh provider key via env, localhost lab fixture + planted-secret
 repo only. Verify Appendix C flag spellings against installed
 binaries first; record tool versions, envelope sizes, cache-hit age,
 and any deviation here before claiming live results.
+
+### Tool-level live verification 2026-12-10 (no LLM)
+
+Operator-installed on the VM at Rizky's approval (not product
+auto-install): gitleaks 8.30.1, subfinder 2.17.0, httpx 1.13.1,
+nuclei 3.11.1 (official GitHub release binaries in `~/.local/bin`,
+SHA-256 checksums verified OK), nuclei-templates commit
+712b9aab3a7cf589b0d04e03227215509770493d in `~/nuclei-templates`,
+semgrep 1.189.0 (pip venv, `~/.local/bin/semgrep` symlink) with a
+local verification rule in `~/.config/rustysec/semgrep-rules`
+(`tools.semgrep_rules_dir` / `tools.nuclei_templates_dir` set in user
+config). `tools doctor` reports all five available with versions
+(requires `~/.local/bin` on PATH).
+
+Appendix C verdicts against real binaries: all spellings correct —
+httpx `-follow-redirects=false` accepted and a 302 to an external
+host was not followed; nuclei `-disable-redirects`, `-exclude-hosts`,
+`-ni`, `-or`, `-ot`, `-etags` accepted; subfinder `-pc` exists;
+semgrep `--metrics=off` accepted; gitleaks `--redact` covers the
+JSON report file (Secret/Match written as REDACTED; parser drop is
+defense in depth). Two live-found bugs fixed: Phase 5 optional
+config keys were reported unknown (known-leaf list), and the 5s
+version probe timed out on semgrep (~5s cold) — raised to 15s.
+
+Adapter runs through the policy gate (planted-secret fixture +
+127.0.0.1 lab server, scope allowlist localhost only): gitleaks
+1 finding, envelope ~286 est. tokens, secret value absent from
+envelope/report; semgrep 1 finding, ~283; httpx 1 alive host
+(status/title/tech), ~137, repeat served from cache with age
+disclosed; out-of-scope httpx target blocked (scope error; CLI
+scan exit 3 with and without scope file); nuclei default profile
+0 findings on the lab server, ~109, wall 138s at rate 10/s over the
+full template set — default-profile scans are slow on low-resource
+hardware, noted for profile narrowing. Subfinder not run against
+any domain (D5-16 lab-only); flags/version verified only.
+
+Remaining for full live smoke: fresh provider key via env, then
+`scripts/live-smoke-phase-5.sh` (LLM-mediated audit/scan + usage).
+PRD token/call hypothesis remains unproven live.

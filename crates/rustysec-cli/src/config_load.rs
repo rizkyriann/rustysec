@@ -102,6 +102,17 @@ fn known_leaf_paths() -> Vec<String> {
         "scope.scope_file",
         "logging.file",
         "context.max_context_tokens",
+        // Phase 5 external adapter paths (D5-3/D5-9/D5-10).
+        "tools.gitleaks_path",
+        "tools.semgrep_path",
+        "tools.subfinder_path",
+        "tools.httpx_path",
+        "tools.nuclei_path",
+        "tools.gitleaks_config",
+        "tools.semgrep_rules_dir",
+        "tools.nuclei_templates_dir",
+        "tools.nuclei_custom_templates_dir",
+        "tools.subfinder_provider_config",
     ] {
         out.push(extra.to_string());
     }
@@ -467,6 +478,27 @@ mod tests {
         );
         let flat = flatten(&loaded.config);
         assert!(!flat.iter().any(|(_, v)| v.contains("supersecretvalue123")));
+    }
+
+    #[test]
+    fn phase5_tool_keys_are_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg,
+            "[tools]\ngitleaks_path = \"/usr/bin/gitleaks\"\nsemgrep_rules_dir = \"/rules\"\nnuclei_templates_dir = \"/templates\"\nsubfinder_provider_config = \"/pc.yaml\"\n",
+        )
+        .unwrap();
+        let overrides = Overrides {
+            config_path: Some(cfg),
+            ..Default::default()
+        };
+        let loaded = load_with_env(&overrides, &no_env).unwrap();
+        assert!(loaded.unknown_keys.is_empty(), "{:?}", loaded.unknown_keys);
+        assert_eq!(
+            loaded.config.tools.semgrep_rules_dir.as_deref(),
+            Some("/rules")
+        );
     }
 
     #[test]

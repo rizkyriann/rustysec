@@ -13,6 +13,10 @@ fn run(home: &std::path::Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
         .env_remove("RUSTYSEC_API_KEY")
         .env_remove("RUSTYSEC_BASE_URL")
         .env_remove("RUSTYSEC_MODEL")
+        // Hermetic PATH: Phase 5 adapters must appear missing in
+        // tests regardless of operator-installed scanners (and
+        // version probes of real tools are slow).
+        .env("PATH", "/usr/bin:/bin")
         .current_dir(home);
     for (k, v) in envs {
         cmd.env(k, v);
