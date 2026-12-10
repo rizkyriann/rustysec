@@ -43,6 +43,16 @@ pub struct ExternalSettings {
     pub nuclei_custom_templates_dir: Option<PathBuf>,
     pub subfinder_provider_config: Option<PathBuf>,
     pub rate_per_second: u64,
+    /// Phase 10 Wave A operator-selected auth profile (`--auth`,
+    /// DX-12). Adapters that inject headers use it; the gate
+    /// validates binding per call. Never model-settable.
+    pub auth: Option<std::sync::Arc<crate::auth::AuthMaterial>>,
+    /// System Chrome for katana headless opt-in (DX-6).
+    pub chrome_path: Option<PathBuf>,
+    /// Test seam only (fake-binary fixtures): pretend the process
+    /// is privileged so nmap syn/udp/os argv can be snapshot-tested
+    /// unprivileged. Operator config never sets this.
+    pub assume_privileged: bool,
 }
 impl Default for ExternalSettings {
     fn default() -> Self {
@@ -56,6 +66,9 @@ impl Default for ExternalSettings {
             nuclei_custom_templates_dir: None,
             subfinder_provider_config: None,
             rate_per_second: 10,
+            auth: None,
+            chrome_path: None,
+            assume_privileged: false,
         }
     }
 }
@@ -100,7 +113,7 @@ pub struct ExternalDescriptor {
 }
 
 struct AdapterDef {
-    tool: &'static str,
+    pub(crate) tool: &'static str,
     binary: &'static str,
     version_args: &'static [&'static str],
     min_version: (u64, u64, u64),
@@ -154,6 +167,24 @@ const DEFS: &[AdapterDef] = &[
         risk_class: RiskClass::NetworkActive,
         cache_class: "active-network",
         install_hint: "install nuclei + templates yourself (https://github.com/projectdiscovery/nuclei); RustySec never downloads templates",
+    },
+    AdapterDef {
+        tool: "nmap_scan",
+        binary: "nmap",
+        version_args: &["-V"],
+        min_version: (7, 0, 0),
+        risk_class: RiskClass::NetworkActive,
+        cache_class: "active-network",
+        install_hint: "install nmap yourself and ensure it is on PATH or set tools.nmap_path; RustySec never bundles nmap (NPSL)",
+    },
+    AdapterDef {
+        tool: "katana_crawl",
+        binary: "katana",
+        version_args: &["-version"],
+        min_version: (1, 0, 0),
+        risk_class: RiskClass::NetworkActive,
+        cache_class: "active-network",
+        install_hint: "install katana yourself and ensure it is on PATH or set tools.katana_path",
     },
 ];
 
@@ -412,9 +443,9 @@ pub fn run_argv(
 }
 
 /// Per-task temp dir for target lists / report files; removed on drop.
-struct TempDir(PathBuf);
+pub(crate) struct TempDir(pub(crate) PathBuf);
 impl TempDir {
-    fn new(tag: &str) -> Result<Self, String> {
+    pub(crate) fn new(tag: &str) -> Result<Self, String> {
         let dir = std::env::temp_dir().join(format!(
             "rustysec-{tag}-{}-{}",
             std::process::id(),
@@ -438,33 +469,33 @@ impl Drop for TempDir {
 // ------------------------------------------------------------ shared bits
 
 #[derive(Clone)]
-struct Adapter {
+pub(crate) struct Adapter {
     tool: &'static str,
-    settings: ExternalSettings,
-    availability: Availability,
+    pub(crate) settings: ExternalSettings,
+    pub(crate) availability: Availability,
 }
 
 impl Adapter {
-    fn new(tool: &'static str, settings: &ExternalSettings) -> Self {
+    pub(crate) fn new(tool: &'static str, settings: &ExternalSettings) -> Self {
         Self {
             tool,
             settings: settings.clone(),
             availability: detect(settings, tool),
         }
     }
-    fn binary_path(&self) -> Option<PathBuf> {
+    pub(crate) fn binary_path(&self) -> Option<PathBuf> {
         match &self.availability {
             Availability::Available { path, .. } => Some(path.clone()),
             _ => None,
         }
     }
-    fn version(&self) -> String {
+    pub(crate) fn version(&self) -> String {
         match &self.availability {
             Availability::Available { version, .. } => version.clone(),
             _ => "unavailable".into(),
         }
     }
-    fn missing_outcome(&self) -> ToolOutcome {
+    pub(crate) fn missing_outcome(&self) -> ToolOutcome {
         let def = def_for(self.tool);
         ToolOutcome::error(
             ErrorCode::ToolMissing,
@@ -476,15 +507,82 @@ impl Adapter {
             ),
         )
     }
-    fn rate(&self, ctx: &ToolContext) -> u64 {
+    pub(crate) fn rate(&self, ctx: &ToolContext) -> u64 {
         match &ctx.scope {
             Some(scope) => scope.effective_rate_per_second(self.settings.rate_per_second),
             None => self.settings.rate_per_second.clamp(1, 100),
         }
     }
+    /// DX-16: the 10 req/s class ceiling applies to every Phase 10
+    /// network adapter; config/scope may only lower it.
+    pub(crate) fn rate_capped_10(&self, ctx: &ToolContext) -> u64 {
+        self.rate(ctx).clamp(1, 10)
+    }
+    /// Gate-side auth binding for this call (DX-12), when the
+    /// operator selected a profile.
+    pub(crate) fn auth_binding(&self, targets: &[String]) -> Option<crate::AuthBinding> {
+        self.settings
+            .auth
+            .as_ref()
+            .map(|material| crate::AuthBinding {
+                material: material.clone(),
+                targets: targets.to_vec(),
+            })
+    }
+    pub(crate) fn auth_cache_extra(&self) -> Vec<String> {
+        match &self.settings.auth {
+            Some(material) => vec![material.cache_key_component()],
+            None => Vec::new(),
+        }
+    }
 }
 
-fn finding(
+/// Add the operator auth label to normalized/redacted args so the
+/// approval prompt and audit show which profile will be used —
+/// label only, never header names/values (DX-12).
+pub(crate) fn with_auth_label(adapter: &Adapter, mut normalized: Value) -> Value {
+    if let Some(material) = &adapter.settings.auth
+        && let Some(obj) = normalized.as_object_mut()
+    {
+        obj.insert(
+            "auth_profile".into(),
+            Value::String(material.label().to_string()),
+        );
+    }
+    normalized
+}
+
+/// Inject `data.auth` disclosure + session-lost flag into an
+/// outcome (label/kind/expiry/hash-prefix only).
+pub(crate) fn add_auth_disclosure(
+    outcome: &mut ToolOutcome,
+    adapter: &Adapter,
+    session_lost: Option<bool>,
+) {
+    if let Some(material) = &adapter.settings.auth
+        && let Some(obj) = outcome.data.as_object_mut()
+    {
+        let mut block = material.disclosure(crate::cache::now_epoch_seconds());
+        if let Some(lost) = session_lost
+            && let Some(b) = block.as_object_mut()
+        {
+            b.insert("session_lost".into(), Value::Bool(lost));
+            b.insert(
+                "session_lost_detection".into(),
+                Value::String("heuristic (status/redirect/title)".into()),
+            );
+        }
+        obj.insert("auth".into(), block);
+        if session_lost == Some(true) {
+            outcome.warnings.push(format!(
+                "auth: session-lost (heuristic) for profile '{}' — results may be unauthenticated; re-add the profile",
+                material.label()
+            ));
+        }
+    }
+}
+
+pub(crate) fn finding(
     title: &str,
     severity: &str,
     asset: &str,
@@ -510,7 +608,7 @@ fn finding(
 /// Trim list fields until the serialized data fits the envelope cap
 /// (plan §11, ~4 chars/token). Counts in the envelope disclose the
 /// truncation; the summary is never dropped.
-fn cap_data(mut data: Value, cap_tokens: usize, list_fields: &[&str]) -> Value {
+pub(crate) fn cap_data(mut data: Value, cap_tokens: usize, list_fields: &[&str]) -> Value {
     let cap_chars = cap_tokens * 4;
     loop {
         if data.to_string().len() <= cap_chars {
@@ -533,7 +631,7 @@ fn cap_data(mut data: Value, cap_tokens: usize, list_fields: &[&str]) -> Value {
     }
 }
 
-fn clean_field(value: Option<&Value>, cap: usize) -> String {
+pub(crate) fn clean_field(value: Option<&Value>, cap: usize) -> String {
     let raw = match value {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Number(n)) => n.to_string(),
@@ -550,7 +648,7 @@ fn clean_field(value: Option<&Value>, cap: usize) -> String {
         .to_string()
 }
 
-fn parse_jsonl(bytes: &[u8], max_records: usize) -> (Vec<Value>, usize, bool) {
+pub(crate) fn parse_jsonl(bytes: &[u8], max_records: usize) -> (Vec<Value>, usize, bool) {
     let text = String::from_utf8_lossy(bytes);
     let mut records = Vec::new();
     let mut malformed = 0usize;
@@ -598,7 +696,7 @@ fn validate_target(raw: &str) -> Result<String, ToolError> {
     })
 }
 
-fn validate_targets(raw: &[String]) -> Result<Vec<String>, ToolError> {
+pub(crate) fn validate_targets(raw: &[String]) -> Result<Vec<String>, ToolError> {
     if raw.is_empty() {
         return Err(ToolError::validation("targets must not be empty"));
     }
@@ -683,12 +781,14 @@ impl Tool for GitleaksScan {
             scope_check: ScopeCheck::Filesystem(vec![a.path.clone()]),
             cache_extra: vec![format!("gitleaks@{}", adapter.version())],
             revalidate: a.revalidate,
+            auth: None,
+            requires_privilege: false,
             execute: Box::new(move |ctx, resolved| run_gitleaks(&adapter, &a, ctx, &resolved[0])),
         })
     }
 }
 
-fn descriptor(adapter: &Adapter) -> ExternalDescriptor {
+pub(crate) fn descriptor(adapter: &Adapter) -> ExternalDescriptor {
     let def = def_for(adapter.tool);
     ExternalDescriptor {
         tool: def.tool,
@@ -852,7 +952,7 @@ fn suppression_disclosure(root: &Path, names: &[&str]) -> Vec<String> {
         .collect()
 }
 
-fn timeout_or_failed(tool: &str, error: String) -> ToolOutcome {
+pub(crate) fn timeout_or_failed(tool: &str, error: String) -> ToolOutcome {
     if error.contains("timed out") || error.contains("cancelled") {
         ToolOutcome::error(ErrorCode::Timeout, format!("{tool} {error}"))
     } else {
@@ -860,7 +960,7 @@ fn timeout_or_failed(tool: &str, error: String) -> ToolOutcome {
     }
 }
 
-fn tool_failed(tool: &str, out: &RunOutput) -> ToolOutcome {
+pub(crate) fn tool_failed(tool: &str, out: &RunOutput) -> ToolOutcome {
     let stderr = clean_field(
         Some(&Value::String(
             String::from_utf8_lossy(&out.stderr).to_string(),
@@ -882,7 +982,7 @@ fn tool_failed(tool: &str, out: &RunOutput) -> ToolOutcome {
     outcome
 }
 
-fn parse_failed(tool: &str, error: String, raw: Vec<u8>) -> ToolOutcome {
+pub(crate) fn parse_failed(tool: &str, error: String, raw: Vec<u8>) -> ToolOutcome {
     let mut outcome = ToolOutcome::error(
         ErrorCode::ParseFailed,
         format!("{tool} output could not be parsed: {error}; raw evidence preserved"),
@@ -955,6 +1055,8 @@ impl Tool for SemgrepScan {
             scope_check: ScopeCheck::Filesystem(vec![a.path.clone()]),
             cache_extra: vec![format!("semgrep@{}", adapter.version()), rules_hash],
             revalidate: a.revalidate,
+            auth: None,
+            requires_privilege: false,
             execute: Box::new(move |ctx, resolved| run_semgrep(&adapter, &a, ctx, &resolved[0])),
         })
     }
@@ -1200,6 +1302,8 @@ impl Tool for SubfinderEnum {
             scope_check: ScopeCheck::NetworkDomain(domain.clone()),
             cache_extra: vec![format!("subfinder@{}", adapter.version())],
             revalidate: a.revalidate,
+            auth: None,
+            requires_privilege: false,
             execute: Box::new(move |ctx, _resolved| {
                 run_subfinder(&adapter, &domain, a.revalidate, ctx)
             }),
@@ -1360,24 +1464,31 @@ impl Tool for HttpxProbe {
             .map_err(|e| ToolError::validation(format!("invalid arguments: {e}")))?;
         let targets = validate_targets(&a.targets)?;
         let adapter = self.0.clone();
-        let normalized = json!({"targets": targets, "revalidate": a.revalidate});
+        let normalized = with_auth_label(
+            &adapter,
+            json!({"targets": targets, "revalidate": a.revalidate}),
+        );
         let label = format!("{} target(s)", targets.len());
+        let mut cache_extra = vec![format!("httpx@{}", adapter.version())];
+        cache_extra.extend(adapter.auth_cache_extra());
         Ok(PreparedCall {
             tool: "httpx_probe".into(),
             risk_class: RiskClass::NetworkActive,
             target: Some(label),
             canonical_args: normalized.to_string(),
-            normalized_args: normalized,
-            args_redacted: args.clone(),
+            normalized_args: normalized.clone(),
+            args_redacted: normalized,
             scope_check: ScopeCheck::NetworkMulti(targets.clone()),
-            cache_extra: vec![format!("httpx@{}", adapter.version())],
+            cache_extra,
             revalidate: a.revalidate,
+            auth: adapter.auth_binding(&targets),
+            requires_privilege: false,
             execute: Box::new(move |ctx, _resolved| run_httpx(&adapter, &targets, ctx)),
         })
     }
 }
 
-fn write_target_file(
+pub(crate) fn write_target_file(
     temp: &TempDir,
     scope: &crate::scope::NetworkScope,
     intent: &[String],
@@ -1446,6 +1557,20 @@ fn run_httpx(adapter: &Adapter, intent: &[String], ctx: &ToolContext) -> ToolOut
         argv.push("-deny");
         argv.push(&deny_joined);
     }
+    // DX-13: auth via 0600 header file; only the path enters argv.
+    // (httpx -H file semantics: unverified against a live binary,
+    // see decision 0013; nuclei -H file verified from --help.)
+    let auth_file_s;
+    if let Some(material) = &adapter.settings.auth {
+        match material.write_header_file(&temp.0) {
+            Ok(path) => {
+                auth_file_s = path.to_string_lossy().to_string();
+                argv.push("-H");
+                argv.push(&auth_file_s);
+            }
+            Err(e) => return ToolOutcome::error(ErrorCode::ToolFailed, e),
+        }
+    }
     let out = match run_argv(
         &binary,
         &argv,
@@ -1459,12 +1584,28 @@ fn run_httpx(adapter: &Adapter, intent: &[String], ctx: &ToolContext) -> ToolOut
         Err(e) => return timeout_or_failed("httpx", e),
     };
     if out.exit_status != Some(0) {
-        return tool_failed("httpx", &out);
+        let mut outcome = tool_failed("httpx", &out);
+        if let Some(material) = &adapter.settings.auth {
+            outcome.raw = material.scrub_bytes(&outcome.raw);
+            outcome.summary = material.scrub(&outcome.summary);
+        }
+        return outcome;
     }
-    match parse_httpx(&out.stdout, scope) {
+    // Scrub auth material from raw output before parse/persist.
+    let stdout = match &adapter.settings.auth {
+        Some(material) => material.scrub_bytes(&out.stdout),
+        None => out.stdout.clone(),
+    };
+    match parse_httpx(&stdout, scope) {
         Ok(mut outcome) => {
             outcome.exit_status = out.exit_status;
             outcome.raw_truncated = out.stdout_truncated;
+            let session_lost = if adapter.settings.auth.is_some() {
+                Some(httpx_session_lost(&outcome))
+            } else {
+                None
+            };
+            add_auth_disclosure(&mut outcome, adapter, session_lost);
             if dropped > 0 {
                 outcome.warnings.push(format!(
                     "{dropped} intent target(s) dropped as out-of-scope/excluded"
@@ -1477,8 +1618,26 @@ fn run_httpx(adapter: &Adapter, intent: &[String], ctx: &ToolContext) -> ToolOut
             }
             outcome
         }
-        Err(e) => parse_failed("httpx", e, out.stdout.clone()),
+        Err(e) => parse_failed("httpx", e, stdout),
     }
+}
+
+/// Session-loss heuristic over parsed httpx hosts (plan §5.1).
+fn httpx_session_lost(outcome: &ToolOutcome) -> bool {
+    let Some(hosts) = outcome.data.get("hosts").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    !hosts.is_empty()
+        && hosts.iter().all(|h| {
+            crate::auth::session_lost_heuristic(
+                h.get("status").and_then(|v| v.as_u64()).unwrap_or(0),
+                h.get("redirect_target")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(""),
+                h.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+                h.get("url").and_then(|v| v.as_str()).unwrap_or(""),
+            )
+        })
 }
 
 /// Parse httpx JSONL; final URLs re-validated through scope.
@@ -1635,20 +1794,26 @@ impl Tool for NucleiScan {
                 .and_then(|d| crate::cache::dir_metadata_hash(d))
                 .unwrap_or_else(|| "user-default-templates".into()),
         };
-        let normalized =
-            json!({"targets": targets, "profile": a.profile, "revalidate": a.revalidate});
+        let normalized = with_auth_label(
+            &adapter,
+            json!({"targets": targets, "profile": a.profile, "revalidate": a.revalidate}),
+        );
         let label = format!("{} target(s) profile={}", targets.len(), a.profile);
+        let mut cache_extra = vec![format!("nuclei@{}", adapter.version()), templates_hash];
+        cache_extra.extend(adapter.auth_cache_extra());
         let profile = a.profile.clone();
         Ok(PreparedCall {
             tool: "nuclei_scan".into(),
             risk_class: risk,
             target: Some(label),
             canonical_args: normalized.to_string(),
-            normalized_args: normalized,
-            args_redacted: args.clone(),
+            normalized_args: normalized.clone(),
+            args_redacted: normalized,
             scope_check: ScopeCheck::NetworkMulti(targets.clone()),
-            cache_extra: vec![format!("nuclei@{}", adapter.version()), templates_hash],
+            cache_extra,
             revalidate: a.revalidate,
+            auth: adapter.auth_binding(&targets),
+            requires_privilege: false,
             execute: Box::new(move |ctx, _resolved| run_nuclei(&adapter, &targets, &profile, ctx)),
         })
     }
@@ -1733,6 +1898,19 @@ fn run_nuclei(
         argv.push("-exclude-hosts");
         argv.push(&exclude_s);
     }
+    // DX-13: auth via 0600 header file (nuclei -H accepts a file;
+    // verified from installed nuclei --help, decision 0013).
+    let auth_file_s;
+    if let Some(material) = &adapter.settings.auth {
+        match material.write_header_file(&temp.0) {
+            Ok(path) => {
+                auth_file_s = path.to_string_lossy().to_string();
+                argv.push("-H");
+                argv.push(&auth_file_s);
+            }
+            Err(e) => return ToolOutcome::error(ErrorCode::ToolFailed, e),
+        }
+    }
     let out = match run_argv(
         &binary,
         &argv,
@@ -1746,12 +1924,24 @@ fn run_nuclei(
         Err(e) => return timeout_or_failed("nuclei", e),
     };
     if out.exit_status != Some(0) {
-        return tool_failed("nuclei", &out);
+        let mut outcome = tool_failed("nuclei", &out);
+        if let Some(material) = &adapter.settings.auth {
+            outcome.raw = material.scrub_bytes(&outcome.raw);
+            outcome.summary = material.scrub(&outcome.summary);
+        }
+        return outcome;
     }
-    match parse_nuclei(&out.stdout, scope) {
+    let stdout = match &adapter.settings.auth {
+        Some(material) => material.scrub_bytes(&out.stdout),
+        None => out.stdout.clone(),
+    };
+    match parse_nuclei(&stdout, scope) {
         Ok(mut outcome) => {
             outcome.exit_status = out.exit_status;
             outcome.raw_truncated = out.stdout_truncated;
+            // Nuclei findings alone cannot prove session state:
+            // disclose auth use without a session-lost claim.
+            add_auth_disclosure(&mut outcome, adapter, None);
             if dropped > 0 {
                 outcome.warnings.push(format!(
                     "{dropped} intent target(s) dropped as out-of-scope/excluded"
@@ -1764,7 +1954,7 @@ fn run_nuclei(
             }
             outcome
         }
-        Err(e) => parse_failed("nuclei", e, out.stdout.clone()),
+        Err(e) => parse_failed("nuclei", e, stdout),
     }
 }
 
@@ -1837,7 +2027,8 @@ pub fn parse_nuclei(
     Ok(outcome)
 }
 
-/// Register all five adapters (detection runs once here).
+/// Register all adapters: Phase 5 five + Phase 10 Wave A
+/// nmap/katana (detection runs once here).
 pub fn register_adapters(registry: &mut crate::Registry, settings: &ExternalSettings) {
     registry.register(Box::new(GitleaksScan(Adapter::new(
         "gitleaks_scan",
@@ -1853,6 +2044,7 @@ pub fn register_adapters(registry: &mut crate::Registry, settings: &ExternalSett
     ))));
     registry.register(Box::new(HttpxProbe(Adapter::new("httpx_probe", settings))));
     registry.register(Box::new(NucleiScan(Adapter::new("nuclei_scan", settings))));
+    crate::wave_a::register_wave_a(registry, settings);
 }
 
 #[cfg(test)]
@@ -2289,5 +2481,95 @@ mod tests {
             0,
         );
         assert_eq!(out.envelope.error_code, Some(ErrorCode::Validation));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn httpx_nuclei_auth_header_file_injection_and_session_lost() {
+        // DX-12/13: operator profile injected via 0600 header file;
+        // value never in argv/envelope; login redirect = session-lost.
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = ExternalSettings::default();
+        for (tool, binary, version) in [
+            ("httpx_probe", "httpx", "1.6.0"),
+            ("nuclei_scan", "nuclei", "3.3.0"),
+        ] {
+            let body = format!(
+                "prev=\"\"; for a in \"$@\"; do if [ \"$prev\" = \"-H\" ]; then stat -c '%a' \"$a\" >> \"{}/argv.log\"; grep -c '^Cookie:' \"$a\" >> \"{}/argv.log\"; fi; prev=\"$a\"; done; echo '{{\"url\":\"https://www.example.com\",\"host\":\"www.example.com\",\"status_code\":302,\"location\":\"/login.php\",\"title\":\"Login PHPSESSID=synthetic-session-value-0001\",\"template-id\":\"t\",\"info\":{{\"severity\":\"info\",\"name\":\"x\"}},\"matched-at\":\"https://www.example.com\",\"host\":\"https://www.example.com\"}}'",
+                dir.path().display(),
+                dir.path().display()
+            );
+            let path = fake_binary(dir.path(), binary, version, &body);
+            settings.binary_paths.insert(tool.into(), path);
+        }
+        let vault = crate::auth::AuthVault::new(dir.path());
+        vault
+            .add(
+                "lab",
+                "PHPSESSID=synthetic-session-value-0001; security=low",
+                &scope().hash,
+                &["www.example.com".into()],
+                12,
+                false,
+                crate::cache::now_epoch_seconds(),
+            )
+            .unwrap();
+        settings.auth = Some(std::sync::Arc::new(vault.load("lab").unwrap()));
+        let mut gate = gate_with(&settings, true, dir.path());
+        let out = gate.process(
+            "httpx_probe",
+            r#"{"targets":["www.example.com"]}"#,
+            &mut ApproveOnce,
+            0,
+        );
+        assert_eq!(
+            out.envelope.status,
+            crate::envelope::Status::Ok,
+            "{}",
+            out.envelope.summary
+        );
+        assert_eq!(out.envelope.data["auth"]["profile"], "lab");
+        assert_eq!(out.envelope.data["auth"]["session_lost"], true);
+        assert!(
+            out.envelope
+                .warnings
+                .iter()
+                .any(|w| w.contains("session-lost")),
+            "{:?}",
+            out.envelope.warnings
+        );
+        assert!(!out.envelope.data.to_string().contains("synthetic-session"));
+        let out = gate.process(
+            "nuclei_scan",
+            r#"{"targets":["www.example.com"]}"#,
+            &mut ApproveOnce,
+            0,
+        );
+        assert_eq!(out.envelope.status, crate::envelope::Status::Ok);
+        assert_eq!(out.envelope.data["auth"]["profile"], "lab");
+        assert!(out.envelope.data["auth"].get("session_lost").is_none());
+        let argv_log = std::fs::read_to_string(dir.path().join("argv.log")).unwrap();
+        assert!(argv_log.contains("-H "), "{argv_log}");
+        assert_eq!(argv_log.matches("\n600\n").count(), 2, "{argv_log}");
+        assert!(!argv_log.contains("synthetic-session"), "{argv_log}");
+        // Normalized args carry the label only (approval/audit surface).
+        let registry = crate::registry::phase5_registry(&settings);
+        let prepared = registry
+            .get("katana_crawl")
+            .unwrap()
+            .prepare(&serde_json::json!({"targets":["www.example.com"]}))
+            .unwrap();
+        assert!(
+            prepared
+                .normalized_args
+                .to_string()
+                .contains("\"auth_profile\":\"lab\"")
+        );
+        assert!(
+            !prepared
+                .normalized_args
+                .to_string()
+                .contains("synthetic-session")
+        );
+        assert!(prepared.cache_extra.iter().any(|e| e.starts_with("auth@")));
     }
 }

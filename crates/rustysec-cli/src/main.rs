@@ -7,6 +7,7 @@
 
 mod benchmark;
 mod config_load;
+mod phase10_cli;
 mod phase6_cli;
 mod phase8_cli;
 #[cfg(feature = "tui")]
@@ -74,6 +75,8 @@ pub(crate) struct ChatOptions {
     /// Phase 6: network work requires a scope (scan); resume without
     /// a matching scope exits 3 instead of local-only resume.
     pub(crate) require_scope: bool,
+    /// Phase 10 Wave A operator auth profile label (`--auth`).
+    pub(crate) auth_profile: Option<String>,
 }
 
 #[derive(Parser, Debug)]
@@ -88,7 +91,7 @@ skills (no catalog is shipped), enforced token budgets with soft warnings and ha
 budgeted context assembly with deterministic compression, a persistent tool-output cache \
 with age disclosure, evidence-slice retrieval, approval prompts, scope enforcement, a basic \
 guided audit command, configuration management, and token/cost usage reporting by phase/task \
-with cache and estimator statistics. Phase 6 adds session list/show/resume/delete/export/import, a durable findings store, explicit long-term memory, and data status/check/prune/backup/restore/audit-verify (offline). Phase 5 adds external adapters (gitleaks, semgrep, subfinder, httpx, nuclei; user-installed only), a guided scan command, and tools list|doctor.\n\n\
+with cache and estimator statistics. Phase 6 adds session list/show/resume/delete/export/import, a durable findings store, explicit long-term memory, and data status/check/prune/backup/restore/audit-verify (offline). Phase 5 adds external adapters (gitleaks, semgrep, subfinder, httpx, nuclei; user-installed only), a guided scan command, and tools list|doctor. Phase 10 Wave A adds nmap/katana adapters and an auth-session vault (auth add|list|show|forget; scan/chat --auth <profile>, header values never model-visible).\n\n\
 Exit codes: 0 success · 1 general error · 2 usage/config/not-found error · \
 3 policy/scope block · 4 budget/context hard stop · 5 provider error · \
 6 tool/no-progress/limit · 130 user interrupt · 141 broken pipe (SIGPIPE).\n\n\
@@ -204,6 +207,10 @@ enum Command {
         /// Force a reference slice: <skill>:<file> (repeatable, debugging)
         #[arg(long = "reference")]
         references: Vec<String>,
+        /// Auth profile label from `rustysec auth add` (operator-only;
+        /// model sees the label, never header values)
+        #[arg(long = "auth")]
+        auth: Option<String>,
         /// Resume an existing session by id/prefix (Phase 6)
         #[arg(long = "session")]
         session: Option<String>,
@@ -235,7 +242,7 @@ enum Command {
     Scan {
         /// Target domain/host/URL (must be in the scope file)
         target: String,
-        /// Pin a scanner step (repeatable, executed deterministically by Rust before synthesis): subfinder_enum|httpx_probe|nuclei_scan
+        /// Pin a scanner step (repeatable, executed deterministically by Rust before synthesis): subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl
         #[arg(long = "tool")]
         tools: Vec<String>,
         /// Pre-approve a risk class for this run (repeatable)
@@ -255,6 +262,9 @@ enum Command {
         allow_missing_tools: bool,
         #[arg(long = "reference")]
         references: Vec<String>,
+        /// Auth profile label from `rustysec auth add` (authenticated scan)
+        #[arg(long = "auth")]
+        auth: Option<String>,
         /// Resume an existing session by id/prefix (scope hash must match)
         #[arg(long = "session")]
         session: Option<String>,
@@ -269,6 +279,12 @@ enum Command {
     Tools {
         #[command(subcommand)]
         action: ToolsAction,
+    },
+    /// Auth-session vault: add/list/show/forget (offline; material
+    /// via stdin/--from-file only, bound to scope + hosts + expiry)
+    Auth {
+        #[command(subcommand)]
+        action: phase10_cli::AuthAction,
     },
     /// Basic guided read-only audit of a local path
     Audit {
@@ -662,6 +678,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
             trust_project_skills,
             allow_missing_tools,
             references,
+            auth,
             session,
             title,
             store_transcript,
@@ -692,9 +709,11 @@ fn run(cli: &Cli) -> CliResult<u8> {
                 title: title.clone(),
                 transcript_mode: transcript_flag(*store_transcript, *no_transcript),
                 require_scope: true,
+                auth_profile: auth.clone(),
             },
         ),
         Some(Command::Tools { action }) => tools_command(cli, action),
+        Some(Command::Auth { action }) => phase10_cli::auth_command(cli, action),
         Some(Command::Skills { action }) => skills_command(cli, action),
         Some(Command::Session { action }) => phase6_cli::session_command(cli, action),
         Some(Command::Findings { action }) => phase6_cli::findings_command(cli, action),
@@ -722,6 +741,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
             trust_project_skills,
             allow_missing_tools,
             references,
+            auth,
             session,
             title,
             store_transcript,
@@ -747,6 +767,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
                 title: title.clone(),
                 transcript_mode: transcript_flag(*store_transcript, *no_transcript),
                 require_scope: false,
+                auth_profile: auth.clone(),
             },
         ),
         Some(Command::Audit {
@@ -814,6 +835,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
                     title: title.clone(),
                     transcript_mode: transcript_flag(*store_transcript, *no_transcript),
                     require_scope: false,
+                    auth_profile: None,
                 },
             )
         }
@@ -1190,6 +1212,8 @@ fn external_settings_from_config(cfg: &rustysec_core::Config) -> ExternalSetting
         ("subfinder_enum", &cfg.tools.subfinder_path),
         ("httpx_probe", &cfg.tools.httpx_path),
         ("nuclei_scan", &cfg.tools.nuclei_path),
+        ("nmap_scan", &cfg.tools.nmap_path),
+        ("katana_crawl", &cfg.tools.katana_path),
     ] {
         if let Some(path) = path {
             settings
@@ -1222,6 +1246,11 @@ fn external_settings_from_config(cfg: &rustysec_core::Config) -> ExternalSetting
         .subfinder_provider_config
         .as_ref()
         .map(|p| config_load::expand_home(p));
+    settings.chrome_path = cfg
+        .tools
+        .chrome_path
+        .as_ref()
+        .map(|p| config_load::expand_home(p));
     settings
 }
 
@@ -1250,6 +1279,10 @@ fn tools_command(cli: &Cli, action: &ToolsAction) -> CliResult<u8> {
     require_valid(&loaded)?;
     let settings = external_settings_from_config(&loaded.config);
     let descriptors = rustysec_tools::external::descriptors(&settings);
+    // Auth profile presence (labels/expiry only, DX-12).
+    let auth_profiles = rustysec_tools::auth::AuthVault::new(&loaded.paths.data_dir)
+        .list()
+        .unwrap_or_default();
     if cli.json {
         let items: Vec<serde_json::Value> = descriptors
             .iter()
@@ -1267,7 +1300,14 @@ fn tools_command(cli: &Cli, action: &ToolsAction) -> CliResult<u8> {
             .collect();
         println!(
             "{}",
-            serde_json::to_string_pretty(&serde_json::json!({"tools": items})).unwrap()
+            serde_json::to_string_pretty(&serde_json::json!({
+                "tools": items,
+                "auth_profiles": auth_profiles.iter().map(|m| serde_json::json!({
+                    "label": m.label, "kind": m.kind.as_str(),
+                    "expired": m.expired(rustysec_tools::cache::now_epoch_seconds()),
+                })).collect::<Vec<_>>(),
+            }))
+            .unwrap()
         );
         return Ok(0);
     }
@@ -1285,6 +1325,21 @@ fn tools_command(cli: &Cli, action: &ToolsAction) -> CliResult<u8> {
         }
     }
     if matches!(action, ToolsAction::Doctor) {
+        let now = rustysec_tools::cache::now_epoch_seconds();
+        if auth_profiles.is_empty() {
+            println!(
+                "auth profiles: none (add with `rustysec --scope scope.toml auth add <label>`)"
+            );
+        } else {
+            for meta in &auth_profiles {
+                println!(
+                    "auth profile: {} ({}, {})",
+                    meta.label,
+                    meta.kind.as_str(),
+                    rustysec_tools::auth::expiry_phrase(meta.expires_at_epoch, now)
+                );
+            }
+        }
         println!(
             "rate cap: {} req/s injected (scope may lower); nuclei templates: {}; semgrep rules: {}",
             settings.rate_per_second,
@@ -1322,6 +1377,16 @@ pub(crate) fn guided_scan_plan(
     target: &str,
     tools: &[String],
     quiet: bool,
+) -> CliResult<(String, Vec<GuidedToolCall>)> {
+    guided_scan_plan_auth(cli, target, tools, quiet, None)
+}
+
+pub(crate) fn guided_scan_plan_auth(
+    cli: &Cli,
+    target: &str,
+    tools: &[String],
+    quiet: bool,
+    auth_profile: Option<&str>,
 ) -> CliResult<(String, Vec<GuidedToolCall>)> {
     let loaded = load_config(cli)?;
     require_valid(&loaded)?;
@@ -1367,15 +1432,43 @@ pub(crate) fn guided_scan_plan(
             ),
         ));
     }
+    // Auth binding pre-check (DX-12): fail before any provider
+    // call when the profile is unknown/expired/misbound.
+    let auth_label = match auth_profile {
+        Some(label) => {
+            let vault = rustysec_tools::auth::AuthVault::new(&loaded.paths.data_dir);
+            let material = vault.load(label).map_err(|e| CliError::new(2, e))?;
+            material
+                .validate_binding(
+                    &scope.hash,
+                    &[target.to_string()],
+                    rustysec_tools::cache::now_epoch_seconds(),
+                )
+                .map_err(|e| CliError::new(3, e))?;
+            Some(material.model_label(rustysec_tools::cache::now_epoch_seconds()))
+        }
+        None => None,
+    };
     let settings = external_settings_from_config(cfg);
     let descriptors = rustysec_tools::external::descriptors(&settings);
     for tool in tools {
+        if !matches!(
+            tool.as_str(),
+            "subfinder_enum" | "httpx_probe" | "nuclei_scan" | "nmap_scan" | "katana_crawl"
+        ) {
+            return Err(CliError::new(
+                2,
+                format!(
+                    "unknown scanner tool '{tool}' (subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl)"
+                ),
+            ));
+        }
         match descriptors.iter().find(|d| d.tool == tool) {
             None => {
                 return Err(CliError::new(
                     2,
                     format!(
-                        "unknown scanner tool '{tool}' (subfinder_enum|httpx_probe|nuclei_scan)"
+                        "unknown scanner tool '{tool}' (subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl)"
                     ),
                 ));
             }
@@ -1451,14 +1544,20 @@ pub(crate) fn guided_scan_plan(
                     }
                     serde_json::json!({"domain": target})
                 }
-                "httpx_probe" => serde_json::json!({"targets": [target]}),
+                "httpx_probe" | "katana_crawl" => serde_json::json!({"targets": [target]}),
+                "nmap_scan" => {
+                    serde_json::json!({"targets": [target], "profile": "connect"})
+                }
                 _ => serde_json::json!({"targets": [target], "profile": "default"}),
             };
             guided.push(GuidedToolCall {
                 tool: tool.clone(),
                 arguments,
                 targets_from_previous: i > 0
-                    && matches!(tool.as_str(), "httpx_probe" | "nuclei_scan"),
+                    && matches!(
+                        tool.as_str(),
+                        "httpx_probe" | "nuclei_scan" | "katana_crawl" | "nmap_scan"
+                    ),
             });
         }
     }
@@ -1478,8 +1577,12 @@ pub(crate) fn guided_scan_plan(
             settings.rate_per_second
         );
     }
+    let auth_note = match &auth_label {
+        Some(label) => format!(" Authenticated with {label}; header values are never shown."),
+        None => String::new(),
+    };
     let prompt = format!(
-        "Summarize the deterministic scanner results for the in-scope target {target} (steps: {steps}). Cite evidence IDs, disclose errors, blocked steps, and cache status, and never invent results or widen scope."
+        "Summarize the deterministic scanner results for the in-scope target {target} (steps: {steps}).{auth_note} Cite evidence IDs, disclose errors, blocked steps, cache status, and any session-lost warning, and never invent results or widen scope."
     );
     Ok((prompt, guided))
 }
@@ -1489,7 +1592,13 @@ pub(crate) fn scan_command(
     tools: &[String],
     options: &ChatOptions,
 ) -> CliResult<u8> {
-    let (prompt, guided) = guided_scan_plan(cli, target, tools, cli.quiet)?;
+    let (prompt, guided) = guided_scan_plan_auth(
+        cli,
+        target,
+        tools,
+        cli.quiet,
+        options.auth_profile.as_deref(),
+    )?;
     let mut options = options.clone();
     options.guided_tools = guided;
     let words: Vec<String> = prompt.split_whitespace().map(|w| w.to_string()).collect();
@@ -3163,7 +3272,29 @@ pub(crate) fn prepare_chat(
         }
         None => None,
     };
-    let scope_summary = match (&scope_path, &network_scope) {
+    // Phase 10 Wave A auth profile (DX-12): resolve + binding
+    // pre-check before any provider call. The model sees only the
+    // label/kind/expiry appended to the scope summary below.
+    let auth_material: Option<std::sync::Arc<rustysec_tools::auth::AuthMaterial>> = match &options
+        .auth_profile
+    {
+        Some(label) => {
+            let Some(scope) = &network_scope else {
+                return Err(CliError::new(
+                    3,
+                    "--auth requires a network scope file (--scope): profiles are bound to a scope hash",
+                ));
+            };
+            let vault = rustysec_tools::auth::AuthVault::new(&loaded.paths.data_dir);
+            let material = vault.load(label).map_err(|e| CliError::new(2, e))?;
+            material
+                .validate_binding(&scope.hash, &[], rustysec_tools::cache::now_epoch_seconds())
+                .map_err(|e| CliError::new(3, e))?;
+            Some(std::sync::Arc::new(material))
+        }
+        None => None,
+    };
+    let mut scope_summary = match (&scope_path, &network_scope) {
         (Some(_path), Some(scope)) => format!(
             // No scope file path in model context (live DVWA finding:
             // the model echoed it); name + hash identify the scope.
@@ -3183,6 +3314,12 @@ pub(crate) fn prepare_chat(
         ),
         _ => "no network scope file (network-active tools require one)".to_string(),
     };
+    if let Some(material) = &auth_material {
+        scope_summary.push_str(&format!(
+            "; {}; header values are never shown to the model",
+            material.model_label(rustysec_tools::cache::now_epoch_seconds())
+        ));
+    }
 
     // Phase 6 resume pre-checks (plan §4.4, D6-3/D6-4): resolve the
     // session, re-validate scope hash, and check cumulative budget
@@ -3596,8 +3733,10 @@ pub(crate) fn prepare_chat(
     };
 
     let gate = if tools_enabled {
+        let mut external_settings = external_settings_from_config(cfg);
+        external_settings.auth = auth_material.clone();
         let mut gate = PolicyGate::new(
-            phase5_registry(&external_settings_from_config(cfg)),
+            phase5_registry(&external_settings),
             GateConfig {
                 mode,
                 autonomy,

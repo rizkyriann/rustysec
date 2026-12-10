@@ -29,6 +29,9 @@ const REGISTRY_TOOLS: &[(&str, &str)] = &[
     ("subfinder", "subfinder_enum"),
     ("httpx", "httpx_probe"),
     ("nuclei", "nuclei_scan"),
+    // Phase 10 Wave A adapters.
+    ("nmap", "nmap_scan"),
+    ("katana", "katana_crawl"),
 ];
 
 /// Tools with no RustySec adapter: recorded as provenance only (DC-7).
@@ -59,13 +62,11 @@ const UNMAPPED_TOOLS: &[&str] = &[
     "jadx",
     "john",
     "jq",
-    "katana",
     "kerbrute",
     "linkfinder",
     "metasploit",
     "mimikatz",
     "nikto",
-    "nmap",
     "paramspider",
     "restler",
     "sqlmap",
@@ -1692,6 +1693,28 @@ mod tests {
         );
         assert!(compat.provenance.iter().any(|p| p.key == "license"));
         assert!(d.issues.iter().any(|i| i.message.contains("interactsh")));
+    }
+
+    #[test]
+    fn wave_a_tools_derive_as_required_tools() {
+        // Phase 10 Wave A: nmap/katana mentions in a tools context
+        // map to the new adapters (availability flips with the
+        // detected binaries); they are no longer unmapped mentions.
+        let d = derive_from(
+            "name: recon-ports\ndescription: Use when mapping ports and crawling a target.\n",
+            "# Recon\n\n## Tools\n\n```\nnmap -sV example.com\nkatana -u https://example.com\n```\n",
+            "recon/recon-ports/SKILL.md",
+            "recon-ports",
+        );
+        let meta = d.metadata.expect("compat metadata");
+        assert_eq!(meta.required_tools, vec!["katana_crawl", "nmap_scan"]);
+        let compat = d.compat.unwrap();
+        assert!(!compat.unmapped_tool_mentions.contains(&"nmap".to_string()));
+        assert!(
+            !compat
+                .unmapped_tool_mentions
+                .contains(&"katana".to_string())
+        );
     }
 
     #[test]

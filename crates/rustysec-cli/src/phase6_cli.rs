@@ -672,6 +672,7 @@ pub fn session_command(cli: &Cli, action: &SessionAction) -> CliResult<u8> {
                     None
                 },
                 require_scope: false,
+                auth_profile: None,
             };
             chat_command(cli, prompt, &options)
         }
@@ -1998,6 +1999,7 @@ pub fn data_command(cli: &Cli, action: &DataAction) -> CliResult<u8> {
                         "evidence_copy": evidence_copy,
                         "evidence_path": loaded.paths.data_dir.join("evidence").display().to_string(),
                         "evidence_bytes": status.evidence_bytes,
+                        "auth_profiles_included": false,
                     }))
                     .unwrap()
                 );
@@ -2005,6 +2007,10 @@ pub fn data_command(cli: &Cli, action: &DataAction) -> CliResult<u8> {
                 println!(
                     "backup written: {} ({} bytes, schema v{}, sha256 {}, 0600)",
                     report.path, report.bytes, report.schema_version, report.sha256
+                );
+                println!(
+                    "auth profiles NOT included: {} (credential material is never backed up; re-add profiles after restore)",
+                    loaded.paths.data_dir.join("auth").display()
                 );
                 match &evidence_copy {
                     Some(dst) => println!("evidence copied to {dst}"),

@@ -98,7 +98,10 @@ impl CacheSettings {
     }
     fn ttl_hours(&self, tool: &str) -> u64 {
         // Phase 5 classes (D5-12): active network 2h, passive/local 24h.
-        if matches!(tool, "shell_template" | "httpx_probe" | "nuclei_scan") {
+        if matches!(
+            tool,
+            "shell_template" | "httpx_probe" | "nuclei_scan" | "nmap_scan" | "katana_crawl"
+        ) {
             self.active_ttl_hours
         } else {
             self.passive_ttl_hours
@@ -114,9 +117,8 @@ pub fn cache_kind_for(tool: &str) -> Option<CacheKind> {
     match tool {
         "fs_hash" => Some(CacheKind::FileHash),
         "fs_list" | "fs_read" | "fs_search" | "fs_diff" | "shell_template" | "gitleaks_scan"
-        | "semgrep_scan" | "subfinder_enum" | "httpx_probe" | "nuclei_scan" => {
-            Some(CacheKind::ToolOutput)
-        }
+        | "semgrep_scan" | "subfinder_enum" | "httpx_probe" | "nuclei_scan" | "nmap_scan"
+        | "katana_crawl" => Some(CacheKind::ToolOutput),
         _ => None,
     }
 }

@@ -391,6 +391,23 @@ pub fn normalize_target(raw: &str) -> Option<String> {
     }
 }
 
+/// Host part of a target (`host`, `host:port`, `[ipv6]:port`, or
+/// http(s) URL), lowercased, or `None` when unparseable. Used by the
+/// auth vault host allowlist (DX-12) and nmap target generation.
+pub fn target_host(raw: &str) -> Option<String> {
+    parse_target(raw).map(|t| t.host)
+}
+
+/// `host:port` target spelling for post-filtering one service
+/// (IPv6 hosts bracketed), so port-scoped scope entries apply.
+pub fn host_port_target(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 fn ip_in_cidr(ip: IpAddr, network: IpAddr, bits: u8) -> bool {
     match (ip, network) {
         (IpAddr::V4(a), IpAddr::V4(n)) => {

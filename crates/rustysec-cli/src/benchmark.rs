@@ -171,6 +171,7 @@ pub struct ScannerEnvelope {
 fn scanner_envelopes() -> Vec<ScannerEnvelope> {
     use rustysec_tools::external::{parse_httpx, parse_nuclei, parse_subfinder};
     use rustysec_tools::scope::NetworkScope;
+    use rustysec_tools::wave_a::{parse_katana, parse_nmap};
     let scope = NetworkScope::parse(
         "allowlist=[\"example.com\",\"*.example.com\"]\nexclusions=[\"admin.example.com\"]\n",
     )
@@ -178,6 +179,8 @@ fn scanner_envelopes() -> Vec<ScannerEnvelope> {
     let mut subfinder = String::new();
     let mut httpx = String::new();
     let mut nuclei = String::new();
+    let mut katana = String::new();
+    let mut nmap = String::from("<nmaprun>");
     for i in 0..1000 {
         subfinder.push_str(&format!(
             "{{\"host\":\"h{i}.example.com\",\"source\":\"crtsh\"}}\n"
@@ -189,8 +192,16 @@ fn scanner_envelopes() -> Vec<ScannerEnvelope> {
             nuclei.push_str(&format!(
                 "{{\"template-id\":\"tpl-{i}\",\"info\":{{\"name\":\"Finding {i}\",\"severity\":\"medium\"}},\"matched-at\":\"https://h{i}.example.com\",\"host\":\"h{i}.example.com\"}}\n"
             ));
+            nmap.push_str(&format!(
+                "<host><status state=\"up\"/><address addr=\"192.0.2.1\"/><hostnames><hostname name=\"h{i}.example.com\"/></hostnames><ports><extraports state=\"closed\" count=\"97\"/><port protocol=\"tcp\" portid=\"443\"><state state=\"open\"/><service name=\"https\" product=\"nginx\" version=\"1.25\"/></port></ports></host>"
+            ));
         }
+        katana.push_str(&format!(
+            "{{\"request\":{{\"method\":\"GET\",\"endpoint\":\"https://h{}.example.com/item?id={i}\"}},\"response\":{{\"status_code\":200,\"technologies\":[\"nginx\"]}}}}\n",
+            i % 100
+        ));
     }
+    nmap.push_str("</nmaprun>");
     let measure = |tool: &str, raw: &str, outcome: rustysec_tools::ToolOutcome, cap: u64| {
         let envelope_est = mock_estimate(&outcome.data.to_string());
         ScannerEnvelope {
@@ -220,6 +231,19 @@ fn scanner_envelopes() -> Vec<ScannerEnvelope> {
             &nuclei,
             parse_nuclei(nuclei.as_bytes(), &scope).expect("parse"),
             1500,
+        ),
+        // Phase 10 Wave A (DX-18 caps, mock-measured).
+        measure(
+            "nmap_scan",
+            &nmap,
+            parse_nmap(nmap.as_bytes(), &scope).expect("parse"),
+            1200,
+        ),
+        measure(
+            "katana_crawl",
+            &katana,
+            parse_katana(katana.as_bytes(), &scope).expect("parse"),
+            1200,
         ),
     ]
 }
@@ -1214,7 +1238,7 @@ pub fn run_mock(runs: usize) -> Result<BenchmarkReport, String> {
             "Baseline still redacts secrets and enforces scope/approvals (plan §12.2); raw output is unfiltered-but-redacted and safety-capped, biasing baseline cheaper.".into(),
             "B3 fourth step is fs_hash instead of git history: the committed fixture is not a git repository and the harness does not spawn git.".into(),
             "Mock numbers measure context size and scripted call count only; live provider numbers require the gated live procedure.".into(),
-            "Phase 5 scanner envelopes measured over generated fixture records (1000 hosts, 100 findings); raw baseline is unfiltered JSONL size, mock only.".into(),
+            "Scanner envelopes measured over generated fixture records (1000 hosts/endpoints, 100 findings/nmap hosts); raw baseline is unfiltered output size, mock only.".into(),
             "Phase 6 resume scenario: cold-start call count (3) is a script assumption (2 re-derivation steps + final); naive/resume are 1 call each. Input figures are assembled-message estimates, mock only.".into(),
         ],
         scanner_envelopes: scanner_envelopes(),
@@ -1310,7 +1334,7 @@ pub fn render_markdown(report: &BenchmarkReport) -> String {
          They are not a live claim; the live Groq run (fresh key via environment) is the \
          authoritative measurement and has not been run yet.\n",
     );
-    out.push_str("\n## Phase 5 scanner envelopes (mock)\n\n");
+    out.push_str("\n## Scanner envelopes (mock, Phase 5 + Phase 10 Wave A)\n\n");
     out.push_str(
         "| Tool | Records | Raw est. tokens | Envelope est. tokens | Cap | Within cap |\n",
     );

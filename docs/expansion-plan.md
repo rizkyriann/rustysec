@@ -1,7 +1,8 @@
 # RustySec Expansion Plan — Phase 10: Tool Coverage + Penetration Knowledge
 
-Status: **plan only** (2026-12-11). No code is built by this document.
-Build starts only after Rizky approves the defaults in §3.
+Status: **Wave A implemented** (2026-12-11) after Rizky approved the
+defaults in §3; see `docs/decisions/0013-phase-10-expansion.md`.
+Waves B–D remain plan-only until their sequential builds.
 Predecessors: Phases 1–6, 8, 9 implemented; Phase 7 skill authoring
 skipped by owner decision (bring your own skills; compat adapter,
 decision 0011, loads the operator's 184-skill collection).

@@ -24,6 +24,29 @@ fn run(home: &std::path::Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
     cmd.output().unwrap()
 }
 
+fn run_stdin(home: &std::path::Path, args: &[&str], stdin_text: &str) -> Output {
+    use std::io::Write;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rustysec"));
+    cmd.args(args)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env_remove("RUSTYSEC_API_KEY")
+        .env("PATH", "/usr/bin:/bin")
+        .current_dir(home)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin_text.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
 fn stdout(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).to_string()
 }
@@ -83,6 +106,8 @@ fn phase5_tools_and_scan_exit_codes() {
             "subfinder_enum",
             "httpx_probe",
             "nuclei_scan",
+            "nmap_scan",
+            "katana_crawl",
         ] {
             assert!(text.contains(tool), "{args:?} missing {tool}: {text}");
         }
@@ -138,6 +163,111 @@ fn phase5_tools_and_scan_exit_codes() {
         stderr(&out).contains("no scanner tools available"),
         "{}",
         stderr(&out)
+    );
+}
+
+#[test]
+fn phase10_auth_vault_cli_flow_and_secrecy() {
+    let dir = tempfile::tempdir().unwrap();
+    let scope = dir.path().join("scope.toml");
+    std::fs::write(&scope, "name=\"dvwa\"\nallowlist=[\"127.0.0.1:8080\"]\n").unwrap();
+    let scope_arg = scope.to_string_lossy().to_string();
+    let secret = "synthetic-session-value-0001";
+    // Add via stdin (never argv): label/kind/expiry only in output.
+    let out = run_stdin(
+        dir.path(),
+        &["--scope", &scope_arg, "auth", "add", "dvwa-lab"],
+        &format!("PHPSESSID={secret}; security=low\n"),
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("dvwa-lab"), "{}", stdout(&out));
+    assert!(!stdout(&out).contains(secret));
+    assert!(!stderr(&out).contains(secret));
+    // Vault file is 0600 under data dir; secret only there.
+    let vault_file = dir.path().join(".local/share/rustysec/auth/dvwa-lab.toml");
+    assert!(vault_file.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&vault_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    // list/show/doctor: metadata only.
+    for args in [
+        vec!["auth", "list"],
+        vec!["auth", "show", "dvwa-lab"],
+        vec!["--json", "auth", "list"],
+        vec!["tools", "doctor"],
+    ] {
+        let out = run(dir.path(), &args, &[]);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {}", stderr(&out));
+        assert!(
+            stdout(&out).contains("dvwa-lab"),
+            "{args:?}: {}",
+            stdout(&out)
+        );
+        assert!(!stdout(&out).contains(secret), "{args:?} leaks secret");
+        assert!(
+            !stdout(&out).contains("PHPSESSID"),
+            "{args:?} leaks header name"
+        );
+    }
+    // Add without scope: exit 3. Unknown profile: exit 2.
+    let out = run_stdin(dir.path(), &["auth", "add", "other"], "a=b\n");
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    let out = run(dir.path(), &["auth", "show", "nope"], &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    // Scan --auth with a misbound target host: exit 3 before key check.
+    let other_scope = dir.path().join("other.toml");
+    std::fs::write(&other_scope, "allowlist=[\"example.com\"]\n").unwrap();
+    let other_arg = other_scope.to_string_lossy().to_string();
+    let out = run(
+        dir.path(),
+        &[
+            "--scope",
+            &other_arg,
+            "scan",
+            "example.com",
+            "--tool",
+            "katana_crawl",
+            "--auth",
+            "dvwa-lab",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert!(!stderr(&out).contains(secret));
+    // Pinned missing katana (hermetic PATH): exit 6 with hint.
+    let out = run(
+        dir.path(),
+        &[
+            "--scope",
+            &scope_arg,
+            "scan",
+            "127.0.0.1:8080",
+            "--tool",
+            "katana_crawl",
+            "--auth",
+            "dvwa-lab",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(6), "{}", stderr(&out));
+    assert!(stderr(&out).contains("katana"), "{}", stderr(&out));
+    // Forget requires --yes non-interactively, then deletes material.
+    let out = run(dir.path(), &["auth", "forget", "dvwa-lab"], &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(vault_file.is_file());
+    let out = run(dir.path(), &["auth", "forget", "dvwa-lab", "--yes"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(!vault_file.exists());
+    let out = run(dir.path(), &["auth", "list"], &[]);
+    assert!(
+        stdout(&out).contains("no auth profiles"),
+        "{}",
+        stdout(&out)
     );
 }
 

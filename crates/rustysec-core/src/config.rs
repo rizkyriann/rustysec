@@ -225,6 +225,14 @@ pub struct Tools {
     pub httpx_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nuclei_path: Option<String>,
+    // Phase 10 Wave A adapters (DX-2/DX-5/DX-6).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nmap_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub katana_path: Option<String>,
+    /// System Chrome for katana headless opt-in (DX-6); never downloaded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chrome_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gitleaks_config: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -268,6 +276,9 @@ impl Default for Tools {
             subfinder_path: None,
             httpx_path: None,
             nuclei_path: None,
+            nmap_path: None,
+            katana_path: None,
+            chrome_path: None,
             gitleaks_config: None,
             semgrep_rules_dir: None,
             semgrep_registry_opt_in: false,
@@ -684,7 +695,13 @@ impl Config {
         for name in &self.tools.disabled_tools {
             if !matches!(
                 name.as_str(),
-                "gitleaks_scan" | "semgrep_scan" | "subfinder_enum" | "httpx_probe" | "nuclei_scan"
+                "gitleaks_scan"
+                    | "semgrep_scan"
+                    | "subfinder_enum"
+                    | "httpx_probe"
+                    | "nuclei_scan"
+                    | "nmap_scan"
+                    | "katana_crawl"
             ) {
                 errors.push(format!(
                     "tools.disabled_tools entry '{name}' is not a known external adapter"
@@ -697,6 +714,9 @@ impl Config {
             ("subfinder_path", &self.tools.subfinder_path),
             ("httpx_path", &self.tools.httpx_path),
             ("nuclei_path", &self.tools.nuclei_path),
+            ("nmap_path", &self.tools.nmap_path),
+            ("katana_path", &self.tools.katana_path),
+            ("chrome_path", &self.tools.chrome_path),
             ("gitleaks_config", &self.tools.gitleaks_config),
             ("semgrep_rules_dir", &self.tools.semgrep_rules_dir),
             ("nuclei_templates_dir", &self.tools.nuclei_templates_dir),

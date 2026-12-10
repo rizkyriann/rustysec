@@ -207,6 +207,24 @@ pub struct PolicyGate {
     evidence_provider: Option<Arc<dyn crate::evidence::EvidenceProvider>>,
 }
 
+/// Effective-root check for privileged profiles (nmap syn/udp/os,
+/// DX-2). Linux-first: `/proc/self/status` Uid line (real, effective,
+/// saved, fs); effective == 0 means raw sockets are available.
+pub fn is_privileged() -> bool {
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                let mut parts = rest.split_whitespace();
+                let _real = parts.next();
+                if let Some(effective) = parts.next() {
+                    return effective == "0";
+                }
+            }
+        }
+    }
+    false
+}
+
 fn redact_value(value: &Value) -> Value {
     match value {
         Value::String(s) => Value::String(rustysec_core::redact::redact(s)),
@@ -218,7 +236,12 @@ fn redact_value(value: &Value) -> Value {
                     if (lower.contains("api_key")
                         || lower.contains("secret")
                         || lower.contains("password")
-                        || lower == "token")
+                        || lower == "token"
+                        || lower == "cookie"
+                        || lower == "set-cookie"
+                        || lower == "authorization"
+                        || lower == "x-api-key"
+                        || lower == "x-auth-token")
                         && !v.is_null()
                     {
                         (k.clone(), Value::String("[REDACTED]".into()))
@@ -753,6 +776,75 @@ impl PolicyGate {
             ScopeCheck::None => (ScopeVerdict::NoScopeRequired, Vec::new()),
         };
 
+        // 2b. Phase 10 Wave A pre-approval checks (DX-2/DX-12): auth
+        // binding (scope hash + host allowlist + expiry) and root
+        // requirement fail closed before the approval prompt, so an
+        // operator never approves a call that cannot legitimately run.
+        if prepared.requires_privilege && !is_privileged() {
+            let _ = self.write_audit(
+                "privilege-blocked",
+                serde_json::json!({"tool": tool_name, "target": target_label}),
+            );
+            return self.finish_blocked(
+                &execution_id,
+                tool_name,
+                risk,
+                &args_redacted,
+                prepared.target.clone(),
+                verdict,
+                ErrorCode::ToolFailed,
+                format!(
+                    "Blocked: {tool_name} profile requires root privileges (raw sockets); re-run as root or use the unprivileged connect profile — no silent fallback"
+                ),
+                None,
+                false,
+            );
+        }
+        if let Some(binding) = &prepared.auth {
+            let scope_hash = self.scope_hash().unwrap_or_default();
+            match binding.material.validate_binding(
+                &scope_hash,
+                &binding.targets,
+                crate::cache::now_epoch_seconds(),
+            ) {
+                Ok(()) => {
+                    let _ = self.write_audit(
+                        "auth-used",
+                        serde_json::json!({
+                            "tool": tool_name,
+                            "auth_profile": binding.material.label(),
+                            "auth_kind": binding.material.kind().as_str(),
+                            "auth_hash_prefix": binding.material.hash_prefix(),
+                            "target": target_label,
+                        }),
+                    );
+                }
+                Err(e) => {
+                    let _ = self.write_audit(
+                        "auth-blocked",
+                        serde_json::json!({
+                            "tool": tool_name,
+                            "auth_profile": binding.material.label(),
+                            "auth_hash_prefix": binding.material.hash_prefix(),
+                            "target": target_label,
+                        }),
+                    );
+                    return self.finish_blocked(
+                        &execution_id,
+                        tool_name,
+                        risk,
+                        &args_redacted,
+                        prepared.target.clone(),
+                        verdict,
+                        ErrorCode::Scope,
+                        format!("Blocked: {e}"),
+                        None,
+                        false,
+                    );
+                }
+            }
+        }
+
         // 3. Approval.
         let (approval_id, approval_decision) = match self.approval_requirement(risk, &target_label)
         {
@@ -1216,6 +1308,8 @@ mod tests {
                 },
                 cache_extra: Vec::new(),
                 revalidate: false,
+                auth: None,
+                requires_privilege: false,
                 execute: Box::new(|_ctx: &ToolContext, _| {
                     ToolOutcome::ok(
                         "dummy ok",

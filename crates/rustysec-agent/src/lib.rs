@@ -366,7 +366,9 @@ fn preflight(
 }
 
 /// Hosts handed from one guided step to the next (decision 0007):
-/// subfinder `data.subdomains[]`, httpx `data.hosts[].url`. Envelope
+/// subfinder `data.subdomains[]`, httpx `data.hosts[].url`, and
+/// Phase 10 `data.handoff_targets[]` (nmap HTTP services, katana
+/// parameterized endpoints). Envelope
 /// data is already scope-post-filtered by the adapters; the gate
 /// re-checks every target on the next step regardless.
 fn extract_handoff_hosts(envelope: &CompactToolResult) -> Vec<String> {
@@ -383,6 +385,17 @@ fn extract_handoff_hosts(envelope: &CompactToolResult) -> Vec<String> {
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
         }));
+    }
+    if let Some(targets) = envelope
+        .data
+        .get("handoff_targets")
+        .and_then(|v| v.as_array())
+    {
+        hosts.extend(
+            targets
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string())),
+        );
     }
     hosts.sort();
     hosts.dedup();

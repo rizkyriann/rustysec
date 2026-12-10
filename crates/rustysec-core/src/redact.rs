@@ -34,6 +34,7 @@ fn is_secret_char(c: char) -> bool {
 /// assignments, and PEM private-key blocks.
 pub fn redact(text: &str) -> String {
     let mut out = redact_pem(text);
+    out = redact_cookie_headers(&out);
     out = redact_assignments(&out);
     out = redact_bearer(&out);
     for prefix in PREFIXES {
@@ -121,6 +122,65 @@ fn redact_bearer(text: &str) -> String {
     out
 }
 
+/// Phase 10 Wave A (DX-12): `Cookie:` / `Set-Cookie:` header values
+/// are session material. Redact the whole value to end-of-line (or
+/// closing quote), including every `name=value;` pair — the generic
+/// assignment redactor would stop at the first `;` and leak the rest.
+fn redact_cookie_headers(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut idx = 0;
+    loop {
+        // Earliest cookie/set-cookie header start at or after idx,
+        // at a word boundary (start, whitespace, quote, or `{`/`[`).
+        let mut best: Option<(usize, usize)> = None; // (pos, value_start)
+        for name in ["set-cookie", "cookie"] {
+            let mut search = idx;
+            while let Some(pos) = lower[search..].find(name) {
+                let abs = search + pos;
+                let boundary = abs == 0
+                    || matches!(
+                        text.as_bytes()[abs - 1],
+                        b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b'{' | b'[' | b','
+                    );
+                let after = abs + name.len();
+                let tail = &text[after..];
+                let trimmed = tail.trim_start_matches([' ', '\t', '"', '\'']);
+                if boundary && (trimmed.starts_with(':') || trimmed.starts_with('=')) {
+                    let value_start = text.len() - trimmed.len() + 1;
+                    if best.map(|(b, _)| abs < b).unwrap_or(true) {
+                        best = Some((abs, value_start));
+                    }
+                    break;
+                }
+                search = abs + name.len();
+                if search >= text.len() {
+                    break;
+                }
+            }
+        }
+        let Some((_pos, value_start)) = best else {
+            out.push_str(&text[idx..]);
+            break;
+        };
+        // Skip spaces after the separator, then redact to EOL/quote.
+        let rest = &text[value_start..];
+        let spaces = rest.len() - rest.trim_start_matches([' ', '\t', '"', '\'']).len();
+        let val_begin = value_start + spaces;
+        let val = &text[val_begin..];
+        let end_rel = val.find(['\n', '\r', '"']).unwrap_or(val.len());
+        if end_rel == 0 {
+            out.push_str(&text[idx..val_begin]);
+            idx = val_begin;
+            continue;
+        }
+        out.push_str(&text[idx..val_begin]);
+        out.push_str(MASK);
+        idx = val_begin + end_rel;
+    }
+    out
+}
+
 const ASSIGN_KEYS: &[&str] = &[
     "api_key",
     "apikey",
@@ -134,6 +194,10 @@ const ASSIGN_KEYS: &[&str] = &[
     "secret",
     "token",
     "authorization",
+    "x-api-key",
+    "x-auth-token",
+    "cookie",
+    "set-cookie",
 ];
 
 fn redact_assignments(text: &str) -> String {
@@ -236,6 +300,23 @@ mod tests {
         assert!(!s.contains("supersecretvalue123"), "{s}");
         let s = redact("password: hunter2hunter2");
         assert!(!s.contains("hunter2"), "{s}");
+    }
+
+    #[test]
+    fn redacts_cookie_and_set_cookie_headers() {
+        // Every pair after the first `;` must go too (DX-12 corpus).
+        let s = redact("Cookie: PHPSESSID=synthetic-session-1; security=low; theme=dark");
+        assert!(!s.contains("synthetic-session-1"), "{s}");
+        assert!(!s.contains("security=low"), "{s}");
+        assert!(s.contains(MASK), "{s}");
+        let s = redact("set-cookie: session=synthetic-session-2; Path=/; HttpOnly\nnext line");
+        assert!(!s.contains("synthetic-session-2"), "{s}");
+        assert!(s.contains("next line"), "{s}");
+        let s = redact(r#"{"Cookie": "PHPSESSID=synthetic-session-3; security=low"}"#);
+        assert!(!s.contains("synthetic-session-3"), "{s}");
+        assert!(!s.contains("security=low"), "{s}");
+        // Ordinary prose mentioning cookies is untouched.
+        assert_eq!(redact("the cookie jar is empty"), "the cookie jar is empty");
     }
 
     #[test]

@@ -121,10 +121,43 @@ never auto-installed or downloaded:
 | subfinder | network-passive | passive sources only |
 | httpx | network-active | redirects not followed; rate capped |
 | nuclei | network-active | OAST off, tag allowlist, templates user-installed |
+| nmap | network-active | `-sT` connect + version-light by default (no root); SYN/UDP/OS/NSE profiles are intrusive, approve-each; NSE allowlist only; never bundled (NPSL) |
+| katana | network-active | fqdn scope forced, raw/body omitted, endpoint inventory only (query parameter names, never values); JS/known-files/form/headless opt-ins are intrusive, approve-each; headless uses your system Chrome only |
 
 Injected policy flags always apply: rate cap 10 req/s (scope may lower),
 no redirect following, no OAST/interactsh, intrusive template classes
 excluded. Missing or too-old tools are not advertised to the model.
+
+### Authenticated testing (auth-session vault)
+
+Operator-supplied session material for authorized authenticated testing,
+kept out of the model entirely:
+
+```bash
+# Cookie/header from stdin or --from-file only (never argv/chat):
+printf 'PHPSESSID=...; security=low\n' | \
+  rustysec --scope lab-scope.toml auth add dvwa-lab
+rustysec auth list            # label/kind/hosts/expiry only
+rustysec --scope lab-scope.toml scan 127.0.0.1:8080 \
+  --tool katana_crawl --auth dvwa-lab --approve-class network-active
+rustysec auth forget dvwa-lab
+```
+
+- Stored `0600` in `<data-dir>/auth/` (dir `0700`), bound to the scope
+  hash + host allowlist + mandatory expiry (default 12 h, max 168 h).
+  A different scope, an out-of-allowlist target, or an expired profile
+  blocks before approval — never silently downgrades to unauthenticated.
+- The model sees only `auth profile "dvwa-lab" (cookie, expires in …)`.
+  Header names/values never enter model context, logs, findings,
+  reports, or the audit chain (label + hash prefix only).
+- Injection is a `0600` header file passed by path to httpx/nuclei/
+  katana (`-H <file>`); nmap has no safe header channel, so auth is
+  disclosed as unused there. Results disclose the profile used and a
+  heuristic session-lost flag (login redirect/401) so an expired
+  session is never mistaken for "nothing found".
+- At-rest protection is file permissions + your disk encryption (no
+  passphrase vault in v1). Profiles are excluded from backups/exports
+  and do not carry over session resume; re-supply `--auth` per run.
 
 ### Sessions, findings, and memory
 
@@ -244,6 +277,14 @@ rustysec --scope scope.toml scan example.com --tool httpx_probe \
 # Localhost lab on a non-standard port (e.g. DVWA)
 rustysec --scope lab-scope.toml scan 127.0.0.1:8080 --tool httpx_probe \
   --approve-class network-active
+
+# Phase 10 Wave A: port/service mapping + authenticated crawl
+rustysec --scope scope.toml scan example.com --tool nmap_scan \
+  --approve-class network-active
+printf 'PHPSESSID=...; security=low\n' | \
+  rustysec --scope lab-scope.toml auth add dvwa-lab
+rustysec --scope lab-scope.toml scan 127.0.0.1:8080 \
+  --tool katana_crawl --auth dvwa-lab --approve-class network-active
 
 # Your skills, native or Claude-style compat
 rustysec skills validate --skills-dir ~/my-skills

@@ -353,6 +353,8 @@ impl Tool for DummyTool {
             scope_check: ScopeCheck::Network(target),
             cache_extra: Vec::new(),
             revalidate: false,
+            auth: None,
+            requires_privilege: false,
             execute: Box::new(move |_ctx: &ToolContext, _| {
                 *executed.lock().unwrap() = true;
                 ToolOutcome::ok(

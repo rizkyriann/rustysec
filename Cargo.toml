@@ -45,6 +45,12 @@ tracing = "0.1"
 # only (no windows/derive-more/serde defaults).
 ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm", "crossterm_0_29", "layout-cache"] }
 crossterm = { version = "=0.29.0", default-features = false, features = ["event-stream", "bracketed-paste"] }
+# Phase 10 Wave A (DX-4, sole new dependency): quick-xml streaming
+# reader for nmap -oX output. No serde feature; exact pin because
+# pre-1.0 API churns between minors. Verified crates.io 2026-12-11:
+# 0.42.0 current. Hand-rolling an XML parser for adversarial scanner
+# output in a security tool is worse than this small dependency.
+quick-xml = { version = "=0.42.0", default-features = false }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "json", "std"] }
 
 [profile.release]

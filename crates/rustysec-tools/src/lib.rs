@@ -7,6 +7,7 @@
 //! redacted `tool-result/v1` envelope. This crate never imports provider
 //! code — proposals arrive as plain data.
 
+pub mod auth;
 pub mod cache;
 pub mod envelope;
 pub mod evidence;
@@ -17,6 +18,7 @@ pub mod ratelimit;
 pub mod registry;
 pub mod scope;
 pub mod shell;
+pub mod wave_a;
 
 use rustysec_core::{Mode, RiskClass};
 use serde_json::Value;
@@ -170,6 +172,23 @@ pub struct PreparedCall {
     /// Security revalidation: bypass cache read/write (plan §5.6).
     /// Set by guided forms / typed arg, disclosed in audit.
     pub revalidate: bool,
+    /// Phase 10 Wave A auth binding (DX-12): when the operator
+    /// selected an auth profile (`--auth`), adapters that inject
+    /// headers carry it here; the gate validates scope-hash/host/
+    /// expiry after the scope verdict and before approval.
+    pub auth: Option<AuthBinding>,
+    /// Phase 10 Wave A: profile needs root (nmap syn/udp/os, DX-2).
+    /// The gate refuses before approval when unprivileged — never a
+    /// silent fallback to a different scan type.
+    pub requires_privilege: bool,
+}
+
+/// Operator-selected auth material + the target set it will be used
+/// against, for gate-side binding validation (DX-12).
+#[derive(Clone)]
+pub struct AuthBinding {
+    pub material: std::sync::Arc<auth::AuthMaterial>,
+    pub targets: Vec<String>,
 }
 
 impl PreparedCall {
