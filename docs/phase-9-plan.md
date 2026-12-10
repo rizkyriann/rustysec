@@ -1,9 +1,11 @@
 # RustySec Phase 9 Implementation Plan — TUI
 
-Status: **plan only — not approved, not built.** Rizky asked to plan
-Phase 9 without building ("Rencanakan Phase 9 TUI, jangan build
-dulu", 2026-12-10). Build starts only after his separate approval of
-this plan and its defaults (§3).
+Status: **approved and building.** Rizky approved the plan
+defaults D9-1…D9-16 and build ("oke gas build", 2026-12-10).
+Part 1 (crate, entry, state machine, read-only screens, approval
+modal state machine) is implemented; part 2 (live agent wiring,
+approval bridge, actions) remains. See
+`docs/decisions/0010-phase-9-decisions.md` and `docs/tui.md`.
 
 Sources: PRD §6 (NG-5: CLI first, TUI later), §7.8 (FR-CLI-4),
 §8 (NFR-PERF-1/3, NFR-USE-1, NFR-SEC-1/2/3, NFR-PORT-1), §10.4

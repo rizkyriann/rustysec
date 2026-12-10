@@ -6,7 +6,11 @@ deterministic Rust code does everything it can locally, and the LLM is invoked
 only for judgment, with compact structured context. See
 [`docs/PRD.md`](docs/PRD.md) for the full product requirements.
 
-> **Status: Phase 8 (Reporting and Advanced Workflows) implemented.**
+> **Status: Phase 9 TUI part 1 implemented** (read-only screens,
+> approval modal state machine; live agent wiring is part 2) on top
+> of Phase 8 reporting. `rustysec tui` browses dashboard/usage,
+> sessions, findings, tools doctor, scope, and report preview with
+> zero tokens — see `docs/tui.md`.
 > Phase 7 skill authoring is skipped by the project owner (own skills;
 > engine from Phase 3). Deterministic offline reports (`rustysec report`)
 > render the findings store with zero LLM calls; narrative is opt-in
@@ -35,7 +39,8 @@ only for judgment, with compact structured context. See
 
 ## Build
 
-Requires stable Rust (edition 2024, `rust-version = 1.85`). Linux first.
+Requires stable Rust (edition 2024, `rust-version = 1.85`; the TUI crate needs 1.88 for ratatui). Linux first.
+`cargo build --release --no-default-features` builds without the TUI.
 
 ```sh
 cargo build --release
@@ -347,6 +352,22 @@ evidence IDs, and is rejected whole if it invents IDs, assets,
 severities, or CVSS numbers. See `docs/reporting.md` and
 `docs/examples/`.
 
+## Phase 9: terminal UI (part 1)
+
+```sh
+rustysec tui                                  # TTY required; global flags apply
+rustysec --mode audit --scope scope.toml tui
+```
+
+Dashboard/Usage, Sessions, Findings, Tools doctor, Scope viewer +
+matcher test, and Report preview over the same core APIs as the
+CLI; browsing spends zero tokens. The Agent screen is a
+prompt/scrollback placeholder in part 1 (no provider call on
+submit, labeled in-screen); live agent wiring, the approval
+bridge, and actions land in part 2. Approval modal rules (default
+Deny, 300 ms arming, Enter/Space/paste/mouse never approve, fixed
+keys) are implemented and tested. See `docs/tui.md`.
+
 ## Usage
 
 ```sh
@@ -372,7 +393,7 @@ network and no API key.
 budget/context hard stop (incl. exhausted resumed session) ·
 `5` provider error · `6` tool/no-progress/limit · `130` user interrupt.
 
-## Workspace layout (Phase 8)
+## Workspace layout (Phase 9 part 1)
 
 ```text
 crates/
@@ -385,6 +406,7 @@ crates/
   rustysec-skills/     instruction loading, skill discovery/validation/routing
   rustysec-agent/      classification, bounded loop, budget/routing integration
   rustysec-report/     report/v1 model, renderers, CVSS, narrative grounding
+  rustysec-tui/        terminal UI: state machine, screens, approval modal (feature `tui`)
   rustysec-cli/        binary `rustysec`: parsing, REPL, rendering, exit codes
 instructions/          runtime instruction files (loaded every task)
 skills/                skill contract: README + _template only, no catalog
@@ -399,6 +421,8 @@ docs/phase-4-plan.md   Phase 4 implementation plan
 docs/phase-5-plan.md   Phase 5 implementation plan
 docs/phase-6-plan.md   Phase 6 implementation plan
 docs/phase-8-plan.md   Phase 8 implementation plan (Phase 7 authoring skipped)
+docs/phase-9-plan.md   Phase 9 TUI plan (D9-1..D9-16)
+docs/tui.md            TUI guide (screens, keys, approval safety, config)
 docs/reporting.md      reporting guide (types, formats, narrative, workflows)
 docs/examples/         example reports from fixture data
 docs/storage.md        stored-data inventory, retention, deletion, backup
@@ -416,7 +440,8 @@ docs/live-smoke-phase-8.md  live verification Phase 8 narrative (fresh key)
 Dependency direction: `cli → agent → (token, context, skills, tools,
 providers, storage) → core` and `cli → report → (core, storage, token)`;
 the policy gate never depends on provider code and receives no skill
-input. The Phase 9 TUI crate does not exist yet. Skills are the project owner's
+input. The TUI (`cli → tui → (core, storage, tools, report)`) is
+presentation/input state only, behind the default-on `tui` feature. Skills are the project owner's
 own; the engine loads them — no skill content is authored in this repo
 (benchmark fixture skills are test data under `benchmarks/fixtures/`).
 
