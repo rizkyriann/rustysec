@@ -173,6 +173,7 @@ fn scanner_envelopes() -> Vec<ScannerEnvelope> {
     use rustysec_tools::scope::NetworkScope;
     use rustysec_tools::wave_a::{parse_katana, parse_nmap};
     use rustysec_tools::wave_b::{parse_ffuf, parse_trivy, parse_whatweb};
+    use rustysec_tools::wave_c::parse_dalfox;
     let scope = NetworkScope::parse(
         "allowlist=[\"example.com\",\"*.example.com\"]\nexclusions=[\"admin.example.com\"]\n",
     )
@@ -182,6 +183,7 @@ fn scanner_envelopes() -> Vec<ScannerEnvelope> {
     let mut nuclei = String::new();
     let mut katana = String::new();
     let mut ffuf = String::new();
+    let mut dalfox = String::from("{\"meta\":{\"total_requests\":9999,\"incomplete\":false}}\n");
     let mut whatweb_plugins = String::new();
     let mut trivy_results = String::new();
     let mut nmap = String::from("<nmaprun>");
@@ -204,6 +206,11 @@ fn scanner_envelopes() -> Vec<ScannerEnvelope> {
             "{{\"request\":{{\"method\":\"GET\",\"endpoint\":\"https://h{}.example.com/item?id={i}\"}},\"response\":{{\"status_code\":200,\"technologies\":[\"nginx\"]}}}}\n",
             i % 100
         ));
+        if i < 100 {
+            dalfox.push_str(&format!(
+                "{{\"type\":\"V\",\"detection_method\":\"dom-verification\",\"confidence\":\"high\",\"inject_type\":\"inHTML\",\"method\":\"GET\",\"data\":\"https://www.example.com/x?p{i}=a\",\"param\":\"p{i}\",\"location\":\"Query\",\"payload\":\"<svg onload=alert({i})>\",\"severity\":\"High\"}}\n"
+            ));
+        }
         ffuf.push_str(&format!(
             "{{\"input\":{{\"FUZZ\":\"path{i}\"}},\"status\":200,\"length\":{},\"words\":10,\"lines\":5,\"content-type\":\"text/html\",\"url\":\"https://www.example.com/path{i}\"}}\n",
             1000 + i
@@ -283,6 +290,13 @@ fn scanner_envelopes() -> Vec<ScannerEnvelope> {
             &whatweb,
             parse_whatweb(whatweb.as_bytes(), &scope, "https://www.example.com/").expect("parse"),
             600,
+        ),
+        // Phase 10 Wave C (DX-18 cap, mock-measured).
+        measure(
+            "dalfox_xss",
+            &dalfox,
+            parse_dalfox(dalfox.as_bytes(), &scope, "reflected").expect("parse"),
+            1000,
         ),
         measure(
             "trivy_scan",
@@ -1283,7 +1297,7 @@ pub fn run_mock(runs: usize) -> Result<BenchmarkReport, String> {
             "Baseline still redacts secrets and enforces scope/approvals (plan §12.2); raw output is unfiltered-but-redacted and safety-capped, biasing baseline cheaper.".into(),
             "B3 fourth step is fs_hash instead of git history: the committed fixture is not a git repository and the harness does not spawn git.".into(),
             "Mock numbers measure context size and scripted call count only; live provider numbers require the gated live procedure.".into(),
-            "Scanner envelopes measured over generated fixture records (1000 hosts/endpoints/ffuf results, 100 findings/nmap hosts/whatweb plugins/trivy results); raw baseline is unfiltered output size, mock only.".into(),
+            "Scanner envelopes measured over generated fixture records (1000 hosts/endpoints/ffuf results, 100 findings/nmap hosts/whatweb plugins/trivy results/dalfox findings); raw baseline is unfiltered output size, mock only. Validation probes are fixed-volume (1-4 requests, zero LLM calls) and are not envelope-measured.".into(),
             "Phase 6 resume scenario: cold-start call count (3) is a script assumption (2 re-derivation steps + final); naive/resume are 1 call each. Input figures are assembled-message estimates, mock only.".into(),
         ],
         scanner_envelopes: scanner_envelopes(),

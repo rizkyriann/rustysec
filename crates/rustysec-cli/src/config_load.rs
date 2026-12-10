@@ -116,6 +116,7 @@ fn known_leaf_paths() -> Vec<String> {
         "tools.trivy_path",
         "tools.ffuf_wordlist",
         "tools.trivy_cache_dir",
+        "tools.dalfox_path",
         "tools.gitleaks_config",
         "tools.semgrep_rules_dir",
         "tools.nuclei_templates_dir",

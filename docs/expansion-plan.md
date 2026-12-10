@@ -1,9 +1,15 @@
 # RustySec Expansion Plan — Phase 10: Tool Coverage + Penetration Knowledge
 
-Status: **Waves A and B implemented** (2026-12-11) after Rizky
-approved the defaults in §3; see
+Status: **Waves A, B, and C implemented** (2026-12-11) after
+Rizky approved the defaults in §3; see
 `docs/decisions/0013-phase-10-expansion.md`.
-Waves C–D remain plan-only until their sequential builds.
+Wave D remains plan-only until its sequential build.
+Wave C deviations from §7 as built: parameter mining is denied
+v1 (pinned/derived params required), blind/remote/WAF-evasion/
+custom-payload surfaces are denied rather than separately gated,
+the stored profile is implemented as a separate intrusive
+approve-each profile, and the validation probe transport is
+HTTP-only v1 (HTTPS findings get a typed limitation).
 Predecessors: Phases 1–6, 8, 9 implemented; Phase 7 skill authoring
 skipped by owner decision (bring your own skills; compat adapter,
 decision 0011, loads the operator's 184-skill collection).

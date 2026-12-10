@@ -111,6 +111,7 @@ fn phase5_tools_and_scan_exit_codes() {
             "ffuf_discover",
             "whatweb_fingerprint",
             "trivy_scan",
+            "dalfox_xss",
         ] {
             assert!(text.contains(tool), "{args:?} missing {tool}: {text}");
         }
@@ -2354,4 +2355,157 @@ fn skills_compat_opt_in_exit_codes_and_export() {
     );
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert!(stdout(&out).contains("1 compat"), "{}", stdout(&out));
+}
+
+// ------------------------------------------------- Phase 10 Wave C --
+
+#[test]
+fn wave_c_findings_validate_promotion_and_denial() {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    // Fake lab target: reflects the q parameter raw (DVWA-class).
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let counter = std::sync::Arc::new(AtomicUsize::new(0));
+    let server_counter = counter.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            server_counter.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 8192];
+            let read = stream.read(&mut buf).unwrap_or(0);
+            let text = String::from_utf8_lossy(&buf[..read]).to_string();
+            // Echo the decoded q value back unencoded.
+            let q = text
+                .split("q=")
+                .nth(1)
+                .unwrap_or("")
+                .split(|c: char| c.is_whitespace() || c == '&')
+                .next()
+                .unwrap_or("")
+                .replace("%22", "\"")
+                .replace("%27", "'")
+                .replace("%3C", "<")
+                .replace("%3E", ">");
+            let body = format!("<html>hello {q}</html>");
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    let scope_path = home.join("scope.toml");
+    std::fs::write(
+        &scope_path,
+        format!("name=\"lab\"\nallowlist=[\"127.0.0.1:{}\"]\n", addr.port()),
+    )
+    .unwrap();
+    let scope_arg = scope_path.to_str().unwrap().to_string();
+    let asset = format!("http://{addr}/vuln/xss/?q=test");
+    let out = run(
+        home,
+        &[
+            "findings",
+            "add",
+            "--title",
+            "Reflected XSS (dalfox V): param q",
+            "--asset",
+            &asset,
+            "--severity",
+            "high",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let find_id = stdout(&out).split_whitespace().nth(1).unwrap().to_string();
+    // Candidate -> unverified so promotion is the Wave C transition.
+    let out = run(home, &["findings", "status", &find_id, "unverified"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    // Dry-run: plan printed, zero requests.
+    let out = run(
+        home,
+        &[
+            "--scope",
+            &scope_arg,
+            "findings",
+            "validate",
+            &find_id,
+            "--dry-run",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("dry-run"), "{}", stdout(&out));
+    assert_eq!(counter.load(Ordering::SeqCst), 0);
+
+    // Non-interactive without --yes: denied, zero requests.
+    let out = run(
+        home,
+        &["--scope", &scope_arg, "findings", "validate", &find_id],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert_eq!(counter.load(Ordering::SeqCst), 0);
+
+    // Approved single run: marker probe promotes with evidence.
+    let out = run(
+        home,
+        &[
+            "--scope", &scope_arg, "findings", "validate", &find_id, "--yes",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("positive"), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("unverified -> validated"),
+        "{}",
+        stdout(&out)
+    );
+    assert_eq!(counter.load(Ordering::SeqCst), 2);
+    let out = run(home, &["--json", "findings", "show", &find_id], &[]);
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["finding"]["status"], "validated");
+    assert!(
+        !v["finding"]["evidence_ids"].as_array().unwrap().is_empty(),
+        "{v}"
+    );
+
+    // Secret findings are never probed.
+    let out = run(
+        home,
+        &[
+            "findings",
+            "add",
+            "--title",
+            "Hardcoded secret pattern: generic-api-key",
+            "--asset",
+            "config.txt:1",
+        ],
+        &[],
+    );
+    let secret_id = stdout(&out).split_whitespace().nth(1).unwrap().to_string();
+    let before = counter.load(Ordering::SeqCst);
+    let out = run(
+        home,
+        &[
+            "--scope", &scope_arg, "findings", "validate", &secret_id, "--yes",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert!(stderr(&out).contains("never validated"), "{}", stderr(&out));
+    assert_eq!(counter.load(Ordering::SeqCst), before);
+
+    // tools doctor lists dalfox_xss with v3 hint when missing.
+    let out = run(home, &["tools", "doctor"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("dalfox_xss"), "{}", stdout(&out));
 }

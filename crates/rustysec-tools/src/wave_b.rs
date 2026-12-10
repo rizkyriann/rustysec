@@ -970,13 +970,21 @@ pub fn parse_ffuf(bytes: &[u8], scope: &crate::scope::NetworkScope) -> Result<To
         .find(|(keyword, _)| haystack.contains(keyword))
         .unwrap_or(("", ""));
         if !keyword.is_empty() && row.status != 404 && findings.len() < 10 {
-            findings.push(finding(
+            let mut f = finding(
                 &format!("Discovered sensitive-looking path ({keyword}): {}", row.url),
                 severity,
                 &row.url,
                 "low",
                 "ffuf result re-validated in scope; content not fetched or verified",
-            ));
+            );
+            // Wave C validation hint: exposed-file re-probe.
+            if let Some(obj) = f.as_object_mut() {
+                obj.insert(
+                    "validation".into(),
+                    json!({"class": "exposed-file", "keyword": keyword, "status": row.status}),
+                );
+            }
+            findings.push(f);
         }
     }
     let handoff: Vec<String> = shown_rows

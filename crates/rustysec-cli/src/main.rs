@@ -91,7 +91,7 @@ skills (no catalog is shipped), enforced token budgets with soft warnings and ha
 budgeted context assembly with deterministic compression, a persistent tool-output cache \
 with age disclosure, evidence-slice retrieval, approval prompts, scope enforcement, a basic \
 guided audit command, configuration management, and token/cost usage reporting by phase/task \
-with cache and estimator statistics. Phase 6 adds session list/show/resume/delete/export/import, a durable findings store, explicit long-term memory, and data status/check/prune/backup/restore/audit-verify (offline). Phase 5 adds external adapters (gitleaks, semgrep, subfinder, httpx, nuclei; user-installed only), a guided scan command, and tools list|doctor. Phase 10 Wave A adds nmap/katana adapters and an auth-session vault (auth add|list|show|forget; scan/chat --auth <profile>, header values never model-visible). Wave B adds ffuf/whatweb/trivy adapters (operator wordlist + volume estimate, aggression-gated fingerprinting, offline-DB local SCA/misconfig).\n\n\
+with cache and estimator statistics. Phase 6 adds session list/show/resume/delete/export/import, a durable findings store, explicit long-term memory, and data status/check/prune/backup/restore/audit-verify (offline). Phase 5 adds external adapters (gitleaks, semgrep, subfinder, httpx, nuclei; user-installed only), a guided scan command, and tools list|doctor. Phase 10 Wave A adds nmap/katana adapters and an auth-session vault (auth add|list|show|forget; scan/chat --auth <profile>, header values never model-visible). Wave B adds ffuf/whatweb/trivy adapters (operator wordlist + volume estimate, aggression-gated fingerprinting, offline-DB local SCA/misconfig). Wave C adds the dalfox_xss adapter (dalfox v3, reflected-only default, intrusive approve-each, no cache) and the findings validation engine (findings validate: safe deterministic re-probes, promotion only with probe evidence, zero LLM calls).\n\n\
 Exit codes: 0 success · 1 general error · 2 usage/config/not-found error · \
 3 policy/scope block · 4 budget/context hard stop · 5 provider error · \
 6 tool/no-progress/limit · 130 user interrupt · 141 broken pipe (SIGPIPE).\n\n\
@@ -242,7 +242,7 @@ enum Command {
     Scan {
         /// Target domain/host/URL (must be in the scope file)
         target: String,
-        /// Pin a scanner step (repeatable, executed deterministically by Rust before synthesis): subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl|ffuf_discover|whatweb_fingerprint
+        /// Pin a scanner step (repeatable, executed deterministically by Rust before synthesis): subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl|ffuf_discover|whatweb_fingerprint|dalfox_xss
         #[arg(long = "tool")]
         tools: Vec<String>,
         /// Pre-approve a risk class for this run (repeatable)
@@ -364,7 +364,7 @@ enum Command {
         #[command(subcommand)]
         action: phase6_cli::SessionAction,
     },
-    /// Durable findings store: list/show/status/merge/add/delete/export (offline)
+    /// Durable findings store: list/show/status/validate/merge/add/delete/export
     Findings {
         #[command(subcommand)]
         action: phase6_cli::FindingsAction,
@@ -1222,6 +1222,7 @@ fn external_settings_from_config(cfg: &rustysec_core::Config) -> ExternalSetting
         ("ffuf_discover", &cfg.tools.ffuf_path),
         ("whatweb_fingerprint", &cfg.tools.whatweb_path),
         ("trivy_scan", &cfg.tools.trivy_path),
+        ("dalfox_xss", &cfg.tools.dalfox_path),
     ] {
         if let Some(path) = path {
             settings
@@ -1522,11 +1523,12 @@ pub(crate) fn guided_scan_plan_auth(
                 | "katana_crawl"
                 | "ffuf_discover"
                 | "whatweb_fingerprint"
+                | "dalfox_xss"
         ) {
             return Err(CliError::new(
                 2,
                 format!(
-                    "unknown scanner tool '{tool}' (subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl|ffuf_discover|whatweb_fingerprint)"
+                    "unknown scanner tool '{tool}' (subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl|ffuf_discover|whatweb_fingerprint|dalfox_xss)"
                 ),
             ));
         }
@@ -1535,7 +1537,7 @@ pub(crate) fn guided_scan_plan_auth(
                 return Err(CliError::new(
                     2,
                     format!(
-                        "unknown scanner tool '{tool}' (subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl|ffuf_discover|whatweb_fingerprint)"
+                        "unknown scanner tool '{tool}' (subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl|ffuf_discover|whatweb_fingerprint|dalfox_xss)"
                     ),
                 ));
             }
@@ -1654,6 +1656,19 @@ pub(crate) fn guided_scan_plan_auth(
                 }
                 "whatweb_fingerprint" => {
                     serde_json::json!({"target": target, "aggression": 1})
+                }
+                // Intrusive single-target pin: reflected profile
+                // only via guided scan; stored profile is a
+                // separate explicit tool call. Requires a
+                // parameterized URL (mining denied, DX-11).
+                "dalfox_xss" => {
+                    if !target.contains("://") || !target.contains('?') {
+                        return Err(CliError::new(
+                            2,
+                            "dalfox_xss guided pin requires a parameterized http(s) URL target (e.g. http://127.0.0.1:8080/vuln/xss/?name=test); parameter mining is denied v1 — use katana inventory to find parameterized endpoints",
+                        ));
+                    }
+                    serde_json::json!({"target": target, "profile": "reflected"})
                 }
                 _ => serde_json::json!({"targets": [target], "profile": "default"}),
             };

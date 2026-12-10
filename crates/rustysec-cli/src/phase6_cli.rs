@@ -175,6 +175,42 @@ pub enum FindingsAction {
         #[arg(long)]
         affected: Option<String>,
     },
+    /// Safe deterministic re-probe (Phase 10 Wave C, intrusive
+    /// approve-each; promotion only with probe evidence)
+    Validate {
+        id: String,
+        /// Playbook class override:
+        /// xss-reflected|sqli|ssrf|exposed-file|header-tls
+        #[arg(long = "class")]
+        class: Option<String>,
+        /// Probe URL override (must be in scope)
+        #[arg(long)]
+        url: Option<String>,
+        /// Parameter name override
+        #[arg(long)]
+        param: Option<String>,
+        /// GET|POST (default GET; POST needs --data)
+        #[arg(long)]
+        method: Option<String>,
+        /// Form body for POST probes
+        #[arg(long)]
+        data: Option<String>,
+        /// Auth profile label from `rustysec auth add`
+        #[arg(long = "auth")]
+        auth: Option<String>,
+        /// SSRF lab listener bind host:port (loopback only)
+        #[arg(long = "ssrf-listener")]
+        ssrf_listener: Option<String>,
+        /// Header/TLS class: specific header expected present
+        #[arg(long)]
+        header: Option<String>,
+        /// Approve this single intrusive run (never blanket)
+        #[arg(long)]
+        yes: bool,
+        /// Print the probe plan and send zero requests
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+    },
     /// Export findings (finding-export/v1 JSON or Markdown)
     Export {
         #[arg(long, default_value = "json")]
@@ -1248,7 +1284,7 @@ fn findings_filter(
 }
 
 pub fn findings_command(cli: &Cli, action: &FindingsAction) -> CliResult<u8> {
-    let (_loaded, store) = open_store(cli)?;
+    let (loaded, store) = open_store(cli)?;
     match action {
         FindingsAction::List {
             status,
@@ -1489,6 +1525,34 @@ pub fn findings_command(cli: &Cli, action: &FindingsAction) -> CliResult<u8> {
             title.as_deref(),
             cve.as_deref(),
             affected.as_deref(),
+        ),
+        FindingsAction::Validate {
+            id,
+            class,
+            url,
+            param,
+            method,
+            data,
+            auth,
+            ssrf_listener,
+            header,
+            yes,
+            dry_run,
+        } => crate::phase10_cli::findings_validate(
+            cli,
+            &loaded,
+            &store,
+            id,
+            class.as_deref(),
+            url.as_deref(),
+            param.as_deref(),
+            method.as_deref(),
+            data.as_deref(),
+            auth.as_deref(),
+            ssrf_listener.as_deref(),
+            header.as_deref(),
+            *yes,
+            *dry_run,
         ),
         FindingsAction::Export {
             format,

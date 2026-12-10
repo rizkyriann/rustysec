@@ -126,6 +126,7 @@ never auto-installed or downloaded:
 | ffuf | network-active | GET content discovery over your operator wordlist only (never downloaded; volume estimate in the approval prompt); param/body/header fuzzing is intrusive, approve-each; credential fuzzing refused |
 | whatweb | network-active | `-a 1` fingerprinting of one in-scope URL, threads=1; `-a 3` is intrusive/approve-each, `-a 4` denied; never bundled (GPL-2.0) |
 | trivy | read-only (local) | local `fs`/`config` SCA + misconfig with mandatory offline-DB profile; DB age disclosed, DB provisioned by you as a separate step and never downloaded during a scan |
+| dalfox | intrusive | dalfox **v3 required** (v2 refused); reflected-only default on one parameterized in-scope URL with pinned params, volume preflight in the approval prompt, rate ≤10/s, TLS verification forced on; blind/OOB, remote payloads/wordlists, WAF evasion, custom payload files, and parameter mining have no argv path; stored profile is a separate approve-each run; **no cache** — every run re-executes and re-approves; findings land `unverified` |
 
 Injected policy flags always apply: rate cap 10 req/s (scope may lower),
 no redirect following, no OAST/interactsh, intrusive template classes
@@ -154,10 +155,13 @@ rustysec auth forget dvwa-lab
   Header names/values never enter model context, logs, findings,
   reports, or the audit chain (label + hash prefix only).
 - Injection is a `0600` header file passed by path to httpx/nuclei/
-  katana (`-H <file>`). ffuf has no header-file channel, so auth goes
-  via argv (`-b`/`-H`) — disclosed in the approval prompt and
-  envelope, redacted from audit/evidence/model context, but visible
-  in the local process list while ffuf runs. nmap/whatweb/trivy do
+  katana (`-H <file>`). ffuf and dalfox have no header-file channel,
+  so auth goes via argv (ffuf `-b`/`-H`; dalfox `--cookies`/`-H`) —
+  disclosed in the approval prompt and envelope, redacted from
+  audit/evidence/model context, but visible in the local process
+  list while the tool runs. Dalfox additionally reports native
+  `SESSION_LOST`, surfaced as a typed incomplete error, never as
+  a clean result. nmap/whatweb/trivy do
   not inject auth (no safe/verified channel, or local-only) and
   disclose that instead of guessing. Results disclose the profile used and a
   heuristic session-lost flag (login redirect/401) so an expired
@@ -173,6 +177,21 @@ rustysec auth forget dvwa-lab
   over; the session budget is cumulative.
 - Durable findings store with fingerprint deduplication (`seen x2`),
   status workflow, CVSS 3.1 scoring, and citation records.
+- **Validation engine** (`rustysec findings validate <id>`): safe
+  deterministic re-probes per class — reflected-XSS unique-marker
+  reflection (no script payload ever sent), SQLi error/boolean
+  differential (benign values, no extraction), SSRF only via an
+  in-scope operator lab listener (no public OAST), exposed-file
+  presence with soft-404 control, header/TLS misconfig re-check.
+  Intrusive approve-each, scope/auth rechecked, rate capped,
+  1–4 requests, zero LLM calls, no cache. Promotion
+  `unverified -> validated` happens only on positive probe
+  evidence; a negative probe stays `unverified` (never
+  auto-false-positive), a positive probe against a `resolved`
+  finding flags regression, and secret validity is never tested
+  against third parties. Model opinion never promotes. v1 probe
+  transport is HTTP-only; HTTPS findings get a typed limitation
+  (use dalfox/nuclei/httpx re-checks).
 - Explicit-write long-term memory with provenance labels and a hard
   injection cap; tool/model output can never write memory.
 - Summary transcripts by default (redacted, capped); full transcript is
@@ -208,8 +227,8 @@ has a 300 ms arming delay, and Enter/Space/paste/mouse can never approve.
   variable.
 - Optional, only for the adapters you use: gitleaks, semgrep (plus local
   rules), subfinder, httpx, nuclei (plus templates), nmap, katana, ffuf
-  (plus your wordlist), whatweb, trivy (plus its offline DB) — installed
-  and provisioned by you.
+  (plus your wordlist), whatweb, trivy (plus its offline DB), dalfox v3
+  — installed and provisioned by you.
 
 ## Install
 
@@ -302,6 +321,16 @@ rustysec --scope lab-scope.toml scan 127.0.0.1:8080 \
 rustysec --scope lab-scope.toml scan 127.0.0.1:8080 \
   --tool whatweb_fingerprint --approve-class network-active
 rustysec audit ./my-project --tool trivy_scan
+
+# Phase 10 Wave C: dalfox reflected XSS (intrusive approve-each;
+# --approve-class never covers it) + validation engine
+rustysec --scope lab-scope.toml scan \
+  "http://127.0.0.1:8080/vulnerabilities/xss_r/?name=test" \
+  --tool dalfox_xss --auth dvwa-lab
+rustysec --scope lab-scope.toml findings validate <id> \
+  --auth dvwa-lab --dry-run   # plan only, zero requests
+rustysec --scope lab-scope.toml findings validate <id> \
+  --auth dvwa-lab --yes       # approve this single probe run
 
 # Your skills, native or Claude-style compat
 rustysec skills validate --skills-dir ~/my-skills

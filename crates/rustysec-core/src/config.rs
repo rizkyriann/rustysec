@@ -251,6 +251,9 @@ pub struct Tools {
     /// (DX-10). Unset = trivy's own ~/.cache/trivy, passed explicitly.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trivy_cache_dir: Option<String>,
+    // Phase 10 Wave C adapter (DX-11): dalfox v3 only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dalfox_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gitleaks_config: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -303,6 +306,7 @@ impl Default for Tools {
             ffuf_wordlist: None,
             ffuf_max_wordlist_entries: 100_000,
             trivy_cache_dir: None,
+            dalfox_path: None,
             gitleaks_config: None,
             semgrep_rules_dir: None,
             semgrep_registry_opt_in: false,
@@ -729,6 +733,7 @@ impl Config {
                     | "ffuf_discover"
                     | "whatweb_fingerprint"
                     | "trivy_scan"
+                    | "dalfox_xss"
             ) {
                 errors.push(format!(
                     "tools.disabled_tools entry '{name}' is not a known external adapter"
@@ -749,6 +754,7 @@ impl Config {
             ("trivy_path", &self.tools.trivy_path),
             ("ffuf_wordlist", &self.tools.ffuf_wordlist),
             ("trivy_cache_dir", &self.tools.trivy_cache_dir),
+            ("dalfox_path", &self.tools.dalfox_path),
             ("gitleaks_config", &self.tools.gitleaks_config),
             ("semgrep_rules_dir", &self.tools.semgrep_rules_dir),
             ("nuclei_templates_dir", &self.tools.nuclei_templates_dir),

@@ -2016,6 +2016,121 @@ impl Store {
         Ok(row)
     }
 
+    /// Record one validation-engine probe attempt (Phase 10 Wave
+    /// C, DX-14): link the probe evidence, append the attempt to
+    /// `detail.validation_attempts` (capped), and promote
+    /// `candidate|unverified -> validated` only when `promote` is
+    /// true (positive deterministic evidence; the caller computes
+    /// the verdict in Rust, never from model opinion). A negative
+    /// or inconclusive attempt never changes status and never
+    /// auto-rejects as false-positive. A positive attempt against
+    /// a `resolved` finding sets `regressed_at` and keeps the
+    /// status for operator review; `validated|reported` keep
+    /// their status. Audit-logged in the same transaction.
+    pub fn record_validation(
+        &self,
+        id_or_prefix: &str,
+        evidence_id: &str,
+        attempt: &serde_json::Value,
+        promote: bool,
+    ) -> Result<FindingRow, StorageError> {
+        let id = self.resolve_id("findings", id_or_prefix)?;
+        let tx = self.conn.unchecked_transaction()?;
+        let old = self
+            .finding_by_id_conn(&tx, &id)?
+            .ok_or_else(|| StorageError::NotFound(format!("finding {id}")))?;
+        let now = rustysec_core::now_rfc3339();
+        tx.execute(
+            "INSERT OR IGNORE INTO finding_evidence(finding_id, evidence_id, linked_at)
+             VALUES (?1, ?2, ?3)",
+            params![id, evidence_id, now],
+        )?;
+        let evidence_ids = self.finding_evidence_ids(&tx, &id)?;
+        let new_status = if promote && matches!(old.status.as_str(), "candidate" | "unverified") {
+            "validated"
+        } else {
+            old.status.as_str()
+        };
+        let regressed = promote && old.status == "resolved";
+        let mut detail: serde_json::Map<String, serde_json::Value> =
+            match serde_json::from_str::<serde_json::Value>(&old.detail_json) {
+                Ok(serde_json::Value::Object(map)) => map,
+                _ => serde_json::Map::new(),
+            };
+        let mut attempts = detail
+            .get("validation_attempts")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut attempt = attempt.clone();
+        if let Some(obj) = attempt.as_object_mut() {
+            obj.insert("evidence_id".into(), serde_json::json!(evidence_id));
+            obj.insert("at".into(), serde_json::json!(now));
+            obj.insert("status_from".into(), serde_json::json!(old.status));
+            obj.insert("status_to".into(), serde_json::json!(new_status));
+        }
+        attempts.push(attempt.clone());
+        // Cap history: newest 20 attempts.
+        if attempts.len() > 20 {
+            attempts.drain(..attempts.len() - 20);
+        }
+        detail.insert(
+            "validation_attempts".into(),
+            serde_json::Value::Array(attempts),
+        );
+        sync_detail(
+            &mut detail,
+            &old.id,
+            new_status,
+            &old.severity,
+            &old.confidence,
+            &old.title,
+            &old.asset,
+            &old.source_class,
+            old.rule_id.as_deref(),
+        );
+        detail.insert(
+            "evidence_ids".into(),
+            serde_json::Value::Array(
+                evidence_ids
+                    .iter()
+                    .map(|e| serde_json::Value::String(e.clone()))
+                    .collect(),
+            ),
+        );
+        tx.execute(
+            "UPDATE findings SET status = ?2, detail_json = ?3, updated_at = ?4,
+                 regressed_at = CASE WHEN ?5 THEN ?4 ELSE regressed_at END
+             WHERE id = ?1",
+            params![
+                id,
+                new_status,
+                serde_json::Value::Object(detail).to_string(),
+                now,
+                regressed as i64
+            ],
+        )?;
+        audit(
+            &tx,
+            "finding_validation_recorded",
+            serde_json::json!({
+                "finding_id": id,
+                "evidence_id": evidence_id,
+                "promote": promote,
+                "status_from": old.status,
+                "status_to": new_status,
+                "regressed": regressed,
+                "class": attempt.get("class").cloned().unwrap_or(serde_json::Value::Null),
+                "verdict": attempt.get("verdict").cloned().unwrap_or(serde_json::Value::Null),
+            }),
+        )?;
+        let row = self
+            .finding_by_id_conn(&tx, &id)?
+            .ok_or_else(|| StorageError::NotFound(format!("finding {id}")))?;
+        tx.commit()?;
+        Ok(row)
+    }
+
     /// Operator merge (plan §5.2): union observations/evidence under
     /// the survivor, delete the other row. Audit-logged.
     pub fn merge_findings(&self, survivor: &str, other: &str) -> Result<FindingRow, StorageError> {
@@ -3792,6 +3907,59 @@ mod tests {
             )
             .unwrap();
         assert!(anchor.contains("last_pruned_hash"), "{anchor}");
+    }
+
+    #[test]
+    fn record_validation_promotion_negative_and_regression() {
+        // Phase 10 Wave C (DX-14): promotion only on positive
+        // probe evidence; negative never auto-false-positives;
+        // positive against resolved sets regressed_at.
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let (row, _) = store.upsert_finding(&finding_input()).unwrap();
+        assert_eq!(row.status, "unverified");
+        // Negative attempt: evidence linked, status unchanged.
+        let row = store
+            .record_validation(
+                &row.id,
+                "ev_probe1",
+                &serde_json::json!({"class": "xss-reflected", "verdict": "negative"}),
+                false,
+            )
+            .unwrap();
+        assert_eq!(row.status, "unverified");
+        assert!(row.evidence_ids.contains(&"ev_probe1".to_string()));
+        // Positive attempt: promoted with probe evidence.
+        let row = store
+            .record_validation(
+                &row.id,
+                "ev_probe2",
+                &serde_json::json!({"class": "xss-reflected", "verdict": "positive"}),
+                true,
+            )
+            .unwrap();
+        assert_eq!(row.status, "validated");
+        let detail: serde_json::Value = serde_json::from_str(&row.detail_json).unwrap();
+        assert_eq!(detail["validation_attempts"].as_array().unwrap().len(), 2);
+        assert_eq!(detail["validation_attempts"][1]["status_to"], "validated");
+        // Resolved + positive probe: regressed, status kept.
+        let row = store
+            .set_finding_status(&row.id, "reported", None, None, false, None)
+            .unwrap();
+        let row = store
+            .set_finding_status(&row.id, "resolved", None, None, false, None)
+            .unwrap();
+        assert!(row.regressed_at.is_none());
+        let row = store
+            .record_validation(
+                &row.id,
+                "ev_probe3",
+                &serde_json::json!({"class": "xss-reflected", "verdict": "positive"}),
+                true,
+            )
+            .unwrap();
+        assert_eq!(row.status, "resolved");
+        assert!(row.regressed_at.is_some());
     }
 
     #[test]

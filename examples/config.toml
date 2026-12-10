@@ -169,6 +169,7 @@ max_output_capture_mb = 16 # raw capture cap per execution; truncation is disclo
 # ffuf_wordlist = "~/wordlists/common.txt" # operator-supplied local file only; never downloaded, model can never set it
 ffuf_max_wordlist_entries = 100000 # entry cap; may only be lowered (DX-7)
 # trivy_cache_dir = "~/.cache/trivy" # operator-provisioned offline DB; RustySec never downloads it during a scan
+# dalfox_path = "/usr/local/bin/dalfox" # Phase 10 Wave C; dalfox v3 required (v2 refused), intrusive approve-each
 # gitleaks_config = "~/.config/rustysec/gitleaks.toml" # trusted config only
 # semgrep_rules_dir = "~/.config/rustysec/semgrep-rules" # local rules (default)
 semgrep_registry_opt_in = false # registry packs need explicit opt-in (network + licensing)

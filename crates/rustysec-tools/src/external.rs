@@ -216,6 +216,16 @@ const DEFS: &[AdapterDef] = &[
         install_hint: "install trivy yourself and provision its vulnerability DB offline (separate operator step); set tools.trivy_path / tools.trivy_cache_dir as needed — RustySec never downloads the DB during a scan",
     },
     AdapterDef {
+        tool: "dalfox_xss",
+        binary: "dalfox",
+        version_args: &["-V"],
+        // v3 required (DX-11): v2 flags differ; doctor refuses v2.
+        min_version: (3, 0, 0),
+        risk_class: RiskClass::Intrusive,
+        cache_class: "none (active payloads)",
+        install_hint: "install dalfox v3 yourself (v2 is refused: flags differ) and ensure it is on PATH or set tools.dalfox_path",
+    },
+    AdapterDef {
         tool: "katana_crawl",
         binary: "katana",
         version_args: &["-version"],
@@ -2038,13 +2048,43 @@ pub fn parse_nuclei(
             continue;
         }
         severities.push(severity.to_string());
-        findings.push(finding(
+        let mut f = finding(
             &format!("{template}: {name}"),
             severity,
             &matched,
             "medium",
             "matched-at host re-validated in scope; raw request/response omitted",
-        ));
+        );
+        // Wave C validation hints: template/tags/CWE survive into
+        // the durable finding detail so the classifier can pick a
+        // safe re-probe playbook without model opinion.
+        let tags: Vec<String> = info
+            .get("tags")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .take(12)
+                    .map(|t| clean_field(Some(t), 40).to_ascii_lowercase())
+                    .filter(|t| !t.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let cwe = info
+            .get("classification")
+            .and_then(|c| c.get("cwe-id"))
+            .map(|v| clean_field(Some(v), 40).to_ascii_uppercase())
+            .filter(|c| !c.is_empty());
+        if let Some(obj) = f.as_object_mut() {
+            obj.insert("template_id".into(), json!(template));
+            if !tags.is_empty() {
+                obj.insert("tags".into(), json!(tags));
+            }
+            if let Some(cwe) = &cwe {
+                obj.insert("cwe_ids".into(), json!([cwe]));
+            }
+        }
+        findings.push(f);
     }
     let total = findings.len() as u64;
     let shown_findings: Vec<Value> = findings.into_iter().take(25).collect();
@@ -2077,7 +2117,8 @@ pub fn parse_nuclei(
 }
 
 /// Register all adapters: Phase 5 five + Phase 10 Wave A
-/// nmap/katana + Wave B ffuf/whatweb/trivy (detection runs once).
+/// nmap/katana + Wave B ffuf/whatweb/trivy + Wave C dalfox
+/// (detection runs once).
 pub fn register_adapters(registry: &mut crate::Registry, settings: &ExternalSettings) {
     registry.register(Box::new(GitleaksScan(Adapter::new(
         "gitleaks_scan",
@@ -2095,6 +2136,7 @@ pub fn register_adapters(registry: &mut crate::Registry, settings: &ExternalSett
     registry.register(Box::new(NucleiScan(Adapter::new("nuclei_scan", settings))));
     crate::wave_a::register_wave_a(registry, settings);
     crate::wave_b::register_wave_b(registry, settings);
+    crate::wave_c::register_wave_c(registry, settings);
 }
 
 #[cfg(test)]

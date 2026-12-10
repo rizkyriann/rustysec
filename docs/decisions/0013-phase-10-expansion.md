@@ -503,3 +503,232 @@ verified in the live procedure before any live claim:
   values, JSON result shapes, missing/stale-DB behavior.
 - Minimum versions ffuf 2.0.0, whatweb 0.5.0, and trivy 0.50.0
   are pinned floors, not live-verified compatibility claims.
+
+## Wave C — dalfox + validation engine (implemented 2026-12-11)
+
+Scope per expansion plan §7 and defaults DX-11…DX-18. Fake
+binaries/fixtures and fake loopback HTTP servers only; no tool
+installed, no live key, no live target, skill corpus untouched.
+
+### dalfox_xss adapter (`crates/rustysec-tools/src/wave_c.rs`)
+
+- Descriptor: binary `dalfox`, version probe `-V`, minimum
+  **3.0.0** — v2 is refused by the version gate with an upgrade
+  hint (flag surface differs). Risk `intrusive` (approve-each,
+  never pre-approvable, including under `--approve-class
+  network-active`); not advertised in learn mode. Cache class
+  `none (active payloads)`: `cache_kind_for` returns `None`, so
+  every run re-executes and re-approves (DX-17). Envelope cap
+  1,000 est. tokens (DX-18).
+- Typed args: single explicit http(s) `target`; pinned `params`
+  (`name` or `name:query|body`, ≤20; empty derives from the URL
+  query, then POST body); `profile` `reflected` (default) or
+  `stored`; GET/POST with form `data` ≤4 KiB; `sxss_url`
+  required for stored, forbidden otherwise; `min_confidence`
+  low|high (default low so R findings survive);
+  `max_payloads_per_param` 1..=300 (default 100). Explicit
+  denied fields (`blind`, `remote_payloads`, `remote_wordlists`,
+  `waf_evasion`, `custom_payload_file`, `mining`) refuse with
+  typed errors instead of being silently ignored.
+- Containment: fragment targets refused; header/cookie/path/
+  fragment param locations refused; credential-named params/body
+  keys refused; scope verdict is port-aware `NetworkMulti`
+  over target + stored retrieval URL, exclusions win, plain-host
+  exclusions also passed as `--out-of-scope`, and every PoC URL
+  is post-filtered through scope before it can become a finding.
+- Volume preflight in the approval prompt (DX-11 pattern from
+  ffuf): payload cap = params × max-payloads-per-param, plus
+  discovery allowance 1 + params×16, upper-bound requests,
+  rate clamped ≤10/s (scope may lower), estimated seconds,
+  scan-timeout cap 300 s, `cache: none`, denied-surface list,
+  target with query values stripped, body keys only. Stored
+  profile adds a persistence disclosure. Auth label only.
+- Rust-built argv only: controlled `--config` temp TOML
+  (`format=jsonl`, `silence=true`) so ambient dalfox config
+  cannot widen the run; `scan <target> -i url -f jsonl -S
+  --no-color`, workers 5, max-concurrent-targets 1,
+  max-targets-per-host 1, `-r ≤10`, `--timeout 10`,
+  `--scan-timeout ≤300`, `--retries 0`, `--insecure=false`
+  (TLS verification forced on; dalfox defaults it off),
+  `--skip-mining --skip-ast-analysis
+  --skip-reflection-header/cookie/path`, `--waf-bypass off
+  --skip-waf-probe`, `--encoders url,html`, `--only-poc v,r`,
+  `--exclude-url /logout`, pinned `-p name:location` per param.
+  Stored adds `--sxss --sxss-url … --sxss-method GET
+  --sxss-retries 2`. No argv path exists for blind/OOB/
+  interactsh, remote payloads/wordlists, WAF evasion, custom
+  payload files, proxy, redirect following, request/response
+  capture, or non-URL input types.
+- Auth: dalfox has no header-file channel (verified against
+  official docs), so the ffuf argv contract applies — Cookie via
+  `--cookies`, other headers via `-H`, `--on-session-loss
+  abort`, disclosure in approval args + envelope + warning,
+  stdout/stderr scrubbed before parse/persist, process-list
+  residual stated. Auth binding validated over target +
+  retrieval URL before approval.
+- Exit semantics: 0 clean / 1 findings / 2 error parsed;
+  `SESSION_LOST` in the JSONL meta (or exit 2) becomes a typed
+  tool error preserving counts/evidence — incomplete, never
+  clean. Incomplete-meta and stored-persistence warnings.
+- Parser: JSONL meta-first (defensive whole-document form too);
+  `request`/`response` dropped by construction; only V/R
+  reflected findings admitted (sxss only under stored profile);
+  A/I/OOB/blind/stored-under-reflected dropped and counted as
+  denied-class; dedup by tier + stripped URL + param + payload;
+  envelope carries payload SHA prefix + length only, raw
+  payload/evidence only in the sanitized evidence inventory.
+  Findings are `unverified`, CWE-79, with
+  `validation:{class:xss-reflected|xss-stored,param,location,
+  method,dalfox_tier,detection_method}` hints.
+
+### Validation engine (`crates/rustysec-tools/src/validation.rs`)
+
+- `rustysec findings validate <id>` with `--class/--url/
+  --param/--method/--data/--auth/--ssrf-listener/--header/
+  --yes/--dry-run`. Intrusive approve-each: `--yes` approves
+  one run, TTY prompt otherwise, non-interactive without
+  `--yes` denied (exit 3, zero requests). Scope required,
+  `allowed_risk_classes` must permit intrusive, target scope
+  verdict + auth binding checked before approval and rechecked
+  per probe at execution. Rate clamped 1..=10/s with pacing.
+  Zero LLM calls, no cache. Audit:
+  `finding_validation_planned/approved/denied/executed` plus
+  storage-side `finding_validation_recorded`.
+- Classifier (Rust data tables, not authored skills): secret
+  first (gitleaks/CWE-798/259 → never probed, exit 3);
+  `detail.validation.class` hint; dalfox/CWE-79 → xss-reflected;
+  CWE-89 → sqli; CWE-918 → ssrf; ffuf sensitive-path hint /
+  CWE-200-class / exposed-file markers → exposed-file;
+  CWE-693/1021/319 / header markers → header-tls. Stored-XSS
+  findings are deliberately unclassified (no safe reflected
+  playbook; operator judgment). Unknown → exit 2 with `--class`
+  hint. Nuclei findings now carry `template_id`/`tags`/
+  `cwe_ids` hints; ffuf sensitive-path findings carry
+  `validation:{class:"exposed-file",…}`.
+- Playbooks (fixed volume, benign only): reflected XSS —
+  2 requests, unique `rustysecmarker…` baseline + marker with
+  `"'<>`; positive only on raw special-char reflection adjacent
+  to the marker; no script/event payload is ever sent. SQLi —
+  4 requests (`1`, `1'`, `1 AND 1=1`, `1 AND 1=2`); positive on
+  SQL error signatures absent from baseline or boolean
+  similarity differential; no extraction/UNION/time-based.
+  SSRF — 2 requests against an operator lab listener bound to
+  a loopback IP literal only; callback URL scope-checked before
+  sending (out-of-scope callback = zero requests, inconclusive
+  with hint); unique token, 5 s wait; no public OAST.
+  Exposed-file — presence GET + soft-404 control; signature
+  names only in evidence, body hashed. Header/TLS — 1 GET,
+  core security headers (+ optional `--header`).
+- Transport: std-only HTTP/1.1, no new dependency; redirects
+  never followed (Location recorded query-stripped with
+  in-scope flag); 10 s timeouts; header/body caps with
+  truncation disclosed; chunked decoding; auth headers injected
+  in-process via `header_pairs()`, never argv/evidence;
+  session-lost heuristic with auth → inconclusive; transport
+  errors → inconclusive (exit 6), never negative.
+- Evidence `validation-evidence/v1` in the evidence store:
+  class, stripped target, param, marker, verdict, signals,
+  per-request status/resolved IP/header subset/body length +
+  SHA/truncation, rate, scope-hash prefix, auth label,
+  promotion rule. Set-Cookie recorded as names+flags only.
+- Promotion (DX-14): `Store::record_validation` links evidence,
+  appends to `detail.validation_attempts` (newest 20), and
+  promotes only `candidate|unverified -> validated` on a
+  positive verdict. Negative/inconclusive never changes status
+  and never auto-false-positives (Phase 6 FP notes rule
+  unchanged); positive against `resolved` sets `regressed_at`;
+  rejected-false-positive findings are refused up front.
+  Model opinion never promotes — there is no model in the loop.
+
+### Registry / config / skills / guided integration
+
+- `tools.dalfox_path` config + known-leaf validation;
+  `dalfox_xss` accepted in `disabled_tools`; example config
+  updated. Skills compat maps `dalfox -> dalfox_xss` (removed
+  from unmapped); corpus files byte-identical. Guided scan pin
+  accepts `dalfox_xss` (reflected profile only; parameterized
+  URL required, else exit 2 with katana-inventory hint).
+  Benchmark mock: dalfox envelope 813 est. tokens over 100
+  generated findings (raw 5,906), cap 1,000, within cap —
+  mock-measured only. Validation probes are fixed-volume and
+  not envelope-measured.
+
+### Deviations from plan §7
+
+- Parameter mining is **denied v1**, stricter than "requires
+  volume disclosure": pinned or URL/body-derived params are
+  required, so volume is always bounded and known pre-approval.
+- Blind/OOB, remote payloads/wordlists, WAF evasion, and
+  custom payload files are **denied**, not separately gated.
+- Stored XSS **is** implemented, as a separate intrusive
+  approve-each profile with persistence disclosure (plan allowed
+  separate gating).
+- Validation transport is **HTTP-only v1**: HTTPS findings exit
+  6 with a typed limitation before approval. No TLS stack was
+  added (zero-new-dependency constraint); dalfox/nuclei/httpx
+  re-checks cover HTTPS until a TLS transport is approved.
+- TUI guided forms and workflow templates for dalfox/validation
+  remain deferred to Wave D/10.9; TUI tools screen lists
+  dalfox_xss via descriptors (11 adapters + 7 built-ins).
+
+### Offline gates (Wave C)
+
+`cargo fmt --all -- --check` clean; `cargo clippy --workspace
+--all-targets -j2 -- -D warnings` clean; `cargo test
+--workspace -j2` — 315 passed (baseline 298; +17: 6 dalfox,
+8 validation, 1 storage, 1 CLI integration, 1 compat);
+`TMPDIR=~/workspace/.tmp cargo build --release -j2` — binary
+17,168,248 bytes; `cargo audit` — 301 crate dependencies
+scanned against 1,640 advisories, no vulnerabilities reported;
+release `tools doctor` smoke in a hermetic HOME (exit 0) —
+eleven adapters missing with install hints under a hermetic
+PATH, dalfox_xss intrusive / cache none / v3 hint, ffuf
+wordlist not configured, trivy DB not provisioned, auth
+profiles none. The gated skill-corpus compat test passed
+read-only (184 found, 184 compat, 0 invalid) with the aggregate
+`SKILL.md` hash unchanged
+(`11b76840f11f67eac7dd0f28a38d00e501e5398ddd2264c1417fcb92dc315bdc`
+by sorted-path sha256). No new dependencies in Wave C.
+
+### Interfaces for Wave D
+
+- Dalfox: `rustysec_tools::wave_c::{parse_dalfox,
+  dalfox_volume_estimate, register_wave_c}`; findings carry
+  `validation` hints + CWE-79 for knowledge-layer mapping.
+- Validation: `rustysec_tools::validation::{ValidationClass,
+  FindingRef, classify_finding, ValidationOptions, ProbePlan,
+  build_plan, ProbeTransport, HttpTransport, evaluate,
+  execute_plan, Verdict, ValidationOutcome}` — `ProbeTransport`
+  is the seam for a future TLS transport; `evaluate` is pure
+  for playbook extension. Finding detail gains
+  `validation_attempts[]`; storage seam is
+  `Store::record_validation(id, evidence_id, attempt, promote)`.
+- Nuclei/ffuf finding hints (`template_id`, `tags`, `cwe_ids`,
+  `validation.class`) are the Wave D CWE/CVE mapping inputs
+  alongside trivy `cve_id` fields from Wave B.
+
+### Unverified against real binaries (Wave C)
+
+Flag spellings and output shapes are implemented from the
+official dalfox documentation (dalfox.hahwul.com CLI/output
+references, checked 2026-12-11) and fake-binary fixtures.
+Dalfox was not installed during Wave C. Verify in
+`docs/live-smoke-phase-10-wave-c.md` before any live claim:
+
+- `dalfox -V` output format and the 3.0.0 floor; `scan`
+  subcommand and every injected flag spelling (`-i url`,
+  `-f jsonl`, `-S`, `--no-color`, `-p name:location`, `-r`,
+  `--workers`, `--max-concurrent-targets`,
+  `--max-targets-per-host`, `--timeout`, `--scan-timeout`,
+  `--retries`, `--insecure=false`, `--min-confidence`,
+  `--max-payloads-per-param`, `--skip-mining`,
+  `--skip-ast-analysis`, `--skip-reflection-*`,
+  `--waf-bypass off`, `--skip-waf-probe`, `--encoders`,
+  `--only-poc`, `--exclude-url`, `--out-of-scope`, `-X`, `-d`,
+  `--cookies`, `-H`, `--on-session-loss`, `--sxss*`).
+- `--config` TOML format and ambient-config suppression;
+  JSONL meta/finding field shapes; exit codes 0/1/2;
+  `SESSION_LOST` meta shape; auth argv behavior.
+- Validation playbooks against a real DVWA (marker reflection,
+  SQLi differential, exposed-file signatures) — verified only
+  against fake loopback servers so far.

@@ -36,6 +36,8 @@ const REGISTRY_TOOLS: &[(&str, &str)] = &[
     ("ffuf", "ffuf_discover"),
     ("whatweb", "whatweb_fingerprint"),
     ("trivy", "trivy_scan"),
+    // Phase 10 Wave C adapter.
+    ("dalfox", "dalfox_xss"),
 ];
 
 /// Tools with no RustySec adapter: recorded as provenance only (DC-7).
@@ -52,7 +54,6 @@ const UNMAPPED_TOOLS: &[&str] = &[
     "codeql",
     "commix",
     "curl",
-    "dalfox",
     "detect-secrets",
     "dirsearch",
     "frida",
@@ -1742,6 +1743,27 @@ mod tests {
                 "{tool} still unmapped"
             );
         }
+    }
+
+    #[test]
+    fn wave_c_dalfox_derives_as_required_tool() {
+        // Phase 10 Wave C: dalfox mentions in a tools context map
+        // to dalfox_xss; no longer an unmapped mention.
+        let d = derive_from(
+            "name: hunt-xss\ndescription: Use when hunting reflected XSS on a target.\n",
+            "# XSS\n\n## Tools\n\n```\ndalfox scan https://example.com/search?q=test\n```\n",
+            "hunt/hunt-xss/SKILL.md",
+            "hunt-xss",
+        );
+        let meta = d.metadata.expect("compat metadata");
+        assert_eq!(meta.required_tools, vec!["dalfox_xss"]);
+        let compat = d.compat.unwrap();
+        assert!(
+            !compat
+                .unmapped_tool_mentions
+                .contains(&"dalfox".to_string()),
+            "dalfox still unmapped"
+        );
     }
 
     #[test]
