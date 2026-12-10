@@ -69,7 +69,7 @@ Resume vs cold: input -63.5%, calls 3 -> 1. Resume vs naive-history: input -58.4
 | Config | Input est. tokens | API calls | Grounding | Notes |
 |---|---:|---:|---|---|
 | deterministic | 0 | 0 | by construction | 50 findings rendered offline; zero LLM calls (design fact) |
-| narrative-executive | 2488 | 1 | validator | compact projection for 50 findings; target <=1500 est. tokens |
+| narrative-executive | 2488 | 1 | validator | top-20 compact projection for 50 findings; target <=1500 est. tokens NOT met in mock (calibrated estimator) |
 | narrative-polish | 4324 | 1 | validator | batched polish projection for 50 findings |
 | narrative-adversarial | 0 | 1 | rejected | scripted mock invents a finding; validator must reject |
 

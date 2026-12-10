@@ -1120,7 +1120,7 @@ fn reporting_scenario() -> Vec<ReportingScenario> {
             input_est_tokens: estimate_projection_tokens(&executive_projection(&report)),
             api_calls: 1,
             grounding: "validator".into(),
-            notes: "compact projection for 50 findings; target <=1500 est. tokens".into(),
+            notes: "top-20 compact projection for 50 findings; target <=1500 est. tokens NOT met in mock (calibrated estimator)".into(),
         },
         ReportingScenario {
             config: "narrative-polish".into(),
