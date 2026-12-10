@@ -8,6 +8,7 @@
 //! tool advertisement (it can only narrow advertisement, D3-13). The
 //! policy gate in `rustysec-tools` receives no skill input.
 
+pub mod compat;
 pub mod discovery;
 pub mod frontmatter;
 pub mod instructions;
@@ -185,21 +186,77 @@ pub struct SkillMetadata {
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Verdict {
     Valid,
+    /// Foreign (Claude-style) skill loaded via the opt-in compat adapter
+    /// with deterministically derived metadata (DC-10). Distinct from
+    /// `Valid`: native strictness is unchanged.
+    Compat,
     Invalid,
-    Unavailable { missing_tools: Vec<String> },
+    Unavailable {
+        missing_tools: Vec<String>,
+    },
     Untrusted,
-    Shadowed { by: PathBuf },
+    Shadowed {
+        by: PathBuf,
+    },
 }
 impl Verdict {
     pub fn as_str(&self) -> &'static str {
         match self {
             Verdict::Valid => "valid",
+            Verdict::Compat => "compat",
             Verdict::Invalid => "invalid",
             Verdict::Unavailable { .. } => "unavailable",
             Verdict::Untrusted => "untrusted",
             Verdict::Shadowed { .. } => "shadowed",
         }
     }
+}
+
+/// One deterministically derived metadata field (compat adapter, DC-2):
+/// disclosed in `skills show` so routing stays debuggable.
+#[derive(Debug, Clone, Serialize)]
+pub struct DerivedField {
+    pub field: String,
+    pub value: String,
+    pub source: String,
+}
+
+/// Foreign frontmatter preserved as provenance (DC-8): shown in
+/// `skills show`/JSON, never loaded into context.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProvenanceField {
+    pub key: String,
+    pub value: String,
+}
+
+/// One body section in a compat skill's section index (DC-4).
+#[derive(Debug, Clone, Serialize)]
+pub struct SectionInfo {
+    pub heading: String,
+    pub slug: String,
+    pub level: u8,
+    pub est_tokens: u64,
+    pub start_line: usize,
+}
+
+/// Compat-adapter data attached to a foreign skill entry. Bodies are
+/// never retained; this is metadata + section index + keyword index.
+#[derive(Debug, Clone, Serialize)]
+pub struct CompatInfo {
+    pub derived: Vec<DerivedField>,
+    pub provenance: Vec<ProvenanceField>,
+    pub unmapped_tool_mentions: Vec<String>,
+    /// Full-description keyword index (routing only, never context, DC-6).
+    pub keyword_index: Vec<String>,
+    pub sections: Vec<SectionInfo>,
+    pub body_total_tokens: u64,
+    pub slice_est_tokens: u64,
+    /// "Related Skills & Chains" names before index resolution (capped
+    /// into `metadata.dependencies` after discovery, cycle-safe).
+    pub related_candidates: Vec<String>,
+    /// Escalation phrases classified as payload examples (DC-5); slices
+    /// containing them are data-labeled in context.
+    pub escalation_example: bool,
 }
 
 /// One indexed skill: metadata + provenance + verdict. Bodies are never
@@ -226,12 +283,18 @@ pub struct SkillEntry {
     /// Body estimate from stat size minus frontmatter (index-time only;
     /// exact estimate is computed at validate/load time).
     pub body_est_tokens: u64,
+    /// Present only for foreign skills derived by the compat adapter.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compat: Option<CompatInfo>,
 }
 
 impl SkillEntry {
     pub fn is_routable(&self, allow_missing_tools: bool) -> bool {
         match &self.verdict {
             Verdict::Valid => true,
+            // Compat skills whose derived required tools are missing are
+            // unavailable in effect (DC-7), without losing the verdict.
+            Verdict::Compat => self.missing_tools.is_empty() || allow_missing_tools,
             Verdict::Unavailable { .. } => allow_missing_tools,
             _ => false,
         }

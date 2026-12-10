@@ -26,6 +26,7 @@ fn fixture_index() -> rustysec_skills::SkillIndex {
             source: Source::Flag,
             trusted: true,
             explicit: true,
+            compat: false,
         }],
         &tools,
     )

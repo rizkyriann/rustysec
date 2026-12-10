@@ -297,6 +297,9 @@ pub struct Skills {
     pub enabled: bool,
     /// Extra skill roots, precedence after --skills-dir flags.
     pub dirs: Vec<String>,
+    /// Opt-in compat roots (DC-2): foreign Claude-style collections
+    /// loaded with derived metadata; never auto-detected.
+    pub compat_dirs: Vec<String>,
     /// Project .rustysec/skills trusted only when true (D3-3).
     pub trust_project: bool,
     /// auto | deterministic (D3-5)
@@ -308,6 +311,7 @@ impl Default for Skills {
         Self {
             enabled: true,
             dirs: Vec::new(),
+            compat_dirs: Vec::new(),
             trust_project: false,
             routing: "auto".into(),
             reference_cap_tokens: 600,
@@ -734,6 +738,11 @@ impl Config {
         for d in &self.skills.dirs {
             if d.trim().is_empty() || d.contains('\0') {
                 errors.push("skills.dirs entries must be non-empty paths".into());
+            }
+        }
+        for d in &self.skills.compat_dirs {
+            if d.trim().is_empty() || d.contains('\0') {
+                errors.push("skills.compat_dirs entries must be non-empty paths".into());
             }
         }
         if !matches!(

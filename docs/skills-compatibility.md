@@ -103,3 +103,62 @@ there but is invalid under full validation and rejected at load time.
    improve `description` keywords if a skill under/over-routes.
 4. Trim oversize bodies into `references/*.md` heading sections;
    slices load on demand within the 600-token cap.
+
+## Compat adapter (foreign Claude-style collections)
+
+A collection whose frontmatter is Claude-style (`name` +
+`description`, e.g. `core/`, `playbooks/`, `optional/` groupings) can
+be loaded as-is through the opt-in compat adapter (DC-1..DC-14 in
+`docs/skills-compat-plan.md`):
+
+```sh
+rustysec skills validate --skills-compat ~/bug-bounty-skill
+rustysec skills list --skills-compat ~/bug-bounty-skill
+rustysec skills show hunt-ssrf --skills-compat ~/bug-bounty-skill
+rustysec --mode bug-bounty --scope scope.toml skills explain "hunt SSRF" --skills-compat ~/bug-bounty-skill
+rustysec chat "hunt SSRF" --skills-compat ~/bug-bounty-skill --scope scope.toml
+rustysec skills export-native hunt-ssrf --out ~/my-skills --skills-compat ~/bug-bounty-skill
+```
+
+Or persistently in config: `[skills] compat_dirs = ["~/bug-bounty-skill"]`.
+`--skills-compat` is available on `chat`, `scan`, `audit`, `tui`,
+`session resume`, and every `skills` subcommand. It is never
+auto-detected: the same directory via `--skills-dir` keeps strict
+native validation (foreign files report `invalid`, exit 2).
+
+Semantics:
+
+- Verdict `compat` is distinct from `valid`. `skills validate` exits
+  0 when nothing is `invalid`; `--strict` also fails on compat
+  warnings and missing derived tools. Native files inside a compat
+  directory take the strict native path.
+- Metadata is derived deterministically and disclosed in
+  `skills show` (`derived: category=web-security (from path …)`):
+  category from path/name keywords, modes `bug-bounty`+`lab`
+  (reporting also `audit`, never `learn`), conservative risk
+  (unclear ⇒ `network-active`), `required_tools` only from registry
+  tools mentioned in a tools/commands context (max 2; unmapped tools
+  are provenance only and never make a skill unavailable), safety
+  from risk, `output_format: markdown-v1`, version `0.0.0-compat`
+  unless present. `sources`/`report_count`/`license`/unknown fields
+  are preserved as provenance, never loaded into context.
+- The routing description is an extractive summary ≤200 chars
+  (trigger clause preferred); the full description feeds a local
+  keyword index only.
+- Bodies are section-indexed and sliced whole-section under the
+  1,200-token cap: safety banner first, then keyword-matching
+  sections, then canonical value order. The context header lists
+  included/omitted sections; omitted sections load on demand with
+  `--reference <skill>:<section-slug>` (600-token reference cap).
+- Escalation phrases in quoted/fenced/example context are warnings
+  (`escalation-example`) and the slice is data-labeled; imperative
+  or ambiguous escalation text is `invalid`, as strict as native.
+- Trust is unchanged: a compat directory inside a project is
+  untrusted until `--trust-project-skills`. Only `**/SKILL.md` is
+  indexed; the collection's `AGENTS.md`/`SOUL.md`/`README.md` are
+  never loaded as instructions. Skill text is guidance, not policy —
+  scope/approval/budget enforcement stays in Rust.
+- `skills export-native <name> --out <dir>` writes a new
+  native-format copy (sliced body, omitted sections + provenance
+  under `references/`) that passes strict validation. It refuses to
+  write inside the source collection or over an existing skill.

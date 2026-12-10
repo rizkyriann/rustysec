@@ -30,6 +30,9 @@ pub struct CandidateReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub excluded: Option<String>,
     pub selected: bool,
+    /// Not hard-excluded (verdict/mode/autonomy/scope): eligible for the
+    /// cheap-model fallback candidate list (top-K=12, plan §9).
+    pub eligible: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -75,14 +78,56 @@ struct Scored<'a> {
     entry: &'a SkillEntry,
     score: i64,
     keyword_matches: usize,
+    name_token_matches: usize,
     category: bool,
     reasons: Vec<String>,
     excluded: Option<String>,
 }
 
+/// Light plural normalization for routing matches (`subdomains` ->
+/// `subdomain`); routing-only, index text is unchanged.
+fn singular(token: &str) -> String {
+    if token.len() > 4 && token.ends_with('s') && !token.ends_with("ss") {
+        token[..token.len() - 1].to_string()
+    } else {
+        token.to_string()
+    }
+}
+
+fn methodology_shaped(prompt_lower: &str) -> bool {
+    [
+        "what should i do next",
+        "what next",
+        "where am i",
+        "methodology",
+        "workflow",
+        "feeling lost",
+        "start hunting",
+        "new program",
+        "switching targets",
+        "hunting session",
+    ]
+    .iter()
+    .any(|p| prompt_lower.contains(p))
+}
+
 pub fn route(index: &SkillIndex, input: &RoutingInput) -> RoutingDecision {
-    let prompt_keywords = keywords(&input.prompt);
+    let prompt_keywords: Vec<String> = keywords(&input.prompt)
+        .iter()
+        .map(|k| singular(k))
+        .collect();
     let prompt_lower = input.prompt.to_ascii_lowercase();
+    // Name-token document frequency: rare class tokens (`idor`, `ssrf`)
+    // outweigh common ones (`api`, `web`) across a large corpus.
+    let mut name_token_df: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for entry in &index.entries {
+        if let Some(meta) = &entry.metadata {
+            for token in keywords(&meta.name.replace('-', " ")) {
+                *name_token_df.entry(singular(&token)).or_insert(0) += 1;
+            }
+        }
+    }
     let mut candidates: Vec<CandidateReport> = Vec::new();
     let mut scored: Vec<Scored> = Vec::new();
     let mut error: Option<String> = None;
@@ -98,6 +143,14 @@ pub fn route(index: &SkillIndex, input: &RoutingInput) -> RoutingDecision {
             }
             Some(entry) => match &entry.verdict {
                 Verdict::Valid => {}
+                Verdict::Compat => {
+                    if !entry.missing_tools.is_empty() && !input.allow_missing_tools {
+                        error = Some(format!(
+                            "pinned skill `{pin}` is compat but its derived required tools are not available: {} (pin with --allow-missing-tools to load as knowledge-only)",
+                            entry.missing_tools.join(", ")
+                        ));
+                    }
+                }
                 Verdict::Unavailable { missing_tools } => {
                     if !input.allow_missing_tools {
                         error = Some(format!(
@@ -138,6 +191,7 @@ pub fn route(index: &SkillIndex, input: &RoutingInput) -> RoutingDecision {
                 reasons: vec![],
                 excluded: Some("shadowed by higher-precedence copy".into()),
                 selected: false,
+                eligible: false,
             });
             continue;
         }
@@ -148,6 +202,7 @@ pub fn route(index: &SkillIndex, input: &RoutingInput) -> RoutingDecision {
                 reasons: vec![],
                 excluded: Some(format!("{}: no valid metadata", entry.verdict.as_str())),
                 selected: false,
+                eligible: false,
             });
             continue;
         };
@@ -158,6 +213,22 @@ pub fn route(index: &SkillIndex, input: &RoutingInput) -> RoutingDecision {
 
         match &entry.verdict {
             Verdict::Valid => {}
+            Verdict::Compat => {
+                reasons.push("compat (derived metadata)".into());
+                if !entry.missing_tools.is_empty() {
+                    if pinned && input.allow_missing_tools {
+                        reasons.push(format!(
+                            "pinned with --allow-missing-tools; missing: {}",
+                            entry.missing_tools.join(", ")
+                        ));
+                    } else {
+                        excluded = Some(format!(
+                            "compat but derived required tools not available: {}",
+                            entry.missing_tools.join(", ")
+                        ));
+                    }
+                }
+            }
             Verdict::Unavailable { missing_tools } => {
                 if pinned && input.allow_missing_tools {
                     reasons.push(format!(
@@ -212,13 +283,37 @@ pub fn route(index: &SkillIndex, input: &RoutingInput) -> RoutingDecision {
             }
         }
 
+        // bb-methodology is an orchestrator: the router routes (plan §9).
+        // It auto-routes only for methodology-shaped prompts; pin wins.
+        if excluded.is_none()
+            && !pinned
+            && entry.name == "bb-methodology"
+            && entry.compat.is_some()
+            && !methodology_shaped(&prompt_lower)
+        {
+            excluded = Some(
+                "orchestrator skill: loads only when pinned or for methodology-shaped prompts"
+                    .into(),
+            );
+        }
+
         let category = category_match(&input.classification, input.mode, &meta.category);
         if category {
             score += 50;
-            reasons.push(format!("category match ({})", meta.category));
+            if entry.compat.is_some() {
+                reasons.push(format!(
+                    "category match ({} derived from path/keywords)",
+                    meta.category
+                ));
+            } else {
+                reasons.push(format!("category match ({})", meta.category));
+            }
         }
-        // Keyword overlap with name/description/category tokens.
-        let haystack: HashSet<String> = keywords(&format!(
+        // Keyword overlap with name/description/category tokens. Compat
+        // skills also match against the full-description keyword index
+        // (DC-6); corpus-generic tokens never count (plan §9), and name
+        // tokens outweigh description tokens.
+        let mut haystack: HashSet<String> = keywords(&format!(
             "{} {} {}",
             meta.name.replace('-', " "),
             meta.description,
@@ -226,9 +321,19 @@ pub fn route(index: &SkillIndex, input: &RoutingInput) -> RoutingDecision {
         ))
         .into_iter()
         .collect();
+        if let Some(compat) = &entry.compat {
+            haystack.extend(compat.keyword_index.iter().cloned());
+        }
+        let haystack: HashSet<String> = haystack.iter().map(|k| singular(k)).collect();
+        let name_tokens: HashSet<String> = keywords(&meta.name.replace('-', " "))
+            .iter()
+            .map(|k| singular(k))
+            .collect();
         let matched: Vec<&String> = prompt_keywords
             .iter()
-            .filter(|k| haystack.contains(*k))
+            .filter(|k| {
+                haystack.contains(*k) && !crate::compat::GENERIC_STOPLIST.contains(&k.as_str())
+            })
             .collect();
         let keyword_matches = matched.len();
         if keyword_matches > 0 {
@@ -242,10 +347,40 @@ pub fn route(index: &SkillIndex, input: &RoutingInput) -> RoutingDecision {
                     .join(", ")
             ));
         }
+        let name_matched: Vec<&String> = prompt_keywords
+            .iter()
+            .filter(|k| {
+                name_tokens.contains(*k) && !crate::compat::GENERIC_STOPLIST.contains(&k.as_str())
+            })
+            .collect();
+        if !name_matched.is_empty() {
+            let weight: i64 = name_matched
+                .iter()
+                .map(|k| match name_token_df.get(*k).copied().unwrap_or(1) {
+                    0..=3 => 40,
+                    4..=8 => 25,
+                    _ => 10,
+                })
+                .sum::<i64>()
+                .min(80);
+            score += weight;
+            reasons.push(format!(
+                "name tokens: {}",
+                name_matched
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
         if prompt_lower.contains(&meta.name.replace('-', " ")) || prompt_lower.contains(&meta.name)
         {
             score += 30;
             reasons.push("name mentioned in prompt".into());
+        }
+        if entry.compat.is_some() && entry.name.starts_with("hunt-") {
+            score += 5;
+            reasons.push("hunt-* playbook (primary hunting skill)".into());
         }
         if meta.safety.requires_scope && !input.has_scope && excluded.is_none() {
             score -= 20;
@@ -259,6 +394,7 @@ pub fn route(index: &SkillIndex, input: &RoutingInput) -> RoutingDecision {
             entry,
             score,
             keyword_matches,
+            name_token_matches: name_matched.len(),
             category,
             reasons,
             excluded,
@@ -270,7 +406,10 @@ pub fn route(index: &SkillIndex, input: &RoutingInput) -> RoutingDecision {
         .iter()
         .filter(|s| {
             s.excluded.is_none()
-                && (input.pinned.contains(&s.entry.name) || s.category || s.keyword_matches >= 2)
+                && (input.pinned.contains(&s.entry.name)
+                    || s.category
+                    || s.keyword_matches >= 2
+                    || s.name_token_matches >= 1)
         })
         .collect();
     qualified.sort_by(|a, b| {
@@ -355,12 +494,33 @@ pub fn route(index: &SkillIndex, input: &RoutingInput) -> RoutingDecision {
         expand(name, index, &mut expanded, &mut Vec::new());
     }
     if expanded.len() > input.max_skills.max(1) {
-        error = Some(format!(
-            "selected skills + dependencies ({}) exceed context.max_skills_per_task={}; pin fewer skills or raise the cap",
-            expanded.join(", "),
-            input.max_skills
-        ));
-        expanded.clear();
+        let any_compat = chosen
+            .iter()
+            .any(|name| index.get(name).map(|e| e.compat.is_some()).unwrap_or(false));
+        if any_compat && chosen.len() <= input.max_skills.max(1) {
+            // Compat related-skills are advisory: keep the chosen skills
+            // and as many dependencies as fit; never error a routable
+            // compat skill because its collection cross-references.
+            let dep_room = input.max_skills.max(1) - chosen.len();
+            let mut deps_kept = 0usize;
+            expanded.retain(|name| {
+                if chosen.contains(name) {
+                    true
+                } else if deps_kept < dep_room {
+                    deps_kept += 1;
+                    true
+                } else {
+                    false
+                }
+            });
+        } else {
+            error = Some(format!(
+                "selected skills + dependencies ({}) exceed context.max_skills_per_task={}; pin fewer skills or raise the cap",
+                expanded.join(", "),
+                input.max_skills
+            ));
+            expanded.clear();
+        }
     }
 
     let selected_set: HashSet<&String> = expanded.iter().collect();
@@ -369,11 +529,15 @@ pub fn route(index: &SkillIndex, input: &RoutingInput) -> RoutingDecision {
             name: s.entry.name.clone(),
             score: s.score,
             reasons: s.reasons.clone(),
+            eligible: s.excluded.is_none(),
             excluded: s.excluded.clone().or_else(|| {
                 if selected_set.contains(&s.entry.name) {
                     None
-                } else if !(s.category || s.keyword_matches >= 2) {
-                    Some("below routing threshold (no category match, <2 keywords)".into())
+                } else if !(s.category || s.keyword_matches >= 2 || s.name_token_matches >= 1) {
+                    Some(
+                        "below routing threshold (no category match, <2 keywords, no name token)"
+                            .into(),
+                    )
                 } else {
                     Some("not selected (cap or lower score)".into())
                 }
@@ -402,12 +566,7 @@ pub fn fallback_prompt(decision: &RoutingDecision, index: &SkillIndex, task: &st
     let mut lines = vec![format!(
         "Choose the best skill(s) for this task, or none. Reply with ONLY a JSON array of skill names, e.g. [\"hardcoded-secrets\"] or [].\nTask: {task}\nCandidates:"
     )];
-    for cand in decision
-        .candidates
-        .iter()
-        .filter(|c| c.excluded.is_none())
-        .take(8)
-    {
+    for cand in decision.candidates.iter().filter(|c| c.eligible).take(12) {
         if let Some(entry) = index.get(&cand.name) {
             if let Some(meta) = &entry.metadata {
                 lines.push(format!(
@@ -435,7 +594,8 @@ pub fn apply_fallback(
     let allowed: HashSet<&str> = decision
         .candidates
         .iter()
-        .filter(|c| c.excluded.is_none())
+        .filter(|c| c.eligible)
+        .take(12)
         .map(|c| c.name.as_str())
         .collect();
     if names.iter().any(|n| !allowed.contains(n.as_str())) {
@@ -511,6 +671,7 @@ mod tests {
                 source: Source::User,
                 trusted: true,
                 explicit: true,
+                compat: false,
             }],
             &tools,
         )

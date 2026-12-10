@@ -766,7 +766,7 @@ impl<'a> Agent<'a> {
             let mut still_selected: Vec<String> = Vec::new();
             for name in &decision.selected {
                 if let Some(entry) = engine.index.get(name) {
-                    match rustysec_skills::discovery::load_skill_body(entry) {
+                    match rustysec_skills::discovery::load_skill_body_for(entry, prompt) {
                         Ok(segment) => {
                             skill_segments.push(segment);
                             loaded_entries.push(entry);
@@ -2143,6 +2143,7 @@ mod tests {
                 source: rustysec_skills::Source::Flag,
                 trusted: true,
                 explicit: true,
+                compat: false,
             }],
             &tools,
         )

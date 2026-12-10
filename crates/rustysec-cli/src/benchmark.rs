@@ -626,6 +626,7 @@ fn load_fixtures() -> Result<Fixtures, String> {
             source: rustysec_skills::Source::Flag,
             trusted: true,
             explicit: true,
+            compat: false,
         }],
         &tool_names,
     )?;

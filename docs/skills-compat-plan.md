@@ -1,6 +1,8 @@
 # RustySec Skills Compatibility Adapter Plan
 
-Status: **plan only — not built.** Date: 2026-12-10.
+Status: **implemented** (2026-12-10, defaults DC-1..DC-14; see
+`docs/decisions/0011-skills-compat.md` for measurements and deviations).
+Originally plan-only, dated 2026-12-10.
 Owner decision recorded: Rizky's existing skill collection is loaded
 as-is; RustySec adapts, his files are never rewritten. This plan is
 the follow-up explicitly deferred in Phase 3 (D3-1, decision 0003:

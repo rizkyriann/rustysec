@@ -152,6 +152,27 @@ rustysec chat "audit this repo" --skill hardcoded-secrets
 rustysec chat "hello" --no-skills
 ```
 
+Foreign Claude-style collections (`name` + `description` frontmatter
+only, e.g. a bug-bounty playbook repo) load through the opt-in compat
+adapter — never auto-detected, files never modified:
+
+```sh
+rustysec skills validate --skills-compat ~/bug-bounty-skill  # verdict: compat
+rustysec skills show hunt-ssrf --skills-compat ~/bug-bounty-skill  # derivation table
+rustysec chat "hunt SSRF" --skills-compat ~/bug-bounty-skill --scope scope.toml
+rustysec skills export-native hunt-ssrf --out ~/my-skills --skills-compat ~/bug-bounty-skill
+# or persistently: [skills] compat_dirs = ["~/bug-bounty-skill"]
+```
+
+Compat skills get deterministically derived metadata (category, modes
+`bug-bounty`+`lab`, conservative risk, registry tools only from
+tools/commands mentions), a ≤200-char routing summary, and body slices
+of whole sections under the same 1,200-token cap with omitted sections
+disclosed and requestable via `--reference <skill>:<section-slug>`.
+Native files in the same directory stay strict; plain `--skills-dir`
+on a foreign collection still reports invalid. See
+[`docs/decisions/0011-skills-compat.md`](docs/decisions/0011-skills-compat.md).
+
 Routing is deterministic first (mode/category/keywords), with a capped
 cheap-model fallback over metadata only when ambiguous
 (`skills.routing = "deterministic"` disables it). Pinning wins

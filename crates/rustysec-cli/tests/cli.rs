@@ -2049,3 +2049,135 @@ fn broken_pipe_exits_quietly_not_panic() {
     );
     assert!(!stderr(&out).contains("panicked"), "{}", stderr(&out));
 }
+
+#[test]
+fn skills_compat_opt_in_exit_codes_and_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let collection = dir.path().join("collection");
+    let skill_dir = collection.join("playbooks/hunt-ssrf");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: hunt-ssrf\ndescription: Use when hunting SSRF on any target with OOB confirmation.\nsources: github\nreport_count: 9\n---\n# SSRF\n\n> **Bug bounty safety:** only in-scope assets.\n\n## Methodology\n\nProbe URL parameters.\n\n## Bypass Techniques\n\nRedirect chains.\n",
+    )
+    .unwrap();
+    std::fs::write(collection.join("AGENTS.md"), "CANARY-AGENTS\n").unwrap();
+    let collection = collection.display().to_string();
+
+    // Without opt-in: strict native validation, exit 2.
+    let out = run(
+        dir.path(),
+        &["skills", "validate", "--skills-dir", &collection],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+    assert!(stdout(&out).contains("invalid:      1"), "{}", stdout(&out));
+
+    // With --skills-compat: compat verdict, exit 0.
+    let out = run(
+        dir.path(),
+        &["skills", "validate", "--skills-compat", &collection],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    let text = stdout(&out);
+    assert!(text.contains("compat:       1"), "{text}");
+    assert!(text.contains("COMPAT"), "{text}");
+    assert!(!text.contains("CANARY-AGENTS"), "{text}");
+
+    // Show discloses derivation + provenance + sections.
+    let out = run(
+        dir.path(),
+        &[
+            "skills",
+            "show",
+            "hunt-ssrf",
+            "--skills-compat",
+            &collection,
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("verdict=compat"), "{text}");
+    assert!(text.contains("derived: category=web-security"), "{text}");
+    assert!(text.contains("provenance: report_count: 9"), "{text}");
+    assert!(
+        text.contains("--reference hunt-ssrf:bypass-techniques"),
+        "{text}"
+    );
+
+    // Explain routes the compat skill.
+    let out = run(
+        dir.path(),
+        &[
+            "--mode",
+            "bug-bounty",
+            "skills",
+            "explain",
+            "hunt SSRF on a target",
+            "--skills-compat",
+            &collection,
+        ],
+        &[],
+    );
+    // No scope configured: network-active compat skill is excluded with
+    // the reason named (routing semantics unchanged).
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("hunt-ssrf"), "{}", stdout(&out));
+
+    // Export-native to a new dir passes strict validation; exporting
+    // inside the source collection is refused (exit 2).
+    let export_dir = dir.path().join("exported");
+    let out = run(
+        dir.path(),
+        &[
+            "skills",
+            "export-native",
+            "hunt-ssrf",
+            "--out",
+            export_dir.to_str().unwrap(),
+            "--skills-compat",
+            &collection,
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let out = run(
+        dir.path(),
+        &[
+            "skills",
+            "validate",
+            "--skills-dir",
+            export_dir.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    let inside = PathBuf::from(&collection).join("exported");
+    let out = run(
+        dir.path(),
+        &[
+            "skills",
+            "export-native",
+            "hunt-ssrf",
+            "--out",
+            inside.to_str().unwrap(),
+            "--skills-compat",
+            &collection,
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+
+    // [skills] compat_dirs config opt-in.
+    let cfg = dir.path().join("config.toml");
+    std::fs::write(&cfg, format!("[skills]\ncompat_dirs = [{collection:?}]\n")).unwrap();
+    let out = run(
+        dir.path(),
+        &["--config", cfg.to_str().unwrap(), "skills", "list"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("1 compat"), "{}", stdout(&out));
+}

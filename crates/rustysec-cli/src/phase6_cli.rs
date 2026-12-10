@@ -59,6 +59,8 @@ pub enum SessionAction {
         no_skills: bool,
         #[arg(long = "skills-dir")]
         skills_dirs: Vec<PathBuf>,
+        #[arg(long = "skills-compat")]
+        skills_compat: Vec<PathBuf>,
         #[arg(long = "trust-project-skills")]
         trust_project_skills: bool,
         #[arg(long = "allow-missing-tools")]
@@ -639,6 +641,7 @@ pub fn session_command(cli: &Cli, action: &SessionAction) -> CliResult<u8> {
             skills,
             no_skills,
             skills_dirs,
+            skills_compat,
             trust_project_skills,
             allow_missing_tools,
             store_transcript,
@@ -654,6 +657,7 @@ pub fn session_command(cli: &Cli, action: &SessionAction) -> CliResult<u8> {
                 pinned_skills: skills.clone(),
                 no_skills: *no_skills,
                 skills_dirs: skills_dirs.clone(),
+                skills_compat_dirs: skills_compat.clone(),
                 trust_project_skills: *trust_project_skills,
                 allow_missing_tools: *allow_missing_tools,
                 forced_references: Vec::new(),

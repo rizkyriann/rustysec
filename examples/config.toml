@@ -129,6 +129,7 @@ skills_dir = "skills"
 [skills]
 enabled = true
 dirs = [] # extra skill roots, e.g. ["~/my-skills"]
+compat_dirs = [] # opt-in foreign (Claude-style name+description) collections, e.g. ["~/bug-bounty-skill"]; derived metadata, files never modified
 trust_project = false
 routing = "auto" # auto | deterministic (auto allows capped cheap-model fallback)
 reference_cap_tokens = 600

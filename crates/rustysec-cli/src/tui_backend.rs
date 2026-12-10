@@ -418,6 +418,7 @@ fn run_submit(
             .or_else(|| state.current_session.clone());
         let mut options = ChatOptions {
             session,
+            skills_compat_dirs: cli.skills_compat_dirs.clone(),
             ..Default::default()
         };
         match &profile {

@@ -60,6 +60,7 @@ pub(crate) struct ChatOptions {
     pub(crate) pinned_skills: Vec<String>,
     pub(crate) no_skills: bool,
     pub(crate) skills_dirs: Vec<PathBuf>,
+    pub(crate) skills_compat_dirs: Vec<PathBuf>,
     pub(crate) trust_project_skills: bool,
     pub(crate) allow_missing_tools: bool,
     pub(crate) forced_references: Vec<String>,
@@ -136,6 +137,9 @@ pub(crate) struct Cli {
     no_cache: bool,
     #[command(subcommand)]
     command: Option<Command>,
+    /// Compat dirs from `tui --skills-compat`, threaded to the backend.
+    #[arg(skip)]
+    pub(crate) skills_compat_dirs: Vec<PathBuf>,
 }
 
 #[cfg(feature = "tui")]
@@ -157,6 +161,7 @@ impl Cli {
             scope: self.scope.clone(),
             no_cache: self.no_cache,
             command: None,
+            skills_compat_dirs: self.skills_compat_dirs.clone(),
         }
     }
 }
@@ -186,6 +191,10 @@ enum Command {
         /// Additional skills directory (repeatable, highest precedence)
         #[arg(long = "skills-dir")]
         skills_dirs: Vec<PathBuf>,
+        /// Opt-in compat skills directory: foreign Claude-style
+        /// name+description collection, derived metadata (repeatable)
+        #[arg(long = "skills-compat")]
+        skills_compat: Vec<PathBuf>,
         /// Trust project .rustysec/skills (default: untrusted, non-routable)
         #[arg(long = "trust-project-skills")]
         trust_project_skills: bool,
@@ -238,6 +247,8 @@ enum Command {
         no_skills: bool,
         #[arg(long = "skills-dir")]
         skills_dirs: Vec<PathBuf>,
+        #[arg(long = "skills-compat")]
+        skills_compat: Vec<PathBuf>,
         #[arg(long = "trust-project-skills")]
         trust_project_skills: bool,
         #[arg(long = "allow-missing-tools")]
@@ -284,6 +295,10 @@ enum Command {
         /// Additional skills directory (repeatable, highest precedence)
         #[arg(long = "skills-dir")]
         skills_dirs: Vec<PathBuf>,
+        /// Opt-in compat skills directory: foreign Claude-style
+        /// name+description collection, derived metadata (repeatable)
+        #[arg(long = "skills-compat")]
+        skills_compat: Vec<PathBuf>,
         /// Trust project .rustysec/skills (default: untrusted, non-routable)
         #[arg(long = "trust-project-skills")]
         trust_project_skills: bool,
@@ -306,7 +321,7 @@ enum Command {
         #[arg(long = "no-transcript")]
         no_transcript: bool,
     },
-    /// Skills engine: list/show/validate/lint/explain (offline)
+    /// Skills engine: list/show/validate/lint/explain/export-native (offline)
     Skills {
         #[command(subcommand)]
         action: SkillsAction,
@@ -357,7 +372,11 @@ enum Command {
         action: Option<phase8_cli::ReportAction>,
     },
     /// Terminal UI over the same core as the CLI (Phase 9; requires a TTY)
-    Tui,
+    Tui {
+        /// Opt-in compat skills directory (repeatable)
+        #[arg(long = "skills-compat")]
+        skills_compat: Vec<PathBuf>,
+    },
     /// Deterministic workflow templates over guided tools + report (Phase 8)
     Workflow {
         #[command(subcommand)]
@@ -375,6 +394,8 @@ enum SkillsAction {
         /// Additional skills directory (repeatable, highest precedence)
         #[arg(long = "skills-dir")]
         skills_dirs: Vec<PathBuf>,
+        #[arg(long = "skills-compat")]
+        skills_compat: Vec<PathBuf>,
         /// Trust project .rustysec/skills for this listing
         #[arg(long = "trust-project-skills")]
         trust_project_skills: bool,
@@ -387,6 +408,8 @@ enum SkillsAction {
         body: bool,
         #[arg(long = "skills-dir")]
         skills_dirs: Vec<PathBuf>,
+        #[arg(long = "skills-compat")]
+        skills_compat: Vec<PathBuf>,
         #[arg(long = "trust-project-skills")]
         trust_project_skills: bool,
     },
@@ -397,6 +420,8 @@ enum SkillsAction {
         strict: bool,
         #[arg(long = "skills-dir")]
         skills_dirs: Vec<PathBuf>,
+        #[arg(long = "skills-compat")]
+        skills_compat: Vec<PathBuf>,
         #[arg(long = "trust-project-skills")]
         trust_project_skills: bool,
     },
@@ -404,6 +429,8 @@ enum SkillsAction {
     Lint {
         #[arg(long = "skills-dir")]
         skills_dirs: Vec<PathBuf>,
+        #[arg(long = "skills-compat")]
+        skills_compat: Vec<PathBuf>,
         #[arg(long = "trust-project-skills")]
         trust_project_skills: bool,
     },
@@ -421,6 +448,21 @@ enum SkillsAction {
         with_model: bool,
         #[arg(long = "skills-dir")]
         skills_dirs: Vec<PathBuf>,
+        #[arg(long = "skills-compat")]
+        skills_compat: Vec<PathBuf>,
+        #[arg(long = "trust-project-skills")]
+        trust_project_skills: bool,
+    },
+    /// Export a compat skill as a new native-format copy (never in place)
+    ExportNative {
+        name: String,
+        /// Output directory (new; must not be inside the source collection)
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long = "skills-dir")]
+        skills_dirs: Vec<PathBuf>,
+        #[arg(long = "skills-compat")]
+        skills_compat: Vec<PathBuf>,
         #[arg(long = "trust-project-skills")]
         trust_project_skills: bool,
     },
@@ -616,6 +658,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
             skills,
             no_skills,
             skills_dirs,
+            skills_compat,
             trust_project_skills,
             allow_missing_tools,
             references,
@@ -640,6 +683,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
                 pinned_skills: skills.clone(),
                 no_skills: *no_skills,
                 skills_dirs: skills_dirs.clone(),
+                skills_compat_dirs: skills_compat.clone(),
                 trust_project_skills: *trust_project_skills,
                 allow_missing_tools: *allow_missing_tools,
                 forced_references: references.clone(),
@@ -662,7 +706,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
             }
             None => phase8_cli::report_command(cli, args, false),
         },
-        Some(Command::Tui) => tui_command(cli),
+        Some(Command::Tui { skills_compat }) => tui_command(cli, skills_compat),
         Some(Command::Workflow { action }) => phase8_cli::workflow_command(cli, action),
         Some(Command::Config { action }) => config_command(cli, action),
         Some(Command::Usage { session, since }) => usage_command(cli, session, since),
@@ -674,6 +718,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
             skills,
             no_skills,
             skills_dirs,
+            skills_compat,
             trust_project_skills,
             allow_missing_tools,
             references,
@@ -693,6 +738,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
                 pinned_skills: skills.clone(),
                 no_skills: *no_skills,
                 skills_dirs: skills_dirs.clone(),
+                skills_compat_dirs: skills_compat.clone(),
                 trust_project_skills: *trust_project_skills,
                 allow_missing_tools: *allow_missing_tools,
                 forced_references: references.clone(),
@@ -712,6 +758,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
             skills,
             no_skills,
             skills_dirs,
+            skills_compat,
             trust_project_skills,
             allow_missing_tools,
             references,
@@ -758,6 +805,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
                     pinned_skills: skills.clone(),
                     no_skills: *no_skills,
                     skills_dirs: skills_dirs.clone(),
+                    skills_compat_dirs: skills_compat.clone(),
                     trust_project_skills: *trust_project_skills,
                     allow_missing_tools: *allow_missing_tools,
                     forced_references: references.clone(),
@@ -781,7 +829,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
 /// no stdin+stdout TTY exits 2 with a CLI pointer; a build without
 /// the default-on `tui` feature reports that instead of hiding the
 /// subcommand from help.
-fn tui_command(cli: &Cli) -> CliResult<u8> {
+fn tui_command(cli: &Cli, skills_compat: &[PathBuf]) -> CliResult<u8> {
     if cli.json || cli.quiet {
         return Err(CliError::new(
             2,
@@ -868,7 +916,11 @@ fn tui_command(cli: &Cli) -> CliResult<u8> {
             header,
             report_type: cfg.reporting.default_type.clone(),
             report_format: cfg.reporting.format.clone(),
-            backend: Box::new(tui_backend::CliBackend::new(cli.for_tui_backend())),
+            backend: Box::new(tui_backend::CliBackend::new({
+                let mut backend_cli = cli.for_tui_backend();
+                backend_cli.skills_compat_dirs = skills_compat.to_vec();
+                backend_cli
+            })),
         })
         .map_err(|e| CliError::new(2, e))
     }
@@ -1450,6 +1502,7 @@ pub(crate) fn scan_command(
 fn skill_roots(
     loaded: &Loaded,
     flag_dirs: &[PathBuf],
+    compat_flag_dirs: &[PathBuf],
     trust_project_flag: bool,
 ) -> Vec<rustysec_skills::SkillRoot> {
     use rustysec_skills::{SkillRoot, Source};
@@ -1461,6 +1514,27 @@ fn skill_roots(
             source: Source::Flag,
             trusted: true,
             explicit: true,
+            compat: false,
+        });
+    }
+    // Opt-in compat roots (DC-2): --skills-compat flags, then
+    // [skills] compat_dirs. Plain --skills-dir stays strict.
+    for dir in compat_flag_dirs {
+        roots.push(SkillRoot {
+            path: dir.clone(),
+            source: Source::Flag,
+            trusted: true,
+            explicit: true,
+            compat: true,
+        });
+    }
+    for dir in &cfg.skills.compat_dirs {
+        roots.push(SkillRoot {
+            path: config_load::expand_home(dir),
+            source: Source::Config,
+            trusted: true,
+            explicit: true,
+            compat: true,
         });
     }
     for dir in &cfg.skills.dirs {
@@ -1469,6 +1543,7 @@ fn skill_roots(
             source: Source::Config,
             trusted: true,
             explicit: true,
+            compat: false,
         });
     }
     match &cfg.paths.user_skills_dir {
@@ -1477,12 +1552,14 @@ fn skill_roots(
             source: Source::User,
             trusted: true,
             explicit: true,
+            compat: false,
         }),
         None => roots.push(SkillRoot {
             path: config_load::home_dir().join(".config/rustysec/skills"),
             source: Source::User,
             trusted: true,
             explicit: false,
+            compat: false,
         }),
     }
     roots.push(SkillRoot {
@@ -1490,12 +1567,14 @@ fn skill_roots(
         source: Source::Project,
         trusted: trust_project_flag || cfg.skills.trust_project,
         explicit: false,
+        compat: false,
     });
     roots.push(SkillRoot {
         path: config_load::expand_home(&cfg.paths.skills_dir),
         source: Source::Bundled,
         trusted: true,
         explicit: false,
+        compat: false,
     });
     roots
 }
@@ -1503,9 +1582,10 @@ fn skill_roots(
 fn scan_skills(
     loaded: &Loaded,
     flag_dirs: &[PathBuf],
+    compat_flag_dirs: &[PathBuf],
     trust_project_flag: bool,
 ) -> CliResult<rustysec_skills::SkillIndex> {
-    let roots = skill_roots(loaded, flag_dirs, trust_project_flag);
+    let roots = skill_roots(loaded, flag_dirs, compat_flag_dirs, trust_project_flag);
     rustysec_skills::scan_roots(&roots, &available_tool_names(&loaded.config))
         .map_err(|e| CliError::new(2, e))
 }
@@ -1623,9 +1703,10 @@ fn skills_command(cli: &Cli, action: &SkillsAction) -> CliResult<u8> {
         SkillsAction::List {
             all,
             skills_dirs,
+            skills_compat,
             trust_project_skills,
         } => {
-            let index = scan_skills(&loaded, skills_dirs, *trust_project_skills)?;
+            let index = scan_skills(&loaded, skills_dirs, skills_compat, *trust_project_skills)?;
             if cli.json {
                 let skills: Vec<serde_json::Value> = index
                     .entries
@@ -1639,6 +1720,7 @@ fn skills_command(cli: &Cli, action: &SkillsAction) -> CliResult<u8> {
                             "source": e.source.as_str(),
                             "trust": e.trust.as_str(),
                             "verdict": e.verdict.as_str(),
+                            "compat": e.compat.is_some(),
                             "missing_tools": e.missing_tools,
                             "path": e.path.display().to_string(),
                             "description": e.metadata.as_ref().map(|m| m.description.clone()),
@@ -1649,8 +1731,8 @@ fn skills_command(cli: &Cli, action: &SkillsAction) -> CliResult<u8> {
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "skills": skills,
-                        "dirs": index.roots_scanned.iter().map(|(p, s, t)| serde_json::json!({
-                            "path": p.display().to_string(), "source": s.as_str(), "trust": t.as_str()
+                        "dirs": index.roots_scanned.iter().map(|(p, s, t, compat)| serde_json::json!({
+                            "path": p.display().to_string(), "source": s.as_str(), "trust": t.as_str(), "compat": compat
                         })).collect::<Vec<_>>(),
                     }))
                     .unwrap()
@@ -1659,12 +1741,13 @@ fn skills_command(cli: &Cli, action: &SkillsAction) -> CliResult<u8> {
             }
             if index.entries.is_empty() {
                 println!("no skills found");
-                for (path, source, trust) in &index.roots_scanned {
+                for (path, source, trust, compat) in &index.roots_scanned {
                     println!(
-                        "  searched {} ({}, {})",
+                        "  searched {} ({}, {}{})",
                         path.display(),
                         source.as_str(),
-                        trust.as_str()
+                        trust.as_str(),
+                        if *compat { ", compat" } else { "" }
                     );
                 }
                 println!(
@@ -1699,9 +1782,14 @@ fn skills_command(cli: &Cli, action: &SkillsAction) -> CliResult<u8> {
                     verdict
                 );
             }
-            let (valid, unavailable, invalid, untrusted, shadowed) = index.counts();
+            let (valid, compat, unavailable, invalid, untrusted, shadowed) = index.counts();
+            if index.roots_scanned.iter().any(|(_, _, _, c)| *c) {
+                println!(
+                    "note: compat dirs index only **/SKILL.md; sibling AGENTS.md/SOUL.md/README are not loaded as instructions"
+                );
+            }
             println!(
-                "\n{} skill(s): {valid} valid, {unavailable} unavailable, {invalid} invalid, {untrusted} untrusted, {shadowed} shadowed",
+                "\n{} skill(s): {valid} valid, {compat} compat, {unavailable} unavailable, {invalid} invalid, {untrusted} untrusted, {shadowed} shadowed",
                 index.entries.len()
             );
             Ok(0)
@@ -1710,9 +1798,10 @@ fn skills_command(cli: &Cli, action: &SkillsAction) -> CliResult<u8> {
             name,
             body,
             skills_dirs,
+            skills_compat,
             trust_project_skills,
         } => {
-            let index = scan_skills(&loaded, skills_dirs, *trust_project_skills)?;
+            let index = scan_skills(&loaded, skills_dirs, skills_compat, *trust_project_skills)?;
             let Some(entry) = index.get(name) else {
                 return Err(CliError::new(
                     2,
@@ -1731,6 +1820,7 @@ fn skills_command(cli: &Cli, action: &SkillsAction) -> CliResult<u8> {
                         "verdict": entry.verdict.as_str(),
                         "missing_tools": entry.missing_tools,
                         "metadata": entry.metadata,
+                        "compat": entry.compat,
                         "issues": issues,
                     }))
                     .unwrap()
@@ -1780,6 +1870,34 @@ fn skills_command(cli: &Cli, action: &SkillsAction) -> CliResult<u8> {
             if !entry.missing_tools.is_empty() {
                 println!("missing tools: {}", entry.missing_tools.join(", "));
             }
+            if let Some(compat) = &entry.compat {
+                println!(
+                    "compat: derived metadata (body ~{} est. tokens, default slice ~{}; cap 1200)",
+                    compat.body_total_tokens, compat.slice_est_tokens
+                );
+                for field in &compat.derived {
+                    println!(
+                        "  derived: {}={} (from {})",
+                        field.field, field.value, field.source
+                    );
+                }
+                for field in &compat.provenance {
+                    println!("  provenance: {}: {}", field.key, field.value);
+                }
+                if !compat.unmapped_tool_mentions.is_empty() {
+                    println!(
+                        "  unmapped tool mentions (no adapter, provenance only): {}",
+                        compat.unmapped_tool_mentions.join(", ")
+                    );
+                }
+                println!("  sections:");
+                for section in &compat.sections {
+                    println!(
+                        "    {} (~{} tok, --reference {}:{})",
+                        section.heading, section.est_tokens, entry.name, section.slug
+                    );
+                }
+            }
             for issue in &issues {
                 println!("  {}", issue.render());
             }
@@ -1799,9 +1917,10 @@ fn skills_command(cli: &Cli, action: &SkillsAction) -> CliResult<u8> {
         SkillsAction::Validate {
             strict,
             skills_dirs,
+            skills_compat,
             trust_project_skills,
         } => {
-            let index = scan_skills(&loaded, skills_dirs, *trust_project_skills)?;
+            let index = scan_skills(&loaded, skills_dirs, skills_compat, *trust_project_skills)?;
             if cli.json {
                 println!(
                     "{}",
@@ -1828,9 +1947,10 @@ fn skills_command(cli: &Cli, action: &SkillsAction) -> CliResult<u8> {
         }
         SkillsAction::Lint {
             skills_dirs,
+            skills_compat,
             trust_project_skills,
         } => {
-            let index = scan_skills(&loaded, skills_dirs, *trust_project_skills)?;
+            let index = scan_skills(&loaded, skills_dirs, skills_compat, *trust_project_skills)?;
             if cli.json {
                 println!(
                     "{}",
@@ -1861,6 +1981,7 @@ fn skills_command(cli: &Cli, action: &SkillsAction) -> CliResult<u8> {
             allow_missing_tools,
             with_model,
             skills_dirs,
+            skills_compat,
             trust_project_skills,
         } => {
             let prompt = task.join(" ");
@@ -1870,7 +1991,7 @@ fn skills_command(cli: &Cli, action: &SkillsAction) -> CliResult<u8> {
                     "usage: rustysec skills explain \"<task>\" [--mode <mode>] [--skill <name>]",
                 ));
             }
-            let index = scan_skills(&loaded, skills_dirs, *trust_project_skills)?;
+            let index = scan_skills(&loaded, skills_dirs, skills_compat, *trust_project_skills)?;
             let mode: Mode = loaded
                 .config
                 .agent
@@ -1997,6 +2118,48 @@ fn skills_command(cli: &Cli, action: &SkillsAction) -> CliResult<u8> {
                 }
             }
             Ok(if decision.error.is_some() { 2 } else { 0 })
+        }
+        SkillsAction::ExportNative {
+            name,
+            out,
+            skills_dirs,
+            skills_compat,
+            trust_project_skills,
+        } => {
+            let index = scan_skills(&loaded, skills_dirs, skills_compat, *trust_project_skills)?;
+            let Some(entry) = index.get(name) else {
+                return Err(CliError::new(
+                    2,
+                    format!("skill `{name}` not found (see `rustysec skills list --all`)"),
+                ));
+            };
+            if entry.compat.is_none() {
+                return Err(CliError::new(
+                    2,
+                    format!(
+                        "skill `{name}` is not a compat skill (verdict {}); export-native only applies to foreign skills loaded via --skills-compat",
+                        entry.verdict.as_str()
+                    ),
+                ));
+            }
+            match rustysec_skills::compat::export_native(entry, out) {
+                Ok(path) => {
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::json!({"exported": path.display().to_string(), "name": name})
+                        );
+                    } else {
+                        println!("exported {name} -> {}", path.display());
+                        println!(
+                            "verify with: rustysec skills validate --skills-dir {}",
+                            out.display()
+                        );
+                    }
+                    Ok(0)
+                }
+                Err(e) => Err(CliError::new(2, e)),
+            }
         }
     }
 }
@@ -3144,6 +3307,7 @@ pub(crate) fn prepare_chat(
         Some(scan_skills(
             &loaded,
             &options.skills_dirs,
+            &options.skills_compat_dirs,
             options.trust_project_skills,
         )?)
     } else {
@@ -3389,17 +3553,17 @@ pub(crate) fn prepare_chat(
             created_at: rustysec_core::now_rfc3339(),
         });
         if let Some(index) = &skill_index {
-            let (valid, unavailable, invalid, untrusted, shadowed) = index.counts();
+            let (valid, compat, unavailable, invalid, untrusted, shadowed) = index.counts();
             let _ = store.insert_audit_event(&AuditEventRow {
                 id: rustysec_core::new_id("aud"),
                 session_id: Some(session_id.clone()),
                 task_id: Some(task_id.clone()),
                 event_type: "skill_indexed".to_string(),
                 detail_redacted_json: serde_json::json!({
-                    "dirs": index.roots_scanned.iter().map(|(p, s, t)| serde_json::json!({
-                        "path": p.display().to_string(), "source": s.as_str(), "trust": t.as_str()
+                    "dirs": index.roots_scanned.iter().map(|(p, s, t, compat)| serde_json::json!({
+                        "path": p.display().to_string(), "source": s.as_str(), "trust": t.as_str(), "compat": compat
                     })).collect::<Vec<_>>(),
-                    "counts": {"valid": valid, "unavailable": unavailable, "invalid": invalid, "untrusted": untrusted, "shadowed": shadowed},
+                    "counts": {"valid": valid, "compat": compat, "unavailable": unavailable, "invalid": invalid, "untrusted": untrusted, "shadowed": shadowed},
                     "pinned": options.pinned_skills,
                 })
                 .to_string(),
@@ -3481,9 +3645,9 @@ pub(crate) fn prepare_chat(
         );
         match &skill_index {
             Some(index) => {
-                let (valid, unavailable, invalid, untrusted, shadowed) = index.counts();
+                let (valid, compat, unavailable, invalid, untrusted, shadowed) = index.counts();
                 eprintln!(
-                    "rustysec: skills indexed: {valid} valid, {unavailable} unavailable, {invalid} invalid, {untrusted} untrusted, {shadowed} shadowed (instructions: {})",
+                    "rustysec: skills indexed: {valid} valid, {compat} compat, {unavailable} unavailable, {invalid} invalid, {untrusted} untrusted, {shadowed} shadowed (instructions: {})",
                     instructions.dir.display()
                 );
             }
@@ -3826,6 +3990,7 @@ fn run_agent_task(
             ctx.skill_index = Some(scan_skills(
                 &ctx.loaded,
                 &ctx.options.skills_dirs,
+                &ctx.options.skills_compat_dirs,
                 ctx.options.trust_project_skills,
             )?);
         }
@@ -4328,7 +4493,8 @@ fn plain_context(
         let mut still_selected = Vec::new();
         for name in &decision.selected {
             if let Some(entry) = index.get(name) {
-                if let Ok(segment) = rustysec_skills::discovery::load_skill_body(entry) {
+                if let Ok(segment) = rustysec_skills::discovery::load_skill_body_for(entry, prompt)
+                {
                     skill_segments.push(segment);
                     loaded_entries.push(entry);
                     still_selected.push(name.clone());
@@ -4950,9 +5116,10 @@ fn repl(cli: &Cli, ctx: &mut ChatContext, runtime: &tokio::runtime::Runtime) -> 
                                 entry.trust.as_str()
                             );
                         }
-                        let (valid, unavailable, invalid, untrusted, shadowed) = index.counts();
+                        let (valid, compat, unavailable, invalid, untrusted, shadowed) =
+                            index.counts();
                         eprintln!(
-                            "{valid} valid, {unavailable} unavailable, {invalid} invalid, {untrusted} untrusted, {shadowed} shadowed; pinned: {}",
+                            "{valid} valid, {compat} compat, {unavailable} unavailable, {invalid} invalid, {untrusted} untrusted, {shadowed} shadowed; pinned: {}",
                             if ctx.options.pinned_skills.is_empty() {
                                 "(none)".to_string()
                             } else {
@@ -4968,12 +5135,14 @@ fn repl(cli: &Cli, ctx: &mut ChatContext, runtime: &tokio::runtime::Runtime) -> 
                 match scan_skills(
                     &ctx.loaded,
                     &ctx.options.skills_dirs,
+                    &ctx.options.skills_compat_dirs,
                     ctx.options.trust_project_skills,
                 ) {
                     Ok(index) => {
-                        let (valid, unavailable, invalid, untrusted, shadowed) = index.counts();
+                        let (valid, compat, unavailable, invalid, untrusted, shadowed) =
+                            index.counts();
                         eprintln!(
-                            "skills reloaded: {valid} valid, {unavailable} unavailable, {invalid} invalid, {untrusted} untrusted, {shadowed} shadowed"
+                            "skills reloaded: {valid} valid, {compat} compat, {unavailable} unavailable, {invalid} invalid, {untrusted} untrusted, {shadowed} shadowed"
                         );
                         ctx.skill_index = Some(index);
                     }

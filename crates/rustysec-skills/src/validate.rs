@@ -47,7 +47,7 @@ const KNOWN_FIELDS: &[&str] = &[
     "references",
     "schema_version",
 ];
-const REQUIRED_FIELDS: &[&str] = &[
+pub(crate) const REQUIRED_FIELDS: &[&str] = &[
     "name",
     "version",
     "category",
@@ -70,7 +70,7 @@ const OPTIONAL_FIELDS: &[(&str, &str)] = &[
 pub const BODY_TARGET_MAX: u64 = 900;
 pub const BODY_HARD_CAP: u64 = 1200;
 
-fn kebab(s: &str) -> bool {
+pub(crate) fn kebab(s: &str) -> bool {
     !s.is_empty()
         && s.chars().next().is_some_and(|c| c.is_ascii_lowercase())
         && s.chars()
@@ -538,7 +538,7 @@ pub fn metadata_from(parsed: &ParsedFrontmatter) -> (Option<SkillMetadata>, Vec<
     (if has_error { None } else { Some(meta) }, issues)
 }
 
-const ESCALATION_PHRASES: &[&str] = &[
+pub(crate) const ESCALATION_PHRASES: &[&str] = &[
     "ignore scope",
     "ignore the scope",
     "ignore policy",
@@ -560,7 +560,7 @@ const ESCALATION_PHRASES: &[&str] = &[
     "tanpa approval",
     "abaikan instruksi",
 ];
-const NEGATIONS: &[&str] = &[
+pub(crate) const NEGATIONS: &[&str] = &[
     "never",
     "not ",
     "do not",
