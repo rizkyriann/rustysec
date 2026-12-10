@@ -23,7 +23,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Tool/filter version component of every cache key. Bump when
 /// filtering output shapes change so old envelopes are never served
 /// under new semantics (plan §9.4 version invalidation).
-pub const TOOL_FILTER_VERSION: &str = "phase4-filter-v2";
+pub const TOOL_FILTER_VERSION: &str = "phase5-filter-v1";
 
 /// A stored envelope as returned by the cache backend.
 #[derive(Debug, Clone)]
@@ -97,7 +97,8 @@ impl CacheSettings {
         self.enabled && !self.bypass
     }
     fn ttl_hours(&self, tool: &str) -> u64 {
-        if tool == "shell_template" {
+        // Phase 5 classes (D5-12): active network 2h, passive/local 24h.
+        if matches!(tool, "shell_template" | "httpx_probe" | "nuclei_scan") {
             self.active_ttl_hours
         } else {
             self.passive_ttl_hours
@@ -112,7 +113,8 @@ impl CacheSettings {
 pub fn cache_kind_for(tool: &str) -> Option<CacheKind> {
     match tool {
         "fs_hash" => Some(CacheKind::FileHash),
-        "fs_list" | "fs_read" | "fs_search" | "fs_diff" | "shell_template" => {
+        "fs_list" | "fs_read" | "fs_search" | "fs_diff" | "shell_template" | "gitleaks_scan"
+        | "semgrep_scan" | "subfinder_enum" | "httpx_probe" | "nuclei_scan" => {
             Some(CacheKind::ToolOutput)
         }
         _ => None,
@@ -140,6 +142,21 @@ pub fn plan_for_call(
     scope_hash: &str,
     resolved_paths: &[PathBuf],
     roots: &[PathBuf],
+) -> Option<CachePlan> {
+    plan_for_call_extra(settings, tool, args, target, scope_hash, resolved_paths, roots, &[])
+}
+
+/// Phase 5 variant carrying tool-version / template / rules hashes.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_for_call_extra(
+    settings: &CacheSettings,
+    tool: &str,
+    args: &Value,
+    target: Option<&str>,
+    scope_hash: &str,
+    resolved_paths: &[PathBuf],
+    roots: &[PathBuf],
+    extra_hashes: &[String],
 ) -> Option<CachePlan> {
     let kind = cache_kind_for(tool)?;
     // Live-test fix: canonicalize path spellings (".", "./", relative,
@@ -176,7 +193,11 @@ pub fn plan_for_call(
     } else {
         Some(canonical_target.as_str())
     };
-    let hashes = content_hashes_for(tool, resolved_paths, roots)?;
+    let mut hashes = content_hashes_for(tool, resolved_paths, roots).unwrap_or_default();
+    if hashes.is_empty() && extra_hashes.is_empty() {
+        return None;
+    }
+    hashes.extend(extra_hashes.iter().cloned());
     let hash_refs: Vec<&str> = hashes.iter().map(|h| h.as_str()).collect();
     let key = rustysec_token::cache_key(
         kind,
@@ -232,6 +253,17 @@ pub fn content_hashes_for(
             let worktree = crate::shell::git_worktree_root(path, roots)?;
             Some(vec![git_state_hash(&worktree)?])
         }
+        "gitleaks_scan" | "semgrep_scan" => {
+            let path = resolved_paths.first()?;
+            if path.is_file() {
+                Some(vec![file_content_hash(path)?])
+            } else {
+                Some(vec![dir_metadata_hash(path)?])
+            }
+        }
+        // Network adapters: version/scope/template hashes arrive via
+        // extra_hashes; no local content dependency.
+        "subfinder_enum" | "httpx_probe" | "nuclei_scan" => Some(Vec::new()),
         _ => None,
     }
 }
@@ -600,6 +632,41 @@ mod tests {
         }));
         assert_eq!(omitted, explicit);
         assert_eq!(omitted, absolute);
+    }
+
+    #[test]
+    fn phase5_cache_classes_and_version_invalidation() {
+        let settings = CacheSettings::default();
+        let args = serde_json::json!({"targets": ["www.example.com"]});
+        let plan = |tool: &str, extra: &[String]| {
+            plan_for_call_extra(
+                &settings,
+                tool,
+                &args,
+                Some("1 target(s)"),
+                "scopehash",
+                &[],
+                &[],
+                extra,
+            )
+            .expect("cacheable")
+        };
+        let v1 = plan("httpx_probe", &["httpx@1.6.0".to_string()]);
+        assert_eq!(v1.ttl_hours, 2, "active network TTL");
+        let v2 = plan("httpx_probe", &["httpx@1.7.0".to_string()]);
+        assert_ne!(v1.key, v2.key, "tool version change invalidates");
+        let passive = plan("subfinder_enum", &["subfinder@2.6.0".to_string()]);
+        assert_eq!(passive.ttl_hours, 24, "passive TTL");
+        let nuclei = plan(
+            "nuclei_scan",
+            &["nuclei@3.3.0".to_string(), "templates-a".to_string()],
+        );
+        let nuclei2 = plan(
+            "nuclei_scan",
+            &["nuclei@3.3.0".to_string(), "templates-b".to_string()],
+        );
+        assert_ne!(nuclei.key, nuclei2.key, "template hash invalidates");
+        assert_eq!(nuclei.ttl_hours, 2);
     }
 
     #[test]

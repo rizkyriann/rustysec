@@ -388,10 +388,7 @@ impl PolicyGate {
         }
         let auto = match self.config.autonomy {
             Autonomy::Manual => false,
-            Autonomy::Assisted => {
-                matches!(risk, RiskClass::ReadOnly | RiskClass::NetworkPassive)
-                    && permission == "auto"
-            }
+            Autonomy::Assisted => risk == RiskClass::ReadOnly && permission == "auto",
             Autonomy::Autonomous => {
                 matches!(risk, RiskClass::ReadOnly | RiskClass::NetworkPassive)
                     && permission != "approval"
@@ -481,6 +478,48 @@ impl PolicyGate {
         });
     }
 
+    /// Network scope verdict for one/many targets (Phase 5, D5-5):
+    /// a scope file is required for every network risk class in
+    /// every mode where the tool exists; exclusions win; any
+    /// out-of-scope target blocks the whole call before approval.
+    fn network_verdict(
+        &self,
+        risk: RiskClass,
+        targets: &[String],
+        domain_query: bool,
+    ) -> Result<ScopeVerdict, (ScopeVerdict, String)> {
+        let Some(scope) = &self.config.scope else {
+            return Err((
+                ScopeVerdict::OutOfScope,
+                "Blocked: network tools require a scope file (--scope); none is loaded".into(),
+            ));
+        };
+        if !scope.risk_class_allowed(risk) {
+            return Err((
+                ScopeVerdict::Excluded,
+                format!(
+                    "Blocked: risk class {} is not in the scope file's allowed_risk_classes",
+                    risk.as_str()
+                ),
+            ));
+        }
+        for target in targets {
+            let verdict = if domain_query {
+                scope.domain_query_verdict(target)
+            } else {
+                scope.verdict(target)
+            };
+            if !verdict.allowed() {
+                let why = match verdict {
+                    ScopeVerdict::Excluded => "target is excluded by the scope file",
+                    _ => "target is not in the configured scope allowlist",
+                };
+                return Err((verdict, format!("Blocked: {why}: {target}")));
+            }
+        }
+        Ok(ScopeVerdict::InScope)
+    }
+
     /// The single choke point. `args_json` is the model's raw arguments
     /// string; everything after parsing is typed and gated.
     pub fn process(
@@ -552,6 +591,23 @@ impl PolicyGate {
                 false,
             );
         }
+        if !tool.availability().is_available() {
+            return self.finish_blocked(
+                &execution_id,
+                tool_name,
+                risk,
+                &args_redacted,
+                None,
+                ScopeVerdict::NoScopeRequired,
+                ErrorCode::ToolMissing,
+                format!(
+                    "Blocked: tool '{tool_name}' is {} in this environment; it is not advertised until installed",
+                    tool.availability().label()
+                ),
+                None,
+                false,
+            );
+        }
         let args: Value = match serde_json::from_str(args_json) {
             Ok(v) => v,
             Err(e) => {
@@ -601,6 +657,7 @@ impl PolicyGate {
             }
         };
         let args_redacted = redact_value(&prepared.args_redacted);
+        let risk = prepared.risk_class;
         let target_label = prepared
             .target
             .clone()
@@ -639,66 +696,61 @@ impl PolicyGate {
                 }
             }
             ScopeCheck::Network(target) => {
-                let verdict = match &self.config.scope {
-                    None => {
-                        if self.config.require_scope_for_network_active
-                            && matches!(risk, RiskClass::NetworkActive | RiskClass::Intrusive)
-                        {
-                            return self.finish_blocked(
-                                &execution_id,
-                                tool_name,
-                                risk,
-                                &args_redacted,
-                                prepared.target.clone(),
-                                ScopeVerdict::OutOfScope,
-                                ErrorCode::Scope,
-                                "Blocked: network-active work requires a scope file (--scope); none is loaded".into(),
-                                None,
-                                false,
-                            );
-                        }
-                        ScopeVerdict::OutOfScope
+                match self.network_verdict(risk, std::slice::from_ref(target), false) {
+                    Ok(verdict) => (verdict, Vec::new()),
+                    Err((verdict, summary)) => {
+                        return self.finish_blocked(
+                            &execution_id,
+                            tool_name,
+                            risk,
+                            &args_redacted,
+                            prepared.target.clone(),
+                            verdict,
+                            ErrorCode::Scope,
+                            summary,
+                            None,
+                            false,
+                        );
                     }
-                    Some(scope) => {
-                        if !scope.risk_class_allowed(risk) {
-                            return self.finish_blocked(
-                                &execution_id,
-                                tool_name,
-                                risk,
-                                &args_redacted,
-                                prepared.target.clone(),
-                                ScopeVerdict::Excluded,
-                                ErrorCode::Scope,
-                                format!(
-                                    "Blocked: risk class {} is not in the scope file's allowed_risk_classes",
-                                    risk.as_str()
-                                ),
-                                None,
-                                false,
-                            );
-                        }
-                        scope.verdict(target)
-                    }
-                };
-                if !verdict.allowed() {
-                    let why = match verdict {
-                        ScopeVerdict::Excluded => "target is excluded by the scope file",
-                        _ => "target is not in the configured scope allowlist",
-                    };
-                    return self.finish_blocked(
-                        &execution_id,
-                        tool_name,
-                        risk,
-                        &args_redacted,
-                        prepared.target.clone(),
-                        verdict,
-                        ErrorCode::Scope,
-                        format!("Blocked: {why}"),
-                        None,
-                        false,
-                    );
                 }
-                (verdict, Vec::new())
+            }
+            ScopeCheck::NetworkMulti(targets) => {
+                match self.network_verdict(risk, targets, false) {
+                    Ok(verdict) => (verdict, Vec::new()),
+                    Err((verdict, summary)) => {
+                        return self.finish_blocked(
+                            &execution_id,
+                            tool_name,
+                            risk,
+                            &args_redacted,
+                            prepared.target.clone(),
+                            verdict,
+                            ErrorCode::Scope,
+                            summary,
+                            None,
+                            false,
+                        );
+                    }
+                }
+            }
+            ScopeCheck::NetworkDomain(domain) => {
+                match self.network_verdict(risk, std::slice::from_ref(domain), true) {
+                    Ok(verdict) => (verdict, Vec::new()),
+                    Err((verdict, summary)) => {
+                        return self.finish_blocked(
+                            &execution_id,
+                            tool_name,
+                            risk,
+                            &args_redacted,
+                            prepared.target.clone(),
+                            verdict,
+                            ErrorCode::Scope,
+                            summary,
+                            None,
+                            false,
+                        );
+                    }
+                }
             }
             ScopeCheck::None => (ScopeVerdict::NoScopeRequired, Vec::new()),
         };
@@ -830,15 +882,18 @@ impl PolicyGate {
         // disclosure is on the served envelope + audit (chunk 3 may
         // add a post-approval notice in the CLI).
         let cache_plan = match &self.cache {
-            Some((_, settings)) if settings.active() => crate::cache::plan_for_call(
-                settings,
-                tool_name,
-                &prepared.normalized_args,
-                prepared.target.as_deref(),
-                &self.cache_scope_hash(),
-                &resolved_paths,
-                &self.config.roots,
-            ),
+            Some((_, settings)) if settings.active() && !prepared.revalidate => {
+                crate::cache::plan_for_call_extra(
+                    settings,
+                    tool_name,
+                    &prepared.normalized_args,
+                    prepared.target.as_deref(),
+                    &self.cache_scope_hash(),
+                    &resolved_paths,
+                    &self.config.roots,
+                    &prepared.cache_extra,
+                )
+            }
             _ => None,
         };
         if let (Some(plan), Some((cache, _))) = (&cache_plan, &mut self.cache)
@@ -964,7 +1019,6 @@ impl PolicyGate {
         // Execute (synchronous; shell templates enforce timeout/cancel).
         let timeout = spec
             .timeout_default
-            .min(self.config.default_timeout)
             .min(spec.timeout_max)
             .min(self.config.max_timeout);
         let ctx = ToolContext {
@@ -974,6 +1028,7 @@ impl PolicyGate {
             cancel: self.cancel.clone(),
             session_id: self.config.session_id.clone(),
             evidence: self.evidence_provider.clone(),
+            scope: self.config.scope.clone(),
         };
         let started = Instant::now();
         let outcome = (prepared.execute)(&ctx, &resolved_paths);
@@ -1161,7 +1216,9 @@ mod tests {
                 } else {
                     ScopeCheck::None
                 },
-                execute: Box::new(|_ctx: &ToolContext, _| {
+                cache_extra: Vec::new(),
+            revalidate: false,
+        execute: Box::new(|_ctx: &ToolContext, _| {
                     ToolOutcome::ok(
                         "dummy ok",
                         serde_json::json!({}),

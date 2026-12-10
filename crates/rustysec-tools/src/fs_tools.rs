@@ -76,6 +76,8 @@ fn prepared(
         normalized_args,
         args_redacted: args.clone(),
         scope_check: ScopeCheck::Filesystem(scope_paths),
+        cache_extra: Vec::new(),
+        revalidate: false,
         execute,
     }
 }

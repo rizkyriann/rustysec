@@ -211,13 +211,41 @@ pub struct Tools {
     pub rate_limit_global_per_minute: u64,
     pub max_output_capture_mb: u64,
     pub permissions: BTreeMap<String, String>,
+    // Phase 5 external adapters (D5-3/D5-9/D5-10): user-installed
+    // binaries only; paths are operator config, never model input.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gitleaks_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub semgrep_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subfinder_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub httpx_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nuclei_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gitleaks_config: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub semgrep_rules_dir: Option<String>,
+    pub semgrep_registry_opt_in: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nuclei_templates_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nuclei_custom_templates_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subfinder_provider_config: Option<String>,
+    /// Injected tool rate cap (requests/sec, D5-7). Scope rate may
+    /// only lower it further at runtime.
+    pub external_rate_per_second: u64,
+    /// Adapter tool names disabled by the operator.
+    pub disabled_tools: Vec<String>,
 }
 impl Default for Tools {
     fn default() -> Self {
         let mut permissions = BTreeMap::new();
         for (k, v) in [
             ("read-only", "auto"),
-            ("network-passive", "auto"),
+            ("network-passive", "approval"),
             ("network-active", "approval"),
             ("intrusive", "approval"),
             ("filesystem-write", "approval"),
@@ -233,6 +261,19 @@ impl Default for Tools {
             rate_limit_global_per_minute: 240,
             max_output_capture_mb: 16,
             permissions,
+            gitleaks_path: None,
+            semgrep_path: None,
+            subfinder_path: None,
+            httpx_path: None,
+            nuclei_path: None,
+            gitleaks_config: None,
+            semgrep_rules_dir: None,
+            semgrep_registry_opt_in: false,
+            nuclei_templates_dir: None,
+            nuclei_custom_templates_dir: None,
+            subfinder_provider_config: None,
+            external_rate_per_second: 10,
+            disabled_tools: Vec::new(),
         }
     }
 }
@@ -536,6 +577,50 @@ impl Config {
         }
         if self.tools.max_output_capture_mb == 0 {
             errors.push("tools.max_output_capture_mb must be > 0".into());
+        }
+        if !(1..=100).contains(&self.tools.external_rate_per_second) {
+            errors.push(
+                "tools.external_rate_per_second must be in 1..=100 (conservative injected cap)"
+                    .into(),
+            );
+        }
+        for name in &self.tools.disabled_tools {
+            if !matches!(
+                name.as_str(),
+                "gitleaks_scan"
+                    | "semgrep_scan"
+                    | "subfinder_enum"
+                    | "httpx_probe"
+                    | "nuclei_scan"
+            ) {
+                errors.push(format!(
+                    "tools.disabled_tools entry '{name}' is not a known external adapter"
+                ));
+            }
+        }
+        for (name, path) in [
+            ("gitleaks_path", &self.tools.gitleaks_path),
+            ("semgrep_path", &self.tools.semgrep_path),
+            ("subfinder_path", &self.tools.subfinder_path),
+            ("httpx_path", &self.tools.httpx_path),
+            ("nuclei_path", &self.tools.nuclei_path),
+            ("gitleaks_config", &self.tools.gitleaks_config),
+            ("semgrep_rules_dir", &self.tools.semgrep_rules_dir),
+            ("nuclei_templates_dir", &self.tools.nuclei_templates_dir),
+            (
+                "nuclei_custom_templates_dir",
+                &self.tools.nuclei_custom_templates_dir,
+            ),
+            (
+                "subfinder_provider_config",
+                &self.tools.subfinder_provider_config,
+            ),
+        ] {
+            if let Some(p) = path
+                && (p.trim().is_empty() || p.contains('\0'))
+            {
+                errors.push(format!("tools.{name} must be a non-empty path when set"));
+            }
         }
         for root in &self.scope.roots {
             if root.trim().is_empty() || root.contains('\0') {

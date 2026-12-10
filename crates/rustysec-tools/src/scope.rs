@@ -150,6 +150,8 @@ pub struct NetworkScope {
     pub name: Option<String>,
     allow: Vec<Entry>,
     exclude: Vec<Entry>,
+    allow_raw: Vec<String>,
+    exclude_raw: Vec<String>,
     pub allowed_risk_classes: Vec<RiskClass>,
     pub rate_limit_per_target_per_minute: Option<u64>,
     /// SHA-256 of the canonical scope representation, recorded in audit.
@@ -369,6 +371,8 @@ impl NetworkScope {
             name: file.name,
             allow,
             exclude,
+            allow_raw: file.allowlist.clone(),
+            exclude_raw: file.exclusions.clone(),
             allowed_risk_classes,
             rate_limit_per_target_per_minute: file.rate_limit_per_target_per_minute,
             hash: crate::sha256_hex(canonical.as_bytes()),
@@ -392,6 +396,93 @@ impl NetworkScope {
 
     pub fn risk_class_allowed(&self, class: RiskClass) -> bool {
         self.allowed_risk_classes.is_empty() || self.allowed_risk_classes.contains(&class)
+    }
+
+    pub fn allowlist_raw(&self) -> &[String] {
+        &self.allow_raw
+    }
+    pub fn exclusions_raw(&self) -> &[String] {
+        &self.exclude_raw
+    }
+
+    /// Enumeration-query verdict (subfinder): querying `example.com`
+    /// is in scope when the apex itself or a wildcard covering its
+    /// subdomains is allowlisted, and the apex is not excluded.
+    /// Results still pass `verdict` individually (discovery never
+    /// widens scope, plan §7.2).
+    pub fn domain_query_verdict(&self, domain: &str) -> ScopeVerdict {
+        let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        if validate_domain(&domain).is_err() {
+            return ScopeVerdict::OutOfScope;
+        }
+        if self.verdict(&domain) == ScopeVerdict::Excluded {
+            return ScopeVerdict::Excluded;
+        }
+        if self.verdict(&domain).allowed()
+            || self.verdict(&format!("probe.{domain}")).allowed()
+        {
+            ScopeVerdict::InScope
+        } else {
+            ScopeVerdict::OutOfScope
+        }
+    }
+
+    /// Generate the concrete target list from scope ∩ intent (D5-6):
+    /// deduplicated, sorted, capped; out-of-scope/excluded intent is
+    /// dropped and counted, never widened. Returns
+    /// (targets, dropped_out_of_scope, truncated_by_cap).
+    pub fn generate_targets(
+        &self,
+        intent: &[String],
+        cap: usize,
+    ) -> (Vec<String>, usize, bool) {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut dropped = 0usize;
+        for raw in intent {
+            let target = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+            if target.is_empty() || target.starts_with('-') || target.contains(char::is_whitespace)
+            {
+                dropped += 1;
+                continue;
+            }
+            if self.verdict(&target).allowed() {
+                seen.insert(target);
+            } else {
+                dropped += 1;
+            }
+        }
+        let truncated = seen.len() > cap;
+        (seen.into_iter().take(cap).collect(), dropped, truncated)
+    }
+
+    /// Post-filter tool results through the matcher (plan §7.2).
+    /// Returns (in_scope, excluded_or_out_count).
+    pub fn post_filter(&self, results: &[String]) -> (Vec<String>, usize) {
+        let mut kept = Vec::new();
+        let mut dropped = 0usize;
+        for raw in results {
+            let host = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+            if self.verdict(&host).allowed() {
+                if !kept.contains(&host) {
+                    kept.push(host);
+                }
+            } else {
+                dropped += 1;
+            }
+        }
+        kept.sort();
+        (kept, dropped)
+    }
+
+    /// Effective injected rate (req/sec): config default lowered by
+    /// the scope file's per-target-per-minute limit; never raised by
+    /// scope (D5-7).
+    pub fn effective_rate_per_second(&self, config_default: u64) -> u64 {
+        let config_rate = config_default.clamp(1, 100);
+        match self.rate_limit_per_target_per_minute {
+            Some(per_minute) => config_rate.min((per_minute / 60).max(1)),
+            None => config_rate,
+        }
     }
 }
 
@@ -456,6 +547,46 @@ rate_limit_per_target_per_minute = 30
         assert!(s.risk_class_allowed(RiskClass::NetworkActive));
         assert!(!s.risk_class_allowed(RiskClass::Intrusive));
         assert_eq!(s.hash.len(), 64);
+    }
+
+    #[test]
+    fn phase5_generation_post_filter_and_rate() {
+        let s = NetworkScope::parse(
+            "allowlist=[\"example.com\",\"*.example.com\"]\nexclusions=[\"admin.example.com\"]\nrate_limit_per_target_per_minute=300\n",
+        )
+        .unwrap();
+        // Domain query: apex + wildcard cover enumeration; excluded apex no.
+        assert_eq!(s.domain_query_verdict("example.com"), ScopeVerdict::InScope);
+        assert_eq!(s.domain_query_verdict("other.com"), ScopeVerdict::OutOfScope);
+        assert_eq!(s.domain_query_verdict("admin.example.com"), ScopeVerdict::Excluded);
+        // Generation: scope ∩ intent, dedup, exclusions dropped+counted.
+        let (targets, dropped, truncated) = s.generate_targets(
+            &[
+                "www.example.com".into(),
+                "WWW.example.com".into(),
+                "admin.example.com".into(),
+                "evil.com".into(),
+                "-flag".into(),
+            ],
+            256,
+        );
+        assert_eq!(targets, vec!["www.example.com".to_string()]);
+        assert_eq!(dropped, 3);
+        assert!(!truncated);
+        let many: Vec<String> = (0..300).map(|i| format!("h{i}.example.com")).collect();
+        let (targets, _, truncated) = s.generate_targets(&many, 256);
+        assert_eq!(targets.len(), 256);
+        assert!(truncated);
+        // Post-filter + rate: scope lowers, never raises.
+        let (kept, dropped) = s.post_filter(&[
+            "api.example.com".into(),
+            "admin.example.com".into(),
+            "x.other.com".into(),
+        ]);
+        assert_eq!(kept, vec!["api.example.com".to_string()]);
+        assert_eq!(dropped, 2);
+        assert_eq!(s.effective_rate_per_second(10), 5);
+        assert_eq!(s.effective_rate_per_second(2), 2);
     }
 
     #[test]

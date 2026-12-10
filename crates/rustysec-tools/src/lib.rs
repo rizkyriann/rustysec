@@ -9,6 +9,7 @@
 
 pub mod cache;
 pub mod envelope;
+pub mod external;
 pub mod evidence;
 pub mod fs_tools;
 pub mod policy;
@@ -62,6 +63,14 @@ pub enum ScopeCheck {
     Filesystem(Vec<String>),
     /// Network target that must match the scope file allowlist.
     Network(String),
+    /// Intent target set (Phase 5): every entry must match the scope
+    /// allowlist; Rust generates the concrete target list from
+    /// scope ∩ intent at execution, never model free-text verbatim.
+    NetworkMulti(Vec<String>),
+    /// Domain enumeration query (subfinder): the apex or a wildcard
+    /// covering its subdomains must be in scope; results are
+    /// post-filtered individually.
+    NetworkDomain(String),
     None,
 }
 
@@ -78,6 +87,10 @@ pub struct ToolContext {
     /// CLI wires the storage-backed provider (Phase 4 chunk 3), in
     /// which case the tool fails typed instead of guessing.
     pub evidence: Option<Arc<dyn EvidenceProvider>>,
+    /// Loaded network scope (Phase 5): adapters post-filter results
+    /// and generate target lists from it. `None` = no scope file;
+    /// network adapters are blocked by the gate before execution.
+    pub scope: Option<scope::NetworkScope>,
 }
 
 /// Raw outcome of executing a tool, before envelope/evidence finalization.
@@ -151,6 +164,22 @@ pub struct PreparedCall {
     pub args_redacted: Value,
     pub scope_check: ScopeCheck,
     pub execute: ExecuteFn,
+    /// Extra cache-key material (Phase 5): tool version, template /
+    /// rules hashes. Any change is a different key (miss).
+    pub cache_extra: Vec<String>,
+    /// Security revalidation: bypass cache read/write (plan §5.6).
+    /// Set by guided forms / typed arg, disclosed in audit.
+    pub revalidate: bool,
+}
+
+impl PreparedCall {
+    /// Fill Phase 5 defaults for constructors that predate them.
+    pub fn with_defaults(mut self) -> Self {
+        if self.cache_extra.is_empty() {
+            self.cache_extra = Vec::new();
+        }
+        self
+    }
 }
 
 /// Typed validation failure (schema stage of the gate).
@@ -181,6 +210,16 @@ impl std::error::Error for ToolError {}
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
     fn prepare(&self, args: &Value) -> Result<PreparedCall, ToolError>;
+    /// Environment availability (Phase 5): external adapters whose
+    /// binary is missing/too old/disabled are not advertised and
+    /// fail typed if proposed anyway. Built-ins are always available.
+    fn availability(&self) -> external::Availability {
+        external::Availability::BuiltIn
+    }
+    /// External descriptor for `tools list|doctor`, when applicable.
+    fn external_descriptor(&self) -> Option<external::ExternalDescriptor> {
+        None
+    }
 }
 
 /// SHA-256 hex digest (fs_hash, evidence, scope hashing).

@@ -190,7 +190,9 @@ impl Tool for EvidenceSlice {
             // Confinement is session-based, checked at execution
             // against the fetched blob; no filesystem/network scope.
             scope_check: ScopeCheck::None,
-            execute: Box::new(move |ctx, _resolved| {
+            cache_extra: Vec::new(),
+            revalidate: false,
+        execute: Box::new(move |ctx, _resolved| {
                 let Some(provider) = &ctx.evidence else {
                     return ToolOutcome::error(
                         ErrorCode::ToolFailed,

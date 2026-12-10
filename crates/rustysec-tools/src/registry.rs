@@ -46,6 +46,25 @@ impl Registry {
         self.tools.keys().copied().collect()
     }
 
+    /// Tools usable in this environment (Phase 5): built-ins plus
+    /// detected external adapters. Skills `required_tools` checks
+    /// against this set, so availability flips with installed
+    /// binaries (plan §8).
+    pub fn available_names(&self) -> Vec<&'static str> {
+        self.tools
+            .iter()
+            .filter(|(_, tool)| tool.availability().is_available())
+            .map(|(name, _)| *name)
+            .collect()
+    }
+
+    pub fn external_descriptors(&self) -> Vec<crate::external::ExternalDescriptor> {
+        self.tools
+            .values()
+            .filter_map(|t| t.external_descriptor())
+            .collect()
+    }
+
     /// Only mode/autonomy/scope-allowed tools are advertised (PRD §11.1):
     /// network classes require a scope file; Learn never sees shell tools
     /// (enforced via allowed_modes on the spec).
@@ -65,6 +84,7 @@ impl Registry {
     ) -> Vec<ToolSpec> {
         self.tools
             .values()
+            .filter(|t| t.availability().is_available())
             .map(|t| t.spec())
             .filter(|spec| {
                 allowlist
@@ -81,6 +101,15 @@ impl Registry {
             })
             .collect()
     }
+}
+
+/// Phase 5 registry: Phase 2/4 tools + five external adapters
+/// (detection at construction; missing adapters registered but
+/// never advertised).
+pub fn phase5_registry(settings: &crate::external::ExternalSettings) -> Registry {
+    let mut registry = phase2_registry();
+    crate::external::register_adapters(&mut registry, settings);
+    registry
 }
 
 /// The shipped tool set: five read-only filesystem tools + git
