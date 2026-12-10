@@ -90,7 +90,7 @@ guided audit command, configuration management, and token/cost usage reporting b
 with cache and estimator statistics. Phase 6 adds session list/show/resume/delete/export/import, a durable findings store, explicit long-term memory, and data status/check/prune/backup/restore/audit-verify (offline). Phase 5 adds external adapters (gitleaks, semgrep, subfinder, httpx, nuclei; user-installed only), a guided scan command, and tools list|doctor.\n\n\
 Exit codes: 0 success · 1 general error · 2 usage/config/not-found error · \
 3 policy/scope block · 4 budget/context hard stop · 5 provider error · \
-6 tool/no-progress/limit · 130 user interrupt.\n\n\
+6 tool/no-progress/limit · 130 user interrupt · 141 broken pipe (SIGPIPE).\n\n\
 Prompts and compact tool-result envelopes are sent to the provider endpoint you configure; \
 raw tool output stays in the local evidence store. API keys are read only from the \
 environment variable named by provider.api_key_env."
@@ -460,7 +460,30 @@ impl CliError {
 }
 pub(crate) type CliResult<T> = Result<T, CliError>;
 
+/// Rust ignores SIGPIPE by default, so `rustysec usage | head`
+/// panics in stdio printing. Restore the Unix default: the
+/// process dies quietly with SIGPIPE (shell status 141), the
+/// conventional CLI behavior. No new dependency: libc `signal`
+/// via FFI on Unix only.
+#[cfg(unix)]
+fn reset_sigpipe() {
+    unsafe extern "C" {
+        fn signal(signum: i32, handler: usize) -> usize;
+    }
+    const SIGPIPE: i32 = 13;
+    const SIG_DFL: usize = 0;
+    // SAFETY: installing SIG_DFL for SIGPIPE before any output or
+    // threads; standard practice for CLI tools.
+    unsafe {
+        signal(SIGPIPE, SIG_DFL);
+    }
+}
+
+#[cfg(not(unix))]
+fn reset_sigpipe() {}
+
 fn main() {
+    reset_sigpipe();
     let cli = Cli::parse();
     let code = match run(&cli) {
         Ok(code) => code,

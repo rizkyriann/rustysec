@@ -230,6 +230,39 @@ fn redaction_gate_blocks_surviving_secret() {
 }
 
 #[test]
+fn redaction_gate_allows_already_redacted_finding_title() {
+    // Live Phase 8 false positive (exit 3): semgrep finding whose
+    // title is already redacted; no secret value present.
+    let r = row(
+        "find_LIVE",
+        "home.operator..config.rustysec.semgrep-rules.rustysec-verify-hardcoded-api-key: [REDACTED] api_key assignment (live verification fixture rule)",
+        "high",
+        "unverified",
+        "config.txt:1",
+    );
+    let report = assemble(
+        ReportData {
+            findings: vec![r],
+            ..Default::default()
+        },
+        &ReportOptions::default(),
+    );
+    for format in [
+        ReportFormat::Markdown,
+        ReportFormat::Json,
+        ReportFormat::Html,
+        ReportFormat::Csv,
+        ReportFormat::Sarif,
+    ] {
+        let text = render(&report, format);
+        assert_eq!(redaction_gate(&text), None, "{format:?}: {text}");
+    }
+    // Real key-shaped values still block.
+    assert!(redaction_gate("api_key = abcdefgh12345678").is_some());
+    assert!(redaction_gate("leaked sk-abcdefgh12345678").is_some());
+}
+
+#[test]
 fn completeness_blocks_confirmed_without_evidence() {
     let mut r = row(
         "find_NOEV",

@@ -645,6 +645,32 @@ fn legal_transition(from: &str, to: &str) -> bool {
 /// True when `text` carries a secret-shaped pattern (plan §6.2).
 /// Memory writes reject on this; the check runs on the original
 /// text so redaction cannot launder a secret into memory.
+fn at_word_boundary(text: &str, pos: usize) -> bool {
+    pos == 0
+        || !text[..pos]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Placeholder values that carry no secret: redaction markers
+/// (including Markdown-escaped `\[REDACTED\]` as rendered into
+/// reports), env references, examples, and masks.
+fn is_placeholder_value(raw: &str) -> bool {
+    let unescaped: String = raw.chars().filter(|c| *c != '\\').collect();
+    let value = unescaped
+        .trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}'))
+        .trim_start_matches(['"', '\'']);
+    value.starts_with('[')
+        || value.starts_with('<')
+        || value.starts_with("${")
+        || value.eq_ignore_ascii_case("example")
+        || value.eq_ignore_ascii_case("redacted")
+        || value.eq_ignore_ascii_case("[redacted]")
+        || value.eq_ignore_ascii_case("<redacted>")
+        || (!value.is_empty() && value.chars().all(|c| c == '*' || c == 'x'))
+}
+
 pub fn contains_secret_pattern(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     if lower.contains("private key-----") {
@@ -665,26 +691,29 @@ pub fn contains_secret_pattern(text: &str) -> bool {
     ] {
         let mut idx = 0;
         while let Some(pos) = lower[idx..].find(prefix) {
-            let after = &lower[idx + pos + prefix.len()..];
+            let start = idx + pos;
+            let after = &lower[start + prefix.len()..];
             let take = after
                 .chars()
                 .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
                 .count();
-            if take >= 8 {
+            // Word boundary: "task-…" / "risk-…" contain "sk-"
+            // but are not provider keys.
+            if at_word_boundary(&lower, start) && take >= 8 {
                 return true;
             }
-            idx += pos + prefix.len();
+            idx = start + prefix.len();
         }
     }
     // bearer <token>
     let mut idx = 0;
     while let Some(pos) = lower[idx..].find("bearer ") {
         let after = &lower[idx + pos + 7..];
-        let take = after
+        let token: String = after
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-            .count();
-        if take >= 8 {
+            .collect();
+        if token.len() >= 8 && !is_placeholder_value(&token) {
             return true;
         }
         idx += pos + 7;
@@ -711,13 +740,7 @@ pub fn contains_secret_pattern(text: &str) -> bool {
                     .chars()
                     .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '\'')
                     .collect();
-                let placeholder = take.starts_with('[')
-                    || take.starts_with('<')
-                    || take.starts_with("${")
-                    || take.eq_ignore_ascii_case("example")
-                    || take.eq_ignore_ascii_case("redacted")
-                    || take.chars().all(|c| c == '*' || c == 'x');
-                if take.len() >= 8 && !placeholder {
+                if take.len() >= 8 && !is_placeholder_value(&take) {
                     return true;
                 }
             }
@@ -3424,6 +3447,19 @@ mod tests {
             "password policy requires rotation"
         ));
         assert!(!contains_secret_pattern("api_key = [REDACTED]"));
+        // Live Phase 8 false positive: already-redacted finding
+        // title, incl. Markdown-escaped brackets as rendered.
+        assert!(!contains_secret_pattern(
+            "rustysec-verify-hardcoded-api-key: [REDACTED] api_key assignment (live verification fixture rule)"
+        ));
+        assert!(!contains_secret_pattern(
+            r"hardcoded-api-key: \[REDACTED\] api_key assignment"
+        ));
+        assert!(!contains_secret_pattern("api_key = \\[REDACTED\\]"));
+        assert!(!contains_secret_pattern("task-abcdefgh1234 risk-abcdefgh"));
+        // Real key-shaped values still block.
+        assert!(contains_secret_pattern("api_key = abcdefgh12345678"));
+        assert!(contains_secret_pattern("key sk-abcdefgh12345678"));
 
         let add = |project: Option<String>, title: &str, body: &str, tags: Vec<&str>| {
             store

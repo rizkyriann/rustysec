@@ -1032,6 +1032,31 @@ fn run_semgrep(
     }
 }
 
+/// Semgrep prefixes local-rule check_ids with the rule file's
+/// filesystem path in dot form (e.g.
+/// `home.operator..config.rustysec.semgrep-rules.my-rule`), which
+/// leaks the operator's home layout into finding titles/reports.
+/// Collapse path-derived ids to the rule name; registry ids
+/// (`rust.lang.security.eval`) pass through unchanged.
+fn normalize_semgrep_rule_id(raw: &str) -> String {
+    let path_like = raw.starts_with('/')
+        || raw.contains('/')
+        || [
+            "home.", "users.", "tmp.", "var.", "private.", "opt.", "root.", "etc.",
+        ]
+        .iter()
+        .any(|p| raw.to_ascii_lowercase().starts_with(p))
+        || raw.contains("..config.")
+        || raw.contains(".semgrep-rules.");
+    if !path_like {
+        return raw.to_string();
+    }
+    raw.rsplit(['.', '/'])
+        .find(|s| !s.is_empty())
+        .unwrap_or(raw)
+        .to_string()
+}
+
 /// Parse semgrep `--json` output: severity/rule aggregation, snippets
 /// stripped, messages capped + redacted.
 pub fn parse_semgrep(bytes: &[u8], suppressions: Vec<String>) -> Result<ToolOutcome, String> {
@@ -1052,7 +1077,7 @@ pub fn parse_semgrep(bytes: &[u8], suppressions: Vec<String>) -> Result<ToolOutc
     let mut severities: Vec<String> = Vec::new();
     let mut rules: Vec<String> = Vec::new();
     for result in &results {
-        let rule = clean_field(result.get("check_id"), 160);
+        let rule = normalize_semgrep_rule_id(&clean_field(result.get("check_id"), 160));
         let file = clean_field(result.get("path"), 300);
         let line = result
             .get("start")
@@ -1100,7 +1125,7 @@ pub fn parse_semgrep(bytes: &[u8], suppressions: Vec<String>) -> Result<ToolOutc
         .iter()
         .map(|r| {
             json!({
-                "check_id": clean_field(r.get("check_id"), 160),
+                "check_id": normalize_semgrep_rule_id(&clean_field(r.get("check_id"), 160)),
                 "path": clean_field(r.get("path"), 300),
                 "start": r.get("start").cloned().unwrap_or_else(|| json!({})),
                 "severity": clean_field(r.get("extra").and_then(|e| e.get("severity")), 20),
@@ -1877,6 +1902,18 @@ mod tests {
         assert_eq!(out.data["by_severity"]["medium"], 1);
         assert!(!out.data.to_string().contains("eval(user_input)"));
         assert!(!String::from_utf8_lossy(&out.raw).contains("synthetic-secret"));
+        // Local-rule check_id path prefix normalized away (no home
+        // layout leak); registry ids unchanged.
+        let local = br#"{"results":[{"check_id":"home.operator..config.rustysec.semgrep-rules.rustysec-verify-hardcoded-api-key","path":"config.txt","start":{"line":1},"extra":{"severity":"ERROR","message":"[REDACTED] api_key assignment"}}],"errors":[]}"#;
+        let out = parse_semgrep(local, vec![]).unwrap();
+        let data = out.data.to_string();
+        assert!(data.contains("rustysec-verify-hardcoded-api-key"), "{data}");
+        assert!(!data.contains("home.operator"), "{data}");
+        assert!(!String::from_utf8_lossy(&out.raw).contains("home.operator"));
+        assert_eq!(
+            normalize_semgrep_rule_id("rust.lang.security.eval"),
+            "rust.lang.security.eval"
+        );
 
         // subfinder: exclusions + out-of-scope dropped, malformed counted,
         // injection hostname is inert data (in scope, listed as a name).

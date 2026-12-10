@@ -2018,3 +2018,34 @@ fn phase8_narrative_mock_grounded_and_rejected() {
         "{v}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn broken_pipe_exits_quietly_not_panic() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rustysec"))
+        .args(["usage"])
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path().join(".config"))
+        .env("XDG_DATA_HOME", dir.path().join(".local/share"))
+        .env("PATH", "/usr/bin:/bin")
+        .current_dir(dir.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Close the read end before the child writes: first println
+    // must die by SIGPIPE (141), not panic (101).
+    drop(child.stdout.take());
+    let out = child.wait_with_output().unwrap();
+    assert_ne!(out.status.code(), Some(101), "{}", stderr(&out));
+    assert!(
+        out.status.signal() == Some(13) || out.status.code() == Some(0),
+        "status {:?}: {}",
+        out.status,
+        stderr(&out)
+    );
+    assert!(!stderr(&out).contains("panicked"), "{}", stderr(&out));
+}
