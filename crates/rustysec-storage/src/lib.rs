@@ -1,15 +1,83 @@
 //! SQLite storage via rusqlite. Phase 1 tables (sessions, tasks,
 //! usage_records) + Phase 2 migration 0002 (tool_executions, approvals,
 //! audit_events, evidence) + Phase 4 migration 0003 (cache_entries,
-//! estimator columns on usage_records). No transcript content is ever
-//! stored; cache payloads are redacted envelopes only (plan §9.3).
+//! estimator columns on usage_records) + Phase 6 migration 0004
+//! (projects, session depth, findings, memory, audit hash chain;
+//! `phase6` module). Cache payloads are redacted envelopes only
+//! (Phase 4 plan §9.3); Phase 6 text writes are redacted before
+//! persist (Phase 6 plan §4.2/§8.2).
+
+pub mod phase6;
+pub use phase6::*;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 3;
+pub const CURRENT_SCHEMA_VERSION: i64 = 4;
+
+/// `prev_hash` of the first hash-chained audit event (Phase 6 plan
+/// §7.1/§8.3): pre-0004 events are unchained and reported honestly as
+/// the pre-chain boundary, never retro-hashed.
+pub const AUDIT_GENESIS: &str = "genesis-0004";
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Audit chain hash (plan §8.3):
+/// SHA-256(prev | id | session | task | type | detail | created).
+pub(crate) fn audit_event_hash(prev_hash: &str, r: &AuditEventRow) -> String {
+    sha256_hex(
+        format!(
+            "{prev_hash}|{}|{}|{}|{}|{}|{}",
+            r.id,
+            r.session_id.as_deref().unwrap_or(""),
+            r.task_id.as_deref().unwrap_or(""),
+            r.event_type,
+            r.detail_redacted_json,
+            r.created_at
+        )
+        .as_bytes(),
+    )
+}
+
+/// Insert one chained audit event on any connection/transaction.
+/// `prev_hash` is the last chained event's hash, or
+/// [`AUDIT_GENESIS`] when none exists yet.
+pub(crate) fn insert_audit_conn(conn: &Connection, r: &AuditEventRow) -> Result<(), StorageError> {
+    let prev: Option<String> = conn
+        .query_row(
+            "SELECT event_hash FROM audit_events
+             WHERE event_hash IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let prev = prev.unwrap_or_else(|| AUDIT_GENESIS.to_string());
+    let hash = audit_event_hash(&prev, r);
+    conn.execute(
+        "INSERT INTO audit_events(id, session_id, task_id, event_type,
+            detail_redacted_json, created_at, prev_hash, event_hash)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![
+            r.id,
+            r.session_id,
+            r.task_id,
+            r.event_type,
+            r.detail_redacted_json,
+            r.created_at,
+            prev,
+            hash
+        ],
+    )?;
+    Ok(())
+}
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -30,6 +98,14 @@ pub enum StorageError {
         "database schema version {found} is newer than this binary supports ({supported}); upgrade RustySec"
     )]
     NewerDb { found: i64, supported: i64 },
+    /// Caller-supplied value failed deterministic validation (Phase 6:
+    /// status transitions, memory secret rejection, enum checks).
+    #[error("validation error: {0}")]
+    Validation(String),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("ambiguous id prefix: {0}")]
+    Ambiguous(String),
 }
 
 #[derive(Debug, Clone)]
@@ -180,11 +256,11 @@ pub struct EvidenceRow {
 }
 
 pub struct Store {
-    conn: Connection,
+    pub(crate) conn: Connection,
     pub path: PathBuf,
 }
 
-fn ensure_dir_0700(dir: &Path) -> Result<(), StorageError> {
+pub(crate) fn ensure_dir_0700(dir: &Path) -> Result<(), StorageError> {
     std::fs::create_dir_all(dir).map_err(|e| StorageError::Io {
         path: dir.to_path_buf(),
         source: e,
@@ -197,7 +273,7 @@ fn ensure_dir_0700(dir: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 
-fn set_0600(path: &Path) {
+pub(crate) fn set_0600(path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -239,8 +315,7 @@ impl Store {
         }
         conn.execute_batch(
             "PRAGMA foreign_keys = ON;
-             PRAGMA busy_timeout = 5000;
-             PRAGMA journal_mode = DELETE;",
+             PRAGMA busy_timeout = 5000;",
         )?;
         let version = current_version(&conn)?;
         if version > CURRENT_SCHEMA_VERSION {
@@ -251,6 +326,9 @@ impl Store {
         }
         if version < CURRENT_SCHEMA_VERSION {
             if existed_nonempty && version > 0 {
+                // Flush any WAL into the main file so the plain copy
+                // below is a complete pre-migration backup (§7.4).
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
                 // Backup before migrating an existing database (plan §8.2).
                 let backup = path.with_extension(format!("db.bak-{version}"));
                 std::fs::copy(path, &backup).map_err(|e| StorageError::Io {
@@ -261,7 +339,16 @@ impl Store {
             }
             migrate(&mut conn, version)?;
         }
+        // WAL (D6-17): readers do not block the writer. Set after any
+        // migration so the backup copy above never races a -wal file.
+        conn.execute_batch("PRAGMA journal_mode = WAL;")?;
         set_0600(path);
+        for suffix in ["-wal", "-shm"] {
+            let side = PathBuf::from(format!("{}{suffix}", path.display()));
+            if side.exists() {
+                set_0600(&side);
+            }
+        }
         Ok(Self {
             conn,
             path: path.to_path_buf(),
@@ -435,13 +522,11 @@ impl Store {
         Ok(())
     }
 
+    /// Insert an audit event, hash-chained to its predecessor
+    /// (Phase 6 plan §8.3, D6-13). Tamper-evidence against casual or
+    /// accidental modification — not proof against the machine owner.
     pub fn insert_audit_event(&self, r: &AuditEventRow) -> Result<(), StorageError> {
-        self.conn.execute(
-            "INSERT INTO audit_events(id, session_id, task_id, event_type, detail_redacted_json, created_at)
-             VALUES (?1,?2,?3,?4,?5,?6)",
-            params![r.id, r.session_id, r.task_id, r.event_type, r.detail_redacted_json, r.created_at],
-        )?;
-        Ok(())
+        insert_audit_conn(&self.conn, r)
     }
 
     pub fn insert_evidence(&self, r: &EvidenceRow) -> Result<(), StorageError> {
@@ -999,6 +1084,136 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), StorageError> {
         )?;
         tx.commit()?;
     }
+
+    if from < 4 {
+        // Phase 6 (plan §7.1): projects, session/task depth,
+        // session_state, task_summaries, findings + observations +
+        // evidence links, memory_items, audit hash chain columns.
+        // Forward-only; Store::open already took the pre-migration
+        // backup for existing databases.
+        //
+        // Deviation from the §7.1 sketch, recorded for decision 0008:
+        // audit_events is rebuilt WITHOUT its session/task foreign
+        // keys. Deletion semantics (§8.5) require audit rows — whose
+        // chain hash covers session_id/task_id — to survive session
+        // deletion byte-for-byte; an FK would force either blocking
+        // the delete or nulling IDs and breaking the chain. Audit is
+        // an append-only log; dangling session references in it are
+        // provenance, not corruption (same rationale as
+        // finding_evidence.evidence_id having no FK).
+        let pre_chain: i64 = conn
+            .query_row("SELECT COUNT(*) FROM audit_events", [], |r| r.get(0))
+            .unwrap_or(0);
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE projects(
+                 id TEXT PRIMARY KEY, key_hash TEXT NOT NULL UNIQUE,
+                 kind TEXT NOT NULL, name TEXT,
+                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+             ALTER TABLE sessions ADD COLUMN project_id TEXT REFERENCES projects(id);
+             ALTER TABLE sessions ADD COLUMN title TEXT;
+             ALTER TABLE sessions ADD COLUMN transcript_mode TEXT NOT NULL DEFAULT 'summary';
+             ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE tasks ADD COLUMN prompt_redacted TEXT;
+             ALTER TABLE tasks ADD COLUMN final_summary_redacted TEXT;
+             ALTER TABLE tasks ADD COLUMN started_at TEXT;
+             ALTER TABLE tasks ADD COLUMN finished_at TEXT;
+             CREATE TABLE session_state(
+                 session_id TEXT PRIMARY KEY REFERENCES sessions(id),
+                 schema_version TEXT NOT NULL,
+                 working_memory_json TEXT NOT NULL,
+                 updated_at TEXT NOT NULL);
+             CREATE TABLE task_summaries(
+                 task_id TEXT PRIMARY KEY REFERENCES tasks(id),
+                 session_id TEXT NOT NULL REFERENCES sessions(id),
+                 summary_json TEXT NOT NULL,
+                 created_at TEXT NOT NULL);
+             CREATE INDEX idx_task_summaries_session
+                 ON task_summaries(session_id, created_at);
+             CREATE TABLE findings(
+                 id TEXT PRIMARY KEY,
+                 fingerprint TEXT NOT NULL UNIQUE,
+                 fingerprint_version TEXT NOT NULL,
+                 project_id TEXT REFERENCES projects(id),
+                 source_class TEXT NOT NULL, rule_id TEXT,
+                 title TEXT NOT NULL, severity TEXT NOT NULL,
+                 confidence TEXT NOT NULL, status TEXT NOT NULL,
+                 asset TEXT NOT NULL,
+                 cvss_vector TEXT, cvss_score REAL,
+                 detail_json TEXT NOT NULL,
+                 first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL,
+                 seen_count INTEGER NOT NULL DEFAULT 1,
+                 regressed_at TEXT,
+                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+             CREATE INDEX idx_findings_project_status
+                 ON findings(project_id, status, severity);
+             CREATE INDEX idx_findings_last_seen ON findings(last_seen_at);
+             CREATE TABLE finding_observations(
+                 id TEXT PRIMARY KEY,
+                 finding_id TEXT NOT NULL REFERENCES findings(id),
+                 session_id TEXT, task_id TEXT, tool_execution_id TEXT,
+                 severity TEXT NOT NULL, observed_at TEXT NOT NULL);
+             CREATE INDEX idx_finding_obs_finding
+                 ON finding_observations(finding_id, observed_at);
+             CREATE TABLE finding_evidence(
+                 finding_id TEXT NOT NULL REFERENCES findings(id),
+                 evidence_id TEXT NOT NULL,
+                 linked_at TEXT NOT NULL,
+                 PRIMARY KEY(finding_id, evidence_id));
+             CREATE TABLE memory_items(
+                 id TEXT PRIMARY KEY,
+                 project_id TEXT REFERENCES projects(id),
+                 kind TEXT NOT NULL, title TEXT NOT NULL,
+                 body_redacted TEXT NOT NULL,
+                 tags_json TEXT NOT NULL DEFAULT '[]',
+                 trust TEXT NOT NULL,
+                 source_session_id TEXT, source_evidence_id TEXT,
+                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                 expires_at TEXT, last_used_at TEXT,
+                 use_count INTEGER NOT NULL DEFAULT 0);
+             CREATE INDEX idx_memory_project_kind
+                 ON memory_items(project_id, kind);
+             CREATE TABLE audit_events_0004(
+                 id TEXT PRIMARY KEY,
+                 session_id TEXT, task_id TEXT,
+                 event_type TEXT NOT NULL,
+                 detail_redacted_json TEXT NOT NULL,
+                 created_at TEXT NOT NULL,
+                 prev_hash TEXT, event_hash TEXT);
+             INSERT INTO audit_events_0004(id, session_id, task_id,
+                    event_type, detail_redacted_json, created_at)
+                 SELECT id, session_id, task_id, event_type,
+                        detail_redacted_json, created_at
+                 FROM audit_events ORDER BY rowid;
+             DROP TABLE audit_events;
+             ALTER TABLE audit_events_0004 RENAME TO audit_events;
+             CREATE INDEX idx_audit_session ON audit_events(session_id);",
+        )?;
+        tx.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES (4, ?1)",
+            params![rustysec_core::now_rfc3339()],
+        )?;
+        if from > 0 {
+            // Migration audit event: first chained row, prev_hash =
+            // genesis-0004, recording the honest pre-chain boundary
+            // (§7.1/§8.3). Fresh databases skip it; their first real
+            // event still chains from genesis-0004.
+            insert_audit_conn(
+                &tx,
+                &AuditEventRow {
+                    id: rustysec_core::new_id("audit"),
+                    session_id: None,
+                    task_id: None,
+                    event_type: "schema_migrated".to_string(),
+                    detail_redacted_json: format!(
+                        "{{\"migration\":4,\"pre_chain_events\":{pre_chain}}}"
+                    ),
+                    created_at: rustysec_core::now_rfc3339(),
+                },
+            )?;
+        }
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -1229,8 +1444,8 @@ mod tests {
         let store = Store::open(&dir.path().join("rustysec.db")).unwrap();
         assert_eq!(
             current_version(&store.conn).unwrap(),
-            3,
-            "fresh DB reaches 3"
+            4,
+            "fresh DB reaches 4"
         );
         let now = "2026-12-10T12:00:00Z";
         store
@@ -1333,16 +1548,36 @@ mod tests {
             store
                 .conn
                 .execute_batch(
+                    // Also rewind 0004 artifacts (Phase 6) so the
+                    // fixture is a genuine schema-2 database.
                     "DROP TABLE cache_entries;
                      ALTER TABLE usage_records DROP COLUMN est_input_tokens;
                      ALTER TABLE usage_records DROP COLUMN est_output_tokens;
-                     DELETE FROM schema_migrations WHERE version = 3;",
+                     DROP TABLE session_state;
+                     DROP TABLE task_summaries;
+                     DROP TABLE finding_evidence;
+                     DROP TABLE finding_observations;
+                     DROP TABLE findings;
+                     DROP TABLE memory_items;
+                     ALTER TABLE sessions DROP COLUMN project_id;
+                     ALTER TABLE sessions DROP COLUMN title;
+                     ALTER TABLE sessions DROP COLUMN transcript_mode;
+                     ALTER TABLE sessions DROP COLUMN archived;
+                     ALTER TABLE tasks DROP COLUMN prompt_redacted;
+                     ALTER TABLE tasks DROP COLUMN final_summary_redacted;
+                     ALTER TABLE tasks DROP COLUMN started_at;
+                     ALTER TABLE tasks DROP COLUMN finished_at;
+                     ALTER TABLE audit_events DROP COLUMN prev_hash;
+                     ALTER TABLE audit_events DROP COLUMN event_hash;
+                     DROP TABLE projects;
+                     DELETE FROM schema_migrations WHERE version >= 3;",
                 )
                 .unwrap();
             assert_eq!(current_version(&store.conn).unwrap(), 2);
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(current_version(&store.conn).unwrap(), 3);
+        // 0002 fixture now migrates through 0003 to 0004 (Phase 6).
+        assert_eq!(current_version(&store.conn).unwrap(), 4);
         assert!(
             path.with_extension("db.bak-2").exists(),
             "pre-migration backup"

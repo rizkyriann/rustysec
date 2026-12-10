@@ -1401,6 +1401,8 @@ dependencies = [
  "rusqlite",
  "rustysec-core",
  "serde",
+ "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
 ]

@@ -18,6 +18,7 @@ pub struct Config {
     pub skills: Skills,
     pub cache: Cache,
     pub storage: Storage,
+    pub memory: Memory,
     pub security: Security,
     pub logging: Logging,
     pub reporting: Reporting,
@@ -346,6 +347,14 @@ pub struct Storage {
     pub evidence_retention_days: u64,
     pub audit_retention_days: u64,
     pub session_retention_days: u64,
+    /// summary | full | off (Phase 6, D6-2). Summary stores redacted,
+    /// capped prompt/final-answer text; off stores metadata + working
+    /// memory only. Unredacted text is never stored in any mode.
+    pub transcript_mode: String,
+    /// Soft size-warning thresholds in MiB (Phase 6 plan §7.5);
+    /// operator data is warned about, never truncated.
+    pub warn_db_mb: u64,
+    pub warn_evidence_mb: u64,
 }
 impl Default for Storage {
     fn default() -> Self {
@@ -354,6 +363,31 @@ impl Default for Storage {
             evidence_retention_days: 90,
             audit_retention_days: 365,
             session_retention_days: 0,
+            transcript_mode: "summary".into(),
+            warn_db_mb: 1024,
+            warn_evidence_mb: 4096,
+        }
+    }
+}
+
+/// Long-term memory retrieval caps (Phase 6, D6-10/D6-11). Injected
+/// memory is a low-priority, droppable context segment; below
+/// `min_relevance_score` nothing is injected.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Memory {
+    pub enabled: bool,
+    pub max_injected_items: u64,
+    pub max_injected_tokens: u64,
+    pub min_relevance_score: f64,
+}
+impl Default for Memory {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_injected_items: 8,
+            max_injected_tokens: 600,
+            min_relevance_score: 0.35,
         }
     }
 }
@@ -652,6 +686,51 @@ impl Config {
         if !matches!(self.logging.format.as_str(), "text" | "json") {
             errors.push("logging.format must be text|json".into());
         }
+        // Phase 6 storage/memory (D6-2/D6-10/D6-12): invalid enum or
+        // absurd retention is a config error; 0 days = keep forever
+        // where documented, never delete-everything.
+        if !matches!(
+            self.storage.transcript_mode.as_str(),
+            "summary" | "full" | "off"
+        ) {
+            errors.push("storage.transcript_mode must be summary|full|off".into());
+        }
+        for (name, v) in [
+            (
+                "evidence_retention_days",
+                self.storage.evidence_retention_days,
+            ),
+            ("audit_retention_days", self.storage.audit_retention_days),
+            (
+                "session_retention_days",
+                self.storage.session_retention_days,
+            ),
+        ] {
+            if v > 36_500 {
+                errors.push(format!(
+                    "storage.{name} must be <= 36500 days (0 = keep forever)"
+                ));
+            }
+        }
+        for (name, v) in [
+            ("warn_db_mb", self.storage.warn_db_mb),
+            ("warn_evidence_mb", self.storage.warn_evidence_mb),
+        ] {
+            if v == 0 || v > 1_048_576 {
+                errors.push(format!("storage.{name} must be in 1..=1048576"));
+            }
+        }
+        if self.memory.max_injected_items == 0 || self.memory.max_injected_items > 64 {
+            errors.push("memory.max_injected_items must be in 1..=64".into());
+        }
+        if self.memory.max_injected_tokens == 0 || self.memory.max_injected_tokens > 100_000 {
+            errors.push("memory.max_injected_tokens must be in 1..=100000".into());
+        }
+        if !(0.0..=1.0).contains(&self.memory.min_relevance_score)
+            || !self.memory.min_relevance_score.is_finite()
+        {
+            errors.push("memory.min_relevance_score must be in 0.0..=1.0".into());
+        }
         (errors, warnings)
     }
 }
@@ -727,6 +806,42 @@ mod tests {
         assert!(e.is_empty(), "{e:?}");
         assert_eq!(w.len(), 1, "{w:?}");
         assert!(w[0].contains("soft_warning_fraction"));
+    }
+
+    #[test]
+    fn phase6_config_defaults_and_validation() {
+        let c = Config::default();
+        assert_eq!(c.storage.transcript_mode, "summary");
+        assert_eq!(c.storage.warn_db_mb, 1024);
+        assert_eq!(c.storage.warn_evidence_mb, 4096);
+        assert!(c.memory.enabled);
+        assert_eq!(c.memory.max_injected_items, 8);
+        assert_eq!(c.memory.max_injected_tokens, 600);
+        assert_eq!(c.memory.min_relevance_score, 0.35);
+
+        let mut c = Config::default();
+        c.storage.transcript_mode = "everything".into();
+        c.storage.evidence_retention_days = 999_999;
+        c.storage.warn_db_mb = 0;
+        c.memory.max_injected_items = 0;
+        c.memory.max_injected_tokens = 0;
+        c.memory.min_relevance_score = 1.5;
+        let (e, _) = c.validate();
+        for needle in [
+            "transcript_mode",
+            "evidence_retention_days",
+            "warn_db_mb",
+            "max_injected_items",
+            "max_injected_tokens",
+            "min_relevance_score",
+        ] {
+            assert!(e.iter().any(|m| m.contains(needle)), "{needle}: {e:?}");
+        }
+        // 0 retention days = keep forever, legal.
+        let mut c = Config::default();
+        c.storage.evidence_retention_days = 0;
+        c.storage.audit_retention_days = 0;
+        assert!(c.validate().0.is_empty());
     }
 
     #[test]
