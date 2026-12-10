@@ -367,6 +367,22 @@ pub fn detect(settings: &ExternalSettings, tool: &str) -> Availability {
     }
 }
 
+/// Cheap adapter presence (Wave D coverage): PATH/config executable
+/// check only, no version-probe execution. `false` means the binary
+/// was not found or is disabled; version fitness is `tools doctor`.
+pub fn adapter_presence(settings: &ExternalSettings) -> Vec<(&'static str, bool)> {
+    DEFS.iter()
+        .map(|d| {
+            let present = !settings.disabled.iter().any(|x| x == d.tool)
+                && match settings.binary_paths.get(d.tool) {
+                    Some(path) => is_executable(path),
+                    None => find_on_path(d.binary).is_some(),
+                };
+            (d.tool, present)
+        })
+        .collect()
+}
+
 pub fn descriptors(settings: &ExternalSettings) -> Vec<ExternalDescriptor> {
     DEFS.iter()
         .map(|d| ExternalDescriptor {

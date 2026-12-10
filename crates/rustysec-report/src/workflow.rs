@@ -77,6 +77,74 @@ pub const WORKFLOWS: &[Workflow] = &[
         ],
     },
     Workflow {
+        name: "recon-full",
+        description: "Full recon: nmap connect + katana crawl + ffuf discovery + whatweb fingerprint, then a project report with coverage gaps",
+        requires: "target",
+        steps: &[
+            WorkflowStep {
+                name: "recon-full-scan",
+                phase: "analysis",
+                description: "Guided scan pinned to nmap_scan, katana_crawl, ffuf_discover, whatweb_fingerprint (each step keeps its own gate; ffuf needs an operator wordlist)",
+                tools: &[
+                    "nmap_scan",
+                    "katana_crawl",
+                    "ffuf_discover",
+                    "whatweb_fingerprint",
+                ],
+                kind: "scan",
+            },
+            WorkflowStep {
+                name: "project-report",
+                phase: "reporting",
+                description: "Deterministic project report with prioritization and coverage-gap disclosure",
+                tools: &[],
+                kind: "report",
+            },
+        ],
+    },
+    Workflow {
+        name: "web-authenticated",
+        description: "Authenticated web testing: katana crawl + nuclei + dalfox reflected XSS with an operator auth profile, then a project report",
+        requires: "target",
+        steps: &[
+            WorkflowStep {
+                name: "authenticated-scan",
+                phase: "analysis",
+                description: "Guided scan pinned to katana_crawl, nuclei_scan, dalfox_xss; requires --auth <profile> and a parameterized target for dalfox (intrusive approve-each)",
+                tools: &["katana_crawl", "nuclei_scan", "dalfox_xss"],
+                kind: "scan",
+            },
+            WorkflowStep {
+                name: "project-report",
+                phase: "reporting",
+                description: "Deterministic project report with prioritization and coverage-gap disclosure",
+                tools: &[],
+                kind: "report",
+            },
+        ],
+    },
+    Workflow {
+        name: "validate-findings",
+        description: "Review prioritized unverified findings, validate with safe re-probes, then a findings report",
+        requires: "finding",
+        steps: &[
+            WorkflowStep {
+                name: "prioritize-review",
+                phase: "validation",
+                description: "Operator pause: review `rustysec findings prioritize`, then `rustysec findings validate <id>` per finding (intrusive approve-each, promotion only with probe evidence)",
+                tools: &[],
+                kind: "review-pause",
+            },
+            WorkflowStep {
+                name: "findings-report",
+                phase: "reporting",
+                description: "Deterministic findings report with prioritization and coverage-gap disclosure",
+                tools: &[],
+                kind: "report",
+            },
+        ],
+    },
+    Workflow {
         name: "bounty-single",
         description: "Validate one finding, then a bug-bounty submission report for it",
         requires: "finding",

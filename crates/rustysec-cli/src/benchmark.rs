@@ -136,6 +136,112 @@ pub struct BenchmarkReport {
     pub resume_scenario: Vec<ResumeScenario>,
     /// Phase 8 reporting scenario (mock, plan §12).
     pub reporting_scenario: Vec<ReportingScenario>,
+    /// Wave D knowledge-layer output sizes (mock, plan §9.3).
+    pub knowledge_scenario: Vec<KnowledgeScenario>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct KnowledgeScenario {
+    pub config: String,
+    pub records: u64,
+    pub output_est_tokens: u64,
+    pub cap_tokens: u64,
+    pub within_cap: bool,
+    pub notes: String,
+}
+
+/// Wave D mock sizes: prioritization list (cap 10), coverage
+/// disclosure, and reference-index metadata over generated
+/// findings/sections. Deterministic; zero LLM calls by design.
+fn knowledge_scenario() -> Vec<KnowledgeScenario> {
+    use rustysec_report::knowledge::{CoverageInputs, coverage, coverage_context_line, prioritize};
+    use rustysec_storage::FindingRow;
+    let findings: Vec<FindingRow> = (0..100)
+        .map(|i| FindingRow {
+            id: format!("find_bench_{i}"),
+            fingerprint: format!("fp{i}"),
+            fingerprint_version: "v1".into(),
+            project_id: None,
+            source_class: "nuclei".into(),
+            rule_id: Some(format!("template-{i}")),
+            title: format!("template-{i}: generated finding {i}"),
+            severity: ["critical", "high", "medium", "low"][i % 4].into(),
+            confidence: "medium".into(),
+            status: "unverified".into(),
+            asset: format!("https://app{i}.example.com/path"),
+            cvss_vector: None,
+            cvss_score: None,
+            detail_json: serde_json::json!({"tags":["xss"],"template_id":format!("template-{i}")})
+                .to_string(),
+            first_seen_at: "2026-12-11T00:00:00Z".into(),
+            last_seen_at: "2026-12-11T00:00:00Z".into(),
+            seen_count: 3,
+            regressed_at: None,
+            created_at: "2026-12-11T00:00:00Z".into(),
+            updated_at: "2026-12-11T00:00:00Z".into(),
+            evidence_ids: vec![],
+        })
+        .collect();
+    let prioritized = prioritize(&findings, &[], 10);
+    let prioritized_est = mock_estimate(&serde_json::to_string(&prioritized).unwrap_or_default());
+    let report = coverage(
+        &findings,
+        &CoverageInputs {
+            executed_tools: vec!["nuclei_scan".into(), "katana_crawl".into()],
+            missing_tools: vec!["dalfox_xss".into()],
+            ..Default::default()
+        },
+    );
+    let coverage_est = mock_estimate(&coverage_context_line(&report));
+    // Reference index metadata for a generated 20-section file.
+    let text: String = (0..20)
+        .map(|i| {
+            format!(
+                "## Section {i} CWE-79 dalfox\n{}",
+                "payload notes ".repeat(40)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let sections = rustysec_skills::references::parse_reference_sections(&text);
+    let index_meta: Vec<serde_json::Value> = sections
+        .iter()
+        .map(|(heading, level, body)| {
+            let (cwes, cves, tools) =
+                rustysec_skills::references::extract_mentions(&format!("{heading}\n{body}"));
+            serde_json::json!({"heading":heading,"level":level,"cwe":cwes,"cve":cves,"tools":tools})
+        })
+        .collect();
+    let index_est = mock_estimate(&serde_json::to_string(&index_meta).unwrap_or_default());
+    let raw_est = mock_estimate(&text);
+    vec![
+        KnowledgeScenario {
+            config: "prioritization-top10".into(),
+            records: 100,
+            output_est_tokens: prioritized_est,
+            cap_tokens: 1_400,
+            within_cap: prioritized_est <= 1_400,
+            notes: "deterministic scoring, zero LLM calls; top-10 JSON incl. reasons/labels".into(),
+        },
+        KnowledgeScenario {
+            config: "coverage-context-line".into(),
+            records: 100,
+            output_est_tokens: coverage_est,
+            cap_tokens: 200,
+            within_cap: coverage_est <= 200,
+            notes: "scan synthesis disclosure, capped phases".into(),
+        },
+        KnowledgeScenario {
+            config: "reference-index-metadata".into(),
+            records: 20,
+            output_est_tokens: index_est,
+            cap_tokens: raw_est,
+            within_cap: index_est < raw_est,
+            notes: format!(
+                "index metadata vs raw reference file ({raw_est} est. tokens); slices load on demand under reference cap"
+            ),
+        },
+    ]
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1303,6 +1409,7 @@ pub fn run_mock(runs: usize) -> Result<BenchmarkReport, String> {
         scanner_envelopes: scanner_envelopes(),
         resume_scenario: resume_scenario(&fixtures)?,
         reporting_scenario: reporting_scenario(),
+        knowledge_scenario: knowledge_scenario(),
     })
 }
 
@@ -1393,7 +1500,7 @@ pub fn render_markdown(report: &BenchmarkReport) -> String {
          They are not a live claim; the live Groq run (fresh key via environment) is the \
          authoritative measurement and has not been run yet.\n",
     );
-    out.push_str("\n## Scanner envelopes (mock, Phase 5 + Phase 10 Waves A+B)\n\n");
+    out.push_str("\n## Scanner envelopes (mock, Phase 5 + Phase 10 Waves A+B+C)\n\n");
     out.push_str(
         "| Tool | Records | Raw est. tokens | Envelope est. tokens | Cap | Within cap |\n",
     );
@@ -1450,6 +1557,14 @@ pub fn render_markdown(report: &BenchmarkReport) -> String {
         ));
     }
     out.push_str("\nDeterministic reporting is zero-token by construction (design fact, not a benchmark result). Narrative figures are projection-size estimates, mock only.\n");
+    out.push_str("\n## Wave D knowledge layer (mock)\n\n");
+    out.push_str("| Config | Records | Output est. tokens | Cap | Within cap | Notes |\n|---|---:|---:|---:|---|---|\n");
+    for k in &report.knowledge_scenario {
+        out.push_str(&format!(
+            "| {} | {} | {} | {} | {} | {} |\n",
+            k.config, k.records, k.output_est_tokens, k.cap_tokens, k.within_cap, k.notes
+        ));
+    }
     out.push_str("\n## Script assumptions\n\n");
     for item in &report.script_assumptions {
         out.push_str(&format!("- {item}\n"));

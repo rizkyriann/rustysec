@@ -3,7 +3,7 @@
 //! `findings cvss|cite`. Deterministic offline default: zero LLM
 //! calls unless `--narrative` is explicit (D8-2).
 
-use crate::phase6_cli::{confirm, open_store, storage_err};
+use crate::phase6_cli::{confirm, coverage_inputs, open_store, storage_err};
 use crate::{ChatOptions, Cli, CliError, CliResult, chat_command, scan_command};
 use clap::{Args, Subcommand};
 use rustysec_agent::GuidedToolCall;
@@ -113,6 +113,9 @@ pub enum WorkflowAction {
         finding: Option<String>,
         #[arg(long = "approve-class")]
         approve_class: Vec<String>,
+        /// Auth profile label (web-authenticated workflow)
+        #[arg(long = "auth")]
+        auth: Option<String>,
         #[arg(long)]
         yes: bool,
         #[arg(long)]
@@ -355,6 +358,12 @@ fn gather(
         generated_at: rustysec_core::now_rfc3339(),
         rustysec_version: env!("CARGO_PKG_VERSION").to_string(),
     };
+    let (mut coverage, memory_texts) = coverage_inputs(&loaded, &store);
+    coverage.executed_tools = tools_map.keys().cloned().collect();
+    // Auth use within the report's sessions only.
+    coverage.auth_used = executions
+        .iter()
+        .any(|e| e.args_redacted_json.contains("auth_profile"));
     let report = assemble(
         ReportData {
             findings,
@@ -366,6 +375,8 @@ fn gather(
             observation_sessions,
             audit_chain_ok,
             audit_events,
+            coverage_inputs: coverage,
+            memory_texts,
         },
         &opts,
     );
@@ -1034,6 +1045,7 @@ pub fn workflow_command(cli: &Cli, action: &WorkflowAction) -> CliResult<u8> {
             path,
             finding,
             approve_class,
+            auth,
             yes,
             out,
             format,
@@ -1073,21 +1085,37 @@ pub fn workflow_command(cli: &Cli, action: &WorkflowAction) -> CliResult<u8> {
                     step.name, step.phase, step.kind
                 );
                 let code = match step.kind {
-                    "scan" => scan_command(
-                        cli,
-                        &subject,
-                        &[],
-                        &ChatOptions {
-                            approve_class: approve_class.clone(),
-                            mode_override: if cli.mode.is_none() {
-                                Some(Mode::BugBounty)
+                    "scan" => {
+                        if workflow.name == "web-authenticated" && auth.is_none() {
+                            return Err(CliError::new(
+                                2,
+                                "workflow web-authenticated requires --auth <profile> (add one with `rustysec auth add`)",
+                            ));
+                        }
+                        scan_command(
+                            cli,
+                            &subject,
+                            // recon-report keeps the default pipeline
+                            // (missing tools skipped+disclosed); Wave D
+                            // templates pin their named tools.
+                            &if workflow.name == "recon-report" {
+                                Vec::new()
                             } else {
-                                None
+                                step.tools.iter().map(|t| t.to_string()).collect::<Vec<_>>()
                             },
-                            require_scope: true,
-                            ..Default::default()
-                        },
-                    )?,
+                            &ChatOptions {
+                                approve_class: approve_class.clone(),
+                                mode_override: if cli.mode.is_none() {
+                                    Some(Mode::BugBounty)
+                                } else {
+                                    None
+                                },
+                                require_scope: true,
+                                auth_profile: auth.clone(),
+                                ..Default::default()
+                            },
+                        )?
+                    }
                     "audit" => {
                         let audit_path = PathBuf::from(&subject);
                         let words: Vec<String> =
@@ -1123,7 +1151,7 @@ pub fn workflow_command(cli: &Cli, action: &WorkflowAction) -> CliResult<u8> {
                     }
                     "review-pause" => {
                         eprintln!(
-                            "rustysec: review pause — validate findings with `rustysec findings list` / `findings status` in another terminal, then continue."
+                            "rustysec: review pause — `rustysec findings prioritize` ranks next steps deterministically; validate with `rustysec findings validate <id>` / `findings status` in another terminal, then continue."
                         );
                         if !yes && std::io::stdin().is_terminal() {
                             eprint!("rustysec: press Enter to continue, Ctrl-C to stop ");
@@ -1141,7 +1169,13 @@ pub fn workflow_command(cli: &Cli, action: &WorkflowAction) -> CliResult<u8> {
                             ..Default::default()
                         };
                         match workflow.name {
-                            "recon-report" => args.report_type = Some("project".into()),
+                            "recon-report" | "recon-full" | "web-authenticated" => {
+                                args.report_type = Some("project".into())
+                            }
+                            "validate-findings" => {
+                                args.report_type = Some("findings".into());
+                                args.finding = finding.clone();
+                            }
                             "audit-report" => args.report_type = Some("audit".into()),
                             "bounty-single" => {
                                 args.report_type = Some("bug-bounty".into());

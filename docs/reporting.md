@@ -1,4 +1,4 @@
-# Reporting (Phase 8)
+# Reporting (Phase 8 + Phase 10 Wave D knowledge layer)
 
 Deterministic-first reports from the findings store (FR-SEC-4/5/6).
 The default path is **offline with zero LLM calls** (D8-2). Phase 7
@@ -100,11 +100,33 @@ error with line numbers; Rust-owned header/footer carry the scope
 notice and UNVERIFIED appendix a template cannot suppress.
 
 Workflow templates (`recon-report`, `audit-report`,
-`bounty-single`) are deterministic sequences over guided tools +
-report; the plan prints before running, each step keeps its own
-policy gate/approvals/budget phase, and a step failure stops with
-state preserved. Operator-defined templates are deferred
+`bounty-single`, plus Wave D `recon-full`, `web-authenticated`
+(requires `--auth <profile>`), and `validate-findings`) are
+deterministic sequences over guided tools + report; the plan
+prints before running, each step keeps its own policy
+gate/approvals/budget phase, and a step failure stops with state
+preserved. Operator-defined templates are deferred
 (decision 0009).
+
+## Knowledge layer (Wave D)
+
+Every report embeds deterministic Rust knowledge beside the exact
+`finding/v1` objects: per-finding CWE/CVE mapping (explicit CWE,
+validation class, nuclei tags, trivy CVE/package/installed/fixed,
+dalfox, rule/title keywords; mapping source disclosed), CVSS
+vector hints (labeled hints, never scores), remediation pointers,
+and freshness notes. CVE/version data is operator-local only
+(trivy offline DB age probed from metadata and disclosed; nuclei
+templates; operator citations) — no live CVE fetch. Reports also
+carry capped prioritized next steps (severity/status/seen-count/
+regression/CVSS/exposure/explicit-memory scoring with reasons;
+labeled deterministic, not model-ranked) and methodology
+coverage gaps (phases not covered, missing adapters, unverified
+areas, no-adapter classes). Markdown/HTML render both sections;
+JSON carries `prioritization`/`coverage`/`knowledge_notes`;
+CSV adds CWE/CVE/package/fixed columns; SARIF adds CWE/CVE
+properties and includes trivy code findings. The same data is
+available offline via `rustysec findings prioritize|coverage`.
 
 ## Config
 

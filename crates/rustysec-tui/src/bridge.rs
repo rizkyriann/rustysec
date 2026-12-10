@@ -273,16 +273,31 @@ impl ApprovalHandler for TuiApprovalHandler {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubmitRequest {
     Chat(String),
-    GuidedScan { target: String, tools: Vec<String> },
-    GuidedAudit { path: PathBuf, tools: Vec<String> },
+    GuidedScan {
+        target: String,
+        tools: Vec<String>,
+        /// Auth profile label only (never material).
+        auth: Option<String>,
+    },
+    GuidedAudit {
+        path: PathBuf,
+        tools: Vec<String>,
+    },
 }
 
 impl SubmitRequest {
     pub fn label(&self) -> String {
         match self {
             SubmitRequest::Chat(prompt) => format!("you: {prompt}"),
-            SubmitRequest::GuidedScan { target, tools } => format!(
-                "scan {target} (tools: {})",
+            SubmitRequest::GuidedScan {
+                target,
+                tools,
+                auth,
+            } => format!(
+                "scan {target}{} (tools: {})",
+                auth.as_ref()
+                    .map(|a| format!(" auth={a}"))
+                    .unwrap_or_default(),
                 if tools.is_empty() {
                     "default pipeline".to_string()
                 } else {

@@ -7,12 +7,13 @@
 
 use crate::bridge::{AgentUiEvent, SubmitRequest};
 use crate::data::{
-    DashboardData, DataPatch, ReportPreview, ScopeData, SessionDetail, Snapshot, ToolRow,
+    AuthRow, DashboardData, DataPatch, ReportPreview, ScopeData, SessionDetail, Snapshot, ToolRow,
 };
 use crate::keys::{Action, Keymap, approval};
 use crate::sanitize::{sanitize_delta, sanitize_line, sanitize_text};
 use crate::theme::Theme;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
+use rustysec_report::knowledge::{CoverageReport, PrioritizedFinding};
 use rustysec_storage::{FindingRow, SessionRow};
 use rustysec_tools::policy::{ApprovalDecision, ApprovalRequest};
 use std::collections::VecDeque;
@@ -30,10 +31,11 @@ pub enum Screen {
     Tools,
     Scope,
     Report,
+    Auth,
 }
 
 impl Screen {
-    pub const ALL: [Screen; 7] = [
+    pub const ALL: [Screen; 8] = [
         Screen::Dashboard,
         Screen::Agent,
         Screen::Sessions,
@@ -41,6 +43,7 @@ impl Screen {
         Screen::Tools,
         Screen::Scope,
         Screen::Report,
+        Screen::Auth,
     ];
     pub fn label(&self) -> &'static str {
         match self {
@@ -49,6 +52,7 @@ impl Screen {
             Screen::Sessions => "Sessions",
             Screen::Findings => "Findings",
             Screen::Tools => "Tools",
+            Screen::Auth => "Auth",
             Screen::Scope => "Scope",
             Screen::Report => "Report",
         }
@@ -172,6 +176,15 @@ pub enum ActionRequest {
         format: String,
         out: std::path::PathBuf,
     },
+    /// Wave D: safe validation re-probe (confirm modal = the
+    /// intrusive approve-each decision; backend runs yes=true).
+    FindingValidate {
+        id: String,
+    },
+    /// Forget an auth profile (destructive confirm; labels only).
+    AuthForget {
+        label: String,
+    },
 }
 
 /// Destructive-action confirm (§7.4): same discipline as the
@@ -218,6 +231,9 @@ pub struct Form {
     /// (digits belong to the target/path text, e.g. 127.0.0.1).
     pub tools_focus: bool,
     pub tool_idx: usize,
+    /// Guided scan: optional auth profile label (never material).
+    pub auth_input: String,
+    pub auth_focus: bool,
 }
 
 pub const FINDING_STATUSES: [&str; 6] = [
@@ -299,14 +315,17 @@ pub struct App {
     pub sessions: Vec<SessionRow>,
     pub findings: Vec<FindingRow>,
     pub tools: Option<Vec<ToolRow>>,
+    pub prioritized: Vec<PrioritizedFinding>,
+    pub coverage: CoverageReport,
+    pub auth_profiles: Vec<AuthRow>,
     pub scope: Option<ScopeData>,
     pub report: ReportPreview,
     pub session_detail: Option<SessionDetail>,
 
     /// Selected row per screen (index into the filtered list).
-    pub selected: [usize; 7],
+    pub selected: [usize; 8],
     /// Scroll offset (lines) per screen for text screens.
-    pub scroll: [usize; 7],
+    pub scroll: [usize; 8],
     pub detail_open: bool,
     pub filter: String,
 
@@ -365,12 +384,15 @@ impl App {
             dashboard: snapshot.dashboard,
             sessions: snapshot.sessions,
             findings: snapshot.findings,
+            prioritized: snapshot.prioritized,
+            coverage: snapshot.coverage,
+            auth_profiles: snapshot.auth_profiles,
             tools: snapshot.tools,
             scope: snapshot.scope,
             report: snapshot.report,
             session_detail: None,
-            selected: [0; 7],
-            scroll: [0; 7],
+            selected: [0; 8],
+            scroll: [0; 8],
             detail_open: false,
             filter: String::new(),
             input_mode: InputMode::Normal,
@@ -479,6 +501,7 @@ impl App {
             Screen::Sessions => self.filtered_sessions().len(),
             Screen::Findings => self.filtered_findings().len(),
             Screen::Tools => self.filtered_tools().len(),
+            Screen::Auth => self.auth_profiles.len(),
             _ => 0,
         }
     }
@@ -783,7 +806,12 @@ impl App {
         match patch {
             DataPatch::Dashboard(d) => self.dashboard = d,
             DataPatch::Sessions(s) => self.sessions = s,
-            DataPatch::Findings(f) => self.findings = f,
+            DataPatch::Findings(bundle) => {
+                self.findings = bundle.findings;
+                self.prioritized = bundle.prioritized;
+                self.coverage = bundle.coverage;
+            }
+            DataPatch::Auth(rows) => self.auth_profiles = rows,
             DataPatch::Tools(t) => self.tools = Some(t),
             DataPatch::Report(r) => {
                 self.report = r;
@@ -1280,7 +1308,7 @@ impl App {
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
-                if ('1'..='7').contains(&c) {
+                if ('1'..='8').contains(&c) {
                     let idx = c as usize - '1' as usize;
                     return self.switch_screen(Screen::from_index(idx));
                 }
@@ -1325,16 +1353,23 @@ impl App {
                         self.open_form(Form {
                             kind: FormKind::GuidedScan,
                             label: "guided scan target (in-scope; scope is enforcement, not legal permission)".into(),
-                            hint: "Tab tool toggles (j/k + Space; none = default pipeline) · Enter launch · Esc cancel".into(),
+                            hint: "Tab: tools (j/k + Space; none = default pipeline) → auth label → target · Enter launch · Esc cancel · dalfox_xss is intrusive approve-each".into(),
                             input: String::new(),
                             tools: vec![
                                 ("subfinder_enum".into(), false),
                                 ("httpx_probe".into(), false),
                                 ("nuclei_scan".into(), false),
+                                ("nmap_scan".into(), false),
+                                ("katana_crawl".into(), false),
+                                ("ffuf_discover".into(), false),
+                                ("whatweb_fingerprint".into(), false),
+                                ("dalfox_xss".into(), false),
                             ],
                             status_idx: 0,
                             tools_focus: false,
                             tool_idx: 0,
+                            auth_input: String::new(),
+                            auth_focus: false,
                         });
                     }
                     (Screen::Agent, 'a') => {
@@ -1347,11 +1382,41 @@ impl App {
                             tools: vec![
                                 ("gitleaks_scan".into(), true),
                                 ("semgrep_scan".into(), true),
+                                ("trivy_scan".into(), false),
                             ],
                             status_idx: 0,
                             tools_focus: false,
                             tool_idx: 0,
+                            auth_input: String::new(),
+                            auth_focus: false,
                         });
+                    }
+                    (Screen::Findings, 'v') => {
+                        if let Some(finding) = self.selected_finding() {
+                            let id = finding.id.clone();
+                            return self.open_confirm(
+                                "Validate finding (intrusive)".to_string(),
+                                format!(
+                                    "Run the safe deterministic re-probe for {id}? Intrusive approve-each: this confirm is the single-run approval. Scope/auth are re-checked by the gate; promotion only with probe evidence; zero LLM calls. y confirm · n/Esc keep"
+                                ),
+                                ActionRequest::FindingValidate { id },
+                                self.last_now_ms,
+                            );
+                        }
+                    }
+                    (Screen::Auth, 'D') => {
+                        let idx = self.selected[Screen::Auth.index()];
+                        if let Some(row) = self.auth_profiles.get(idx) {
+                            let label = row.label.clone();
+                            return self.open_confirm(
+                                "Forget auth profile".to_string(),
+                                format!(
+                                    "Delete auth profile '{label}' and its stored header material? This cannot be undone. y confirm · n/Esc keep"
+                                ),
+                                ActionRequest::AuthForget { label },
+                                self.last_now_ms,
+                            );
+                        }
                     }
                     (Screen::Sessions, 'R') => {
                         if let Some(session) = self.selected_session() {
@@ -1377,6 +1442,8 @@ impl App {
                                 status_idx: 0,
                                 tools_focus: false,
                                 tool_idx: 0,
+                                auth_input: String::new(),
+                                auth_focus: false,
                             });
                         }
                     }
@@ -1420,6 +1487,8 @@ impl App {
                                 status_idx: 0,
                                 tools_focus: false,
                                 tool_idx: 0,
+                            auth_input: String::new(),
+                            auth_focus: false,
                             });
                         }
                     }
@@ -1439,6 +1508,8 @@ impl App {
                                 status_idx,
                                 tools_focus: false,
                                 tool_idx: 0,
+                            auth_input: String::new(),
+                            auth_focus: false,
                             });
                         }
                     }
@@ -1452,6 +1523,8 @@ impl App {
                             status_idx: 0,
                             tools_focus: false,
                             tool_idx: 0,
+                            auth_input: String::new(),
+                            auth_focus: false,
                         });
                     }
                     (Screen::Report, 'x') => {
@@ -1478,6 +1551,8 @@ impl App {
                             status_idx: 0,
                             tools_focus: false,
                             tool_idx: 0,
+                            auth_input: String::new(),
+                            auth_focus: false,
                         });
                     }
                     _ => {}
@@ -1581,7 +1656,18 @@ impl App {
                         FormKind::FindingStatus { .. } => {
                             form.status_idx = (form.status_idx + 1) % FINDING_STATUSES.len();
                         }
-                        FormKind::GuidedScan | FormKind::GuidedAudit => {
+                        FormKind::GuidedScan => {
+                            // input -> tools -> auth label -> input
+                            if form.auth_focus {
+                                form.auth_focus = false;
+                            } else if form.tools_focus {
+                                form.tools_focus = false;
+                                form.auth_focus = true;
+                            } else {
+                                form.tools_focus = true;
+                            }
+                        }
+                        FormKind::GuidedAudit => {
                             form.tools_focus = !form.tools_focus;
                         }
                         _ => {}
@@ -1605,7 +1691,11 @@ impl App {
             }
             KeyCode::Backspace => {
                 if let Some(form) = &mut self.form {
-                    form.input.pop();
+                    if form.auth_focus {
+                        form.auth_input.pop();
+                    } else {
+                        form.input.pop();
+                    }
                 }
                 Vec::new()
             }
@@ -1634,7 +1724,11 @@ impl App {
                         }
                         return Vec::new();
                     }
-                    if form.input.chars().count() < 1_000 {
+                    if form.auth_focus {
+                        if form.auth_input.chars().count() < 128 && !c.is_whitespace() {
+                            form.auth_input.push(c);
+                        }
+                    } else if form.input.chars().count() < 1_000 {
                         form.input.push(c);
                     }
                 }
@@ -1732,9 +1826,14 @@ impl App {
                     .collect();
                 self.screen = Screen::Agent;
                 self.input_mode = InputMode::AgentPrompt;
+                let auth = {
+                    let label = form.auth_input.trim().to_string();
+                    (!label.is_empty()).then_some(label)
+                };
                 self.submit(SubmitRequest::GuidedScan {
                     target: input,
                     tools,
+                    auth,
                 })
             }
             FormKind::GuidedAudit => {

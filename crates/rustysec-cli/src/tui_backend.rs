@@ -14,7 +14,7 @@
 use crate::phase6_cli;
 use crate::{
     ChatContext, ChatOptions, Cli, UiHooks, finish_chat_session, guided_audit_plan,
-    guided_scan_plan, plain_turn, prepare_chat, run_agent_task,
+    guided_scan_plan_auth, plain_turn, prepare_chat, run_agent_task,
 };
 use rustysec_agent::{AgentEvent, CancelToken};
 use rustysec_core::Mode;
@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex};
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Profile {
     Chat,
-    Scan,
+    Scan(Option<String>),
     Audit(std::path::PathBuf),
 }
 
@@ -354,6 +354,27 @@ impl CliBackend {
                     session_id: None,
                 })
             }
+            ActionRequest::FindingValidate { id } => {
+                let (loaded, store) = phase6_cli::open_store(cli).map_err(err)?;
+                Ok(ActionOutcome {
+                    notice: crate::phase10_cli::findings_validate_capture(
+                        cli, &loaded, &store, &id,
+                    )
+                    .map_err(err)?,
+                    refresh: Some(Screen::Findings),
+                    session_id: None,
+                })
+            }
+            ActionRequest::AuthForget { label } => {
+                let loaded = crate::load_config(cli).map_err(err)?;
+                crate::require_valid(&loaded).map_err(err)?;
+                rustysec_tools::auth::AuthVault::new(&loaded.paths.data_dir).forget(&label)?;
+                Ok(ActionOutcome {
+                    notice: format!("auth profile '{label}' forgotten (material deleted)"),
+                    refresh: Some(Screen::Auth),
+                    session_id: None,
+                })
+            }
             ActionRequest::ReportExport {
                 report_type,
                 format,
@@ -379,16 +400,23 @@ fn run_submit(
 ) -> Result<(), String> {
     let (profile, prompt, guided) = match &request {
         SubmitRequest::Chat(prompt) => (Profile::Chat, prompt.clone(), None),
-        SubmitRequest::GuidedScan { target, tools } => {
-            let (prompt, guided) = guided_scan_plan(cli, target, tools, true)
+        SubmitRequest::GuidedScan {
+            target,
+            tools,
+            auth,
+        } => {
+            let (prompt, guided) = guided_scan_plan_auth(cli, target, tools, true, auth.as_deref())
                 .map_err(|e| format!("{} (exit {})", e.message, e.code))?;
-            (Profile::Scan, prompt, Some(guided))
+            (Profile::Scan(auth.clone()), prompt, Some(guided))
         }
         SubmitRequest::GuidedAudit { path, tools } => {
             for tool in tools {
-                if !matches!(tool.as_str(), "gitleaks_scan" | "semgrep_scan") {
+                if !matches!(
+                    tool.as_str(),
+                    "gitleaks_scan" | "semgrep_scan" | "trivy_scan"
+                ) {
                     return Err(format!(
-                        "unknown local scanner tool '{tool}' (gitleaks_scan|semgrep_scan) (exit 2)"
+                        "unknown local scanner tool '{tool}' (gitleaks_scan|semgrep_scan|trivy_scan) (exit 2)"
                     ));
                 }
             }
@@ -423,8 +451,9 @@ fn run_submit(
         };
         match &profile {
             Profile::Chat => {}
-            Profile::Scan => {
+            Profile::Scan(auth) => {
                 options.require_scope = true;
+                options.auth_profile = auth.clone();
                 if cli.mode.is_none() {
                     options.mode_override = Some(Mode::BugBounty);
                 }

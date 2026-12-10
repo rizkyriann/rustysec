@@ -25,11 +25,12 @@ cargo build --release --no-default-features    # TUI-free minimal build
 
 | # | Screen | CLI equivalent | Actions |
 |---|--------|----------------|---------|
-| 1 | Dashboard / Usage | `usage` | Latest session/task vs caps, all-time separate, phase gauges, cache, recent sessions, findings counts |
+| 1 | Dashboard / Usage | `usage` / `findings coverage` / `findings prioritize` | Latest session/task vs caps, all-time separate, phase gauges, cache, recent sessions, findings counts, deterministic coverage gaps + top prioritized next steps |
 | 2 | Agent | `chat` / `scan --tool` / `audit --tool` | Live chat prompt; guided scan/audit launch forms; streaming deltas, classification/routing line, envelope cards, budget gauges, cancellation, termination summary |
 | 3 | Sessions | `session list/show/resume/rename/archive/delete/export` | `R` resume into Agent, `e` rename, `A` archive/unarchive, `D` delete (confirm modal), `x` export bundle (0600) |
-| 4 | Findings | `findings list/show/status/export` | `s` status change (Tab cycles; evidence/notes per storage rules), `x` export JSON (0600) |
-| 5 | Tools | `tools doctor` | Five adapters (detection + version probes, lazy on first entry) + built-in fs/git tools; `r` re-probes |
+| 4 | Findings | `findings list/show/status/validate/prioritize/coverage/export` | Knowledge CWE/CVE mapping + priority score/next step in detail; `s` status change (Tab cycles), `v` validate (intrusive confirm modal = approve-each), `x` export JSON (0600) |
+| 5 | Tools | `tools doctor` | Eleven adapters (detection + version probes, lazy on first entry) + built-in fs/git tools; `r` re-probes |
+| 8 | Auth | `auth list/show/forget` | Profiles label/kind/expiry/hosts only (values never rendered); `D` forget (destructive confirm); add via CLI `auth add` (material never typed into the TUI) |
 | 6 | Scope | scope matcher via `scan` validation | Read-only viewer + test-target input using the gate's matcher; editing stays in your editor |
 | 7 | Report | `report` | Deterministic preview via rustysec-report; `t` type, `f` format, `x` export (Phase 8 path: atomic 0600, audit event, redaction gate blocks) |
 
@@ -48,9 +49,12 @@ mouse can never confirm).
   scripted task). Submitting without an API key is a clean error
   in scrollback and spends zero tokens.
 - From navigation mode (`Esc` first): `s` opens the guided scan
-  form (in-scope target; Tab to tool toggles for
-  subfinder/httpx/nuclei, none selected = default pipeline) and
-  `a` the guided audit form (local path; gitleaks/semgrep toggles).
+  form (in-scope target; Tab cycles tool toggles for
+  subfinder/httpx/nuclei/nmap/katana/ffuf/whatweb/dalfox — none
+  selected = default pipeline — then an optional auth-profile
+  label field; dalfox remains intrusive approve-each through the
+  gate) and `a` the guided audit form (local path;
+  gitleaks/semgrep/trivy toggles).
   Both run the deterministic pinned-tool paths of `scan --tool` /
   `audit --tool` (decision 0007): tools execute in Rust through the
   policy gate, then one synthesis call. Scope is enforcement, not
@@ -79,7 +83,7 @@ mouse can never confirm).
 
 | Key | Action |
 |-----|--------|
-| `1`–`7`, `Tab`/`Shift-Tab` | Switch screen |
+| `1`–`8`, `Tab`/`Shift-Tab` | Switch screen (8 = Auth) |
 | `j`/`k`, arrows | Move / scroll |
 | `d`/`u`, `PgUp`/`PgDn` | Page down/up |
 | `g`/`G`, `Home`/`End` | Top/bottom |
@@ -89,7 +93,8 @@ mouse can never confirm).
 | `r` | Refresh current screen |
 | `t` / `f` / `x` | Report type / format / export (Report screen) |
 | `R` / `e` / `A` / `D` / `x` | Sessions: resume / rename / archive / delete / export |
-| `s` / `x` | Findings: status / export · Agent (nav): scan form / — |
+| `s` / `v` / `x` | Findings: status / validate (confirm) / export · Agent (nav): scan form / — / — |
+| `D` | Auth: forget profile (confirm) |
 | `a` | Agent (nav): guided audit form |
 | `?` | Help overlay |
 | `q` | Quit (idle, navigation mode) |

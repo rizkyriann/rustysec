@@ -428,6 +428,17 @@ pub fn scan_roots(
                 seen_names.insert(name.clone(), cand.path.clone());
             }
 
+            // Wave D reference index (metadata only); untrusted
+            // skills are never indexed (their text is never loaded).
+            let reference_index = if trust == Trust::Trusted {
+                let declared = metadata
+                    .as_ref()
+                    .map(|m| m.references.clone())
+                    .unwrap_or_default();
+                crate::references::build_reference_index(&cand.path, &declared)
+            } else {
+                Vec::new()
+            };
             index.entries.push(SkillEntry {
                 name,
                 metadata,
@@ -443,6 +454,7 @@ pub fn scan_roots(
                 size_bytes,
                 body_est_tokens: body_est,
                 compat: compat_info,
+                reference_index,
             });
         }
     }

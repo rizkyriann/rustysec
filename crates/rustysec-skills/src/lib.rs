@@ -237,6 +237,50 @@ pub struct SectionInfo {
     pub level: u8,
     pub est_tokens: u64,
     pub start_line: usize,
+    /// Wave D knowledge index (metadata only, never context): capped
+    /// keywords + CWE/CVE/tool mentions extracted deterministically.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keywords: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cwe_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cve_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_mentions: Vec<String>,
+}
+
+/// One section of a skill `references/*.md` file in the Wave D
+/// knowledge index. Metadata only: heading/slug/size/mentions, never
+/// body text. Slices load on demand via `--reference`.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ReferenceSection {
+    pub heading: String,
+    pub slug: String,
+    pub level: u8,
+    pub est_tokens: u64,
+    pub keywords: Vec<String>,
+    pub cwe_ids: Vec<String>,
+    pub cve_ids: Vec<String>,
+    pub tool_mentions: Vec<String>,
+}
+
+/// One indexed `references/*.md` file (native declared or compat
+/// discovered). `declared` distinguishes frontmatter-declared files
+/// from files merely present under `references/`.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ReferenceInfo {
+    pub file: String,
+    pub declared: bool,
+    pub size_bytes: u64,
+    pub total_est_tokens: u64,
+    /// Content hash prefix (provenance; full hash never needed).
+    pub hash_prefix: String,
+    /// True when the file exceeded the index read cap; section list
+    /// may be incomplete and is disclosed as such.
+    pub index_truncated: bool,
+    pub sections: Vec<ReferenceSection>,
+    /// Sections omitted from `sections` by the per-file cap.
+    pub omitted_sections: u64,
 }
 
 /// Compat-adapter data attached to a foreign skill entry. Bodies are
@@ -286,6 +330,10 @@ pub struct SkillEntry {
     /// Present only for foreign skills derived by the compat adapter.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compat: Option<CompatInfo>,
+    /// Wave D reference index (metadata only). Empty for untrusted
+    /// skills: untrusted reference text is never indexed or loaded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reference_index: Vec<ReferenceInfo>,
 }
 
 impl SkillEntry {

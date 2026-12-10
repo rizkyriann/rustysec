@@ -153,6 +153,15 @@ Semantics:
 - Escalation phrases in quoted/fenced/example context are warnings
   (`escalation-example`) and the slice is data-labeled; imperative
   or ambiguous escalation text is `invalid`, as strict as native.
+- Reference indexing (Wave D): `references/*.md` (declared or
+  present) and compat body sections are indexed as metadata only
+  (headings, keywords, CWE/CVE/tool mentions, sizes, hash prefix)
+  in `skills show`; `skills explain` suggests slices
+  deterministically. Slices load only on explicit
+  `--reference <skill>:<file>#<section-slug>` under the reference
+  cap, with provenance/trust and omitted sections disclosed.
+  Native skills get the same reference index; untrusted skills
+  are neither indexed nor loaded.
 - Trust is unchanged: a compat directory inside a project is
   untrusted until `--trust-project-skills`. Only `**/SKILL.md` is
   indexed; the collection's `AGENTS.md`/`SOUL.md`/`README.md` are

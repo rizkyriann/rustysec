@@ -91,7 +91,7 @@ skills (no catalog is shipped), enforced token budgets with soft warnings and ha
 budgeted context assembly with deterministic compression, a persistent tool-output cache \
 with age disclosure, evidence-slice retrieval, approval prompts, scope enforcement, a basic \
 guided audit command, configuration management, and token/cost usage reporting by phase/task \
-with cache and estimator statistics. Phase 6 adds session list/show/resume/delete/export/import, a durable findings store, explicit long-term memory, and data status/check/prune/backup/restore/audit-verify (offline). Phase 5 adds external adapters (gitleaks, semgrep, subfinder, httpx, nuclei; user-installed only), a guided scan command, and tools list|doctor. Phase 10 Wave A adds nmap/katana adapters and an auth-session vault (auth add|list|show|forget; scan/chat --auth <profile>, header values never model-visible). Wave B adds ffuf/whatweb/trivy adapters (operator wordlist + volume estimate, aggression-gated fingerprinting, offline-DB local SCA/misconfig). Wave C adds the dalfox_xss adapter (dalfox v3, reflected-only default, intrusive approve-each, no cache) and the findings validation engine (findings validate: safe deterministic re-probes, promotion only with probe evidence, zero LLM calls).\n\n\
+with cache and estimator statistics. Phase 6 adds session list/show/resume/delete/export/import, a durable findings store, explicit long-term memory, and data status/check/prune/backup/restore/audit-verify (offline). Phase 5 adds external adapters (gitleaks, semgrep, subfinder, httpx, nuclei; user-installed only), a guided scan command, and tools list|doctor. Phase 10 Wave A adds nmap/katana adapters and an auth-session vault (auth add|list|show|forget; scan/chat --auth <profile>, header values never model-visible). Wave B adds ffuf/whatweb/trivy adapters (operator wordlist + volume estimate, aggression-gated fingerprinting, offline-DB local SCA/misconfig). Wave C adds the dalfox_xss adapter (dalfox v3, reflected-only default, intrusive approve-each, no cache) and the findings validation engine (findings validate: safe deterministic re-probes, promotion only with probe evidence, zero LLM calls). Wave D adds the knowledge layer: skill reference indexing/slicing (skills show/explain, --reference <skill>:<file>#<section>), deterministic CWE/CVE mapping, engagement prioritization (findings prioritize), and coverage-gap disclosure (findings coverage, scan/report), plus recon-full/web-authenticated/validate-findings workflows.\n\n\
 Exit codes: 0 success · 1 general error · 2 usage/config/not-found error · \
 3 policy/scope block · 4 budget/context hard stop · 5 provider error · \
 6 tool/no-progress/limit · 130 user interrupt · 141 broken pipe (SIGPIPE).\n\n\
@@ -1204,7 +1204,7 @@ fn benchmark_command(
 // ---------------------------------------------------------------- skills ---
 
 /// Operator external-adapter settings from `[tools]` config (Phase 5).
-fn external_settings_from_config(cfg: &rustysec_core::Config) -> ExternalSettings {
+pub(crate) fn external_settings_from_config(cfg: &rustysec_core::Config) -> ExternalSettings {
     let mut settings = ExternalSettings {
         disabled: cfg.tools.disabled_tools.clone(),
         semgrep_registry_opt_in: cfg.tools.semgrep_registry_opt_in,
@@ -1434,15 +1434,6 @@ fn tools_command(cli: &Cli, action: &ToolsAction) -> CliResult<u8> {
 /// Guided scan plan (scope validation + deterministic pipeline +
 /// synthesis prompt), shared by `scan` and the TUI scan form so
 /// both run identical guided paths (decision 0007).
-pub(crate) fn guided_scan_plan(
-    cli: &Cli,
-    target: &str,
-    tools: &[String],
-    quiet: bool,
-) -> CliResult<(String, Vec<GuidedToolCall>)> {
-    guided_scan_plan_auth(cli, target, tools, quiet, None)
-}
-
 pub(crate) fn guided_scan_plan_auth(
     cli: &Cli,
     target: &str,
@@ -1703,8 +1694,31 @@ pub(crate) fn guided_scan_plan_auth(
         Some(label) => format!(" Authenticated with {label}; header values are never shown."),
         None => String::new(),
     };
+    // Wave D coverage disclosure: planned steps vs methodology
+    // checklist + missing adapters, in synthesis context (capped).
+    let coverage = rustysec_report::knowledge::coverage(
+        &[],
+        &rustysec_report::knowledge::CoverageInputs {
+            executed_tools: guided.iter().map(|g| g.tool.clone()).collect(),
+            available_tools: descriptors
+                .iter()
+                .filter(|d| d.availability.is_available())
+                .map(|d| d.tool.to_string())
+                .collect(),
+            missing_tools: descriptors
+                .iter()
+                .filter(|d| !d.availability.is_available())
+                .map(|d| d.tool.to_string())
+                .collect(),
+            routed_skills: Vec::new(),
+            auth_used: auth_label.is_some(),
+            report_generated: false,
+            trivy_freshness: None,
+        },
+    );
+    let coverage_line = rustysec_report::knowledge::coverage_context_line(&coverage);
     let prompt = format!(
-        "Summarize the deterministic scanner results for the in-scope target {target} (steps: {steps}).{auth_note} Cite evidence IDs, disclose errors, blocked steps, cache status, and any session-lost warning, and never invent results or widen scope."
+        "Summarize the deterministic scanner results for the in-scope target {target} (steps: {steps}).{auth_note} {coverage_line} Cite evidence IDs, disclose errors, blocked steps, cache status, coverage gaps, and any session-lost warning, and never invent results or widen scope."
     );
     Ok((prompt, guided))
 }
@@ -2052,6 +2066,7 @@ fn skills_command(cli: &Cli, action: &SkillsAction) -> CliResult<u8> {
                         "missing_tools": entry.missing_tools,
                         "metadata": entry.metadata,
                         "compat": entry.compat,
+                        "reference_index": entry.reference_index,
                         "issues": issues,
                     }))
                     .unwrap()
@@ -2127,6 +2142,57 @@ fn skills_command(cli: &Cli, action: &SkillsAction) -> CliResult<u8> {
                         "    {} (~{} tok, --reference {}:{})",
                         section.heading, section.est_tokens, entry.name, section.slug
                     );
+                }
+            }
+            if !entry.reference_index.is_empty() {
+                println!(
+                    "reference index (metadata only; slices load on demand, cap {} est. tokens):",
+                    loaded.config.skills.reference_cap_tokens
+                );
+                for reference in &entry.reference_index {
+                    println!(
+                        "  references/{} ({}declared, ~{} est. tokens, {} bytes, hash {}{})",
+                        reference.file,
+                        if reference.declared { "" } else { "un" },
+                        reference.total_est_tokens,
+                        reference.size_bytes,
+                        reference.hash_prefix,
+                        if reference.index_truncated {
+                            ", index truncated"
+                        } else {
+                            ""
+                        }
+                    );
+                    for section in &reference.sections {
+                        let mentions = [
+                            section.cwe_ids.join(","),
+                            section.cve_ids.join(","),
+                            section.tool_mentions.join(","),
+                        ]
+                        .into_iter()
+                        .filter(|m| !m.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                        println!(
+                            "    {} (~{} tok, --reference {}:{}#{}){}",
+                            section.heading,
+                            section.est_tokens,
+                            entry.name,
+                            reference.file,
+                            section.slug,
+                            if mentions.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" [{mentions}]")
+                            }
+                        );
+                    }
+                    if reference.omitted_sections > 0 {
+                        println!(
+                            "    (+{} section(s) omitted from index by cap)",
+                            reference.omitted_sections
+                        );
+                    }
                 }
             }
             for issue in &issues {
@@ -2302,6 +2368,16 @@ fn skills_command(cli: &Cli, action: &SkillsAction) -> CliResult<u8> {
                     }
                 }
             }
+            let selected_entries: Vec<&rustysec_skills::SkillEntry> = decision
+                .selected
+                .iter()
+                .filter_map(|name| index.get(name))
+                .collect();
+            let reference_candidates = rustysec_skills::references::suggest_reference_slices(
+                &selected_entries,
+                &prompt,
+                8,
+            );
             if cli.json {
                 println!(
                     "{}",
@@ -2310,6 +2386,7 @@ fn skills_command(cli: &Cli, action: &SkillsAction) -> CliResult<u8> {
                         "mode": mode.as_str(),
                         "classification": classification.category,
                         "decision": decision,
+                        "reference_candidates": reference_candidates,
                     }))
                     .unwrap()
                 );
@@ -2334,6 +2411,21 @@ fn skills_command(cli: &Cli, action: &SkillsAction) -> CliResult<u8> {
                 }
                 if decision.fallback_used {
                     println!("fallback: cheap-model metadata routing used");
+                }
+                if !reference_candidates.is_empty() {
+                    println!("reference slice candidates (metadata only; load explicitly):");
+                    for cand in &reference_candidates {
+                        println!(
+                            "  {} {}#{} (~{} tok, score={}; {}) load: --reference {}",
+                            cand.skill,
+                            cand.file,
+                            cand.section_slug,
+                            cand.est_tokens,
+                            cand.score,
+                            cand.reasons.join("; "),
+                            cand.load_hint
+                        );
+                    }
                 }
                 for cand in &decision.candidates {
                     let mark = if cand.selected { "*" } else { " " };

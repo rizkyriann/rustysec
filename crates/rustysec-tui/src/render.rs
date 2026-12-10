@@ -126,13 +126,14 @@ fn footer_text(app: &App) -> String {
     };
     let actions = match app.screen {
         Screen::Sessions => " · R resume e rename A archive D delete x export",
-        Screen::Findings => " · s status x export",
+        Screen::Findings => " · s status v validate x export",
+        Screen::Auth => " · D forget (add via CLI auth add)",
         Screen::Report => " · t type f format x export",
         Screen::Agent => " · i prompt s scan a audit",
         _ => "",
     };
     format!(
-        " 1-7/Tab screens · j/k move · / filter · r refresh · ? help · q quit{actions} · task budget remaining {remaining}{filter_note}"
+        " 1-8/Tab screens · j/k move · / filter · r refresh · ? help · q quit{actions} · task budget remaining {remaining}{filter_note}"
     )
 }
 
@@ -244,6 +245,7 @@ fn draw_screen(frame: &mut Frame, app: &App, area: Rect) {
         Screen::Sessions => draw_sessions(frame, app, area),
         Screen::Findings => draw_findings(frame, app, area),
         Screen::Tools => draw_tools(frame, app, area),
+        Screen::Auth => draw_auth(frame, app, area),
         Screen::Scope => draw_scope(frame, app, area),
         Screen::Report => draw_report(frame, app, area),
     }
@@ -325,6 +327,29 @@ fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
         fmt_counts(&by_status)
     )));
     lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Coverage + prioritized next steps (deterministic, Wave D)",
+        app.theme.title,
+    )));
+    lines.push(Line::from(format!(
+        "  {}",
+        sanitize_line(&rustysec_report::knowledge::coverage_context_line(
+            &app.coverage
+        ))
+    )));
+    for gap in app.coverage.gaps.iter().take(4) {
+        lines.push(Line::from(format!("  gap: {}", sanitize_line(gap))));
+    }
+    for item in app.prioritized.iter().take(3) {
+        lines.push(Line::from(format!(
+            "  [{}] {} score={} {}",
+            sanitize_line(&item.severity),
+            sanitize_line(&item.finding_id),
+            item.score,
+            sanitize_line(&item.next_step)
+        )));
+    }
+    lines.push(Line::from(""));
     lines.push(Line::from(Span::styled("Recent sessions", app.theme.title)));
     if d.recent_sessions.is_empty() {
         lines.push(Line::from("  none"));
@@ -347,6 +372,49 @@ fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
         "Dashboard / Usage — r refresh",
         lines,
         app.scroll[Screen::Dashboard.index()],
+    );
+}
+
+fn draw_auth(frame: &mut Frame, app: &App, area: Rect) {
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "Auth profiles (label/kind/expiry/hosts only; header values are never rendered)",
+            app.theme.title,
+        )),
+        Line::from(
+            "Add with CLI: rustysec --scope scope.toml auth add <label> (material via stdin/--from-file only).",
+        ),
+        Line::from("Use in guided scan form (Tab to auth label) or CLI scan/chat --auth <label>."),
+        Line::from(""),
+    ];
+    if app.auth_profiles.is_empty() {
+        lines.push(Line::from("no auth profiles recorded"));
+    }
+    for (i, row) in app.auth_profiles.iter().enumerate() {
+        lines.push(Line::from(format!(
+            "{} {:<24} {:<10} {} hosts={}",
+            if i == app.selected[Screen::Auth.index()] {
+                ">"
+            } else {
+                " "
+            },
+            sanitize_line(&row.label),
+            sanitize_line(&row.kind),
+            sanitize_line(&row.expiry),
+            sanitize_line(&row.hosts.join(","))
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(
+        "D forget selected profile (destructive confirm) · r refresh",
+    ));
+    draw_lines(
+        frame,
+        app,
+        area,
+        "Auth",
+        lines,
+        app.scroll[Screen::Auth.index()],
     );
 }
 
@@ -634,6 +702,32 @@ fn draw_findings(frame: &mut Frame, app: &App, area: Rect) {
                         .join(", ")
                 }
             )),
+            Line::from({
+                let knowledge = rustysec_report::knowledge::map_finding(f);
+                format!(
+                    "knowledge: CWE={} CVE={} (mapping: {}){}",
+                    knowledge.cwe_ids.join(","),
+                    knowledge.cve_ids.join(","),
+                    sanitize_line(&knowledge.mapping_source),
+                    knowledge
+                        .fixed_version
+                        .as_ref()
+                        .filter(|v| !v.is_empty())
+                        .map(|v| format!(" fixed={}", sanitize_line(v)))
+                        .unwrap_or_default()
+                )
+            }),
+            Line::from(
+                match app.prioritized.iter().find(|p| p.finding_id == f.id) {
+                    Some(p) => format!(
+                        "priority score={} next: {} ({})",
+                        p.score,
+                        sanitize_line(&p.next_step),
+                        sanitize_line(&p.label)
+                    ),
+                    None => "priority: not in top deterministic list".to_string(),
+                },
+            ),
             Line::from(""),
             Line::from(Span::styled("detail (redacted, capped)", app.theme.title)),
         ];
@@ -642,7 +736,7 @@ fn draw_findings(frame: &mut Frame, app: &App, area: Rect) {
         }
         lines.push(Line::from(""));
         lines.push(Line::from(
-            "s status change (storage rules enforced) · x export json; CLI: findings status/export",
+            "s status · v validate (confirm, intrusive) · x export json; CLI: findings status/validate/prioritize/coverage",
         ));
         draw_lines(frame, app, detail, "Finding detail — Esc back", lines, 0);
     }
@@ -872,7 +966,7 @@ fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
     let rect = centered(area, 80, 80);
     let q = app.keymap.key_for(crate::keys::Action::Quit).unwrap_or('q');
     let lines = vec![
-        Line::from("1-7 / Tab / Shift-Tab   switch screen"),
+        Line::from("1-8 / Tab / Shift-Tab   switch screen (incl. Auth)"),
         Line::from("j/k, arrows             move / scroll"),
         Line::from("d/u, PgUp/PgDn          page down/up"),
         Line::from("g/G, Home/End           top/bottom"),
@@ -883,7 +977,9 @@ fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
         Line::from("t / f / x               report type / format / export (Report)"),
         Line::from("Agent: Enter send · Esc nav · s guided scan · a guided audit"),
         Line::from("Sessions: R resume e rename A archive D delete x export"),
-        Line::from("Findings: s status (Tab cycle) x export json"),
+        Line::from("Findings: s status (Tab cycle) v validate (confirm) x export json"),
+        Line::from("Auth: labels/expiry only; D forget (confirm); add via CLI `auth add`"),
+        Line::from("Guided scan form: Tab tools -> auth label; dalfox intrusive approve-each"),
         Line::from("Esc/Ctrl-C              cancel running task; again to exit"),
         Line::from(format!("{q}                       quit (idle)")),
         Line::from("Ctrl-C                  quit (idle); cancel task; deny in modal"),
@@ -1053,8 +1149,19 @@ fn draw_form(frame: &mut Frame, app: &App, area: Rect) {
     lines.push(Line::from(format!(
         "> {}{}",
         sanitize_line(&form.input),
-        if form.tools_focus { "" } else { "_" }
+        if form.tools_focus || form.auth_focus {
+            ""
+        } else {
+            "_"
+        }
     )));
+    if matches!(form.kind, FormKind::GuidedScan) {
+        lines.push(Line::from(format!(
+            "auth profile label (optional, label only): {}{}",
+            sanitize_line(&form.auth_input),
+            if form.auth_focus { "_" } else { "" }
+        )));
+    }
     if !form.tools.is_empty() {
         lines.push(Line::from(""));
         lines.push(Line::from(if form.tools_focus {

@@ -835,8 +835,33 @@ pub fn section_units(body: &str, body_start_line: usize) -> Vec<SectionUnit> {
 pub fn section_index(units: &[SectionUnit]) -> Vec<SectionInfo> {
     let mut out: Vec<SectionInfo> = Vec::new();
     for unit in units {
+        let (cwes, cves, tools) = crate::references::extract_mentions(&unit.text);
+        let keywords = crate::routing::keywords(&format!(
+            "{} {}",
+            unit.parent,
+            unit.text.chars().take(4000).collect::<String>()
+        ))
+        .into_iter()
+        .take(12)
+        .collect::<Vec<_>>();
         if let Some(existing) = out.iter_mut().find(|s| s.heading == unit.parent) {
             existing.est_tokens += unit.est_tokens;
+            for kw in keywords {
+                if !existing.keywords.contains(&kw) && existing.keywords.len() < 12 {
+                    existing.keywords.push(kw);
+                }
+            }
+            for (sink, items) in [
+                (&mut existing.cwe_ids, cwes),
+                (&mut existing.cve_ids, cves),
+                (&mut existing.tool_mentions, tools),
+            ] {
+                for item in items {
+                    if !sink.contains(&item) && sink.len() < 16 {
+                        sink.push(item);
+                    }
+                }
+            }
         } else {
             out.push(SectionInfo {
                 heading: unit.parent.clone(),
@@ -844,6 +869,10 @@ pub fn section_index(units: &[SectionUnit]) -> Vec<SectionInfo> {
                 level: if unit.banner { 1 } else { 2 },
                 est_tokens: unit.est_tokens,
                 start_line: unit.start_line,
+                keywords,
+                cwe_ids: cwes,
+                cve_ids: cves,
+                tool_mentions: tools,
             });
         }
     }

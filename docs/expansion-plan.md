@@ -1,9 +1,11 @@
 # RustySec Expansion Plan — Phase 10: Tool Coverage + Penetration Knowledge
 
-Status: **Waves A, B, and C implemented** (2026-12-11) after
-Rizky approved the defaults in §3; see
-`docs/decisions/0013-phase-10-expansion.md`.
-Wave D remains plan-only until its sequential build.
+Status: **complete — Waves A, B, C, and D implemented**
+(2026-12-11) after Rizky approved the defaults in §3; see
+`docs/decisions/0013-phase-10-expansion.md` (Wave D + final
+integration §10.9). Live verification remains the opt-in
+consolidated procedure in `docs/live-smoke-phase-10-dvwa.md`;
+no live tool/provider claim is made from mock gates.
 Wave C deviations from §7 as built: parameter mining is denied
 v1 (pinned/derived params required), blind/remote/WAF-evasion/
 custom-payload surfaces are denied rather than separately gated,

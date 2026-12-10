@@ -5,12 +5,13 @@
 //! no polling (D9-11).
 
 use rustysec_core::Config;
+use rustysec_report::knowledge::{CoverageInputs, CoverageReport, PrioritizedFinding};
 use rustysec_report::model::{
     EvidenceMeta, ReportData, ReportFormat, ReportOptions, ReportType, assemble,
 };
 use rustysec_report::render::{redaction_gate, render};
 use rustysec_storage::{FindingFilter, FindingRow, SessionRow, Store, TaskRow, TaskSummaryRow};
-use rustysec_tools::external::{ExternalSettings, descriptors};
+use rustysec_tools::external::{ExternalSettings, adapter_presence, descriptors};
 use rustysec_tools::registry::phase2_registry;
 use rustysec_tools::scope::NetworkScope;
 use std::collections::BTreeMap;
@@ -51,6 +52,23 @@ pub struct ToolRow {
     pub availability: String,
     pub available: bool,
     pub install_hint: String,
+}
+
+/// Auth profile row (labels/expiry only; values never rendered).
+#[derive(Debug, Clone)]
+pub struct AuthRow {
+    pub label: String,
+    pub kind: String,
+    pub expiry: String,
+    pub hosts: Vec<String>,
+}
+
+/// Findings + Wave D knowledge bundle (prioritization/coverage).
+#[derive(Debug, Clone, Default)]
+pub struct FindingsBundle {
+    pub findings: Vec<FindingRow>,
+    pub prioritized: Vec<PrioritizedFinding>,
+    pub coverage: CoverageReport,
 }
 
 #[derive(Debug, Clone)]
@@ -98,6 +116,9 @@ pub struct Snapshot {
     pub sessions: Vec<SessionRow>,
     pub findings: Vec<FindingRow>,
     pub tools: Option<Vec<ToolRow>>,
+    pub prioritized: Vec<PrioritizedFinding>,
+    pub coverage: CoverageReport,
+    pub auth_profiles: Vec<AuthRow>,
     pub scope: Option<ScopeData>,
     pub report: ReportPreview,
 }
@@ -107,7 +128,8 @@ pub struct Snapshot {
 pub enum DataPatch {
     Dashboard(DashboardData),
     Sessions(Vec<SessionRow>),
-    Findings(Vec<FindingRow>),
+    Findings(FindingsBundle),
+    Auth(Vec<AuthRow>),
     Tools(Vec<ToolRow>),
     Report(ReportPreview),
     SessionDetail(SessionDetail),
@@ -228,6 +250,100 @@ impl Loader {
         }
     }
 
+    /// Auth profiles from the vault beside the database
+    /// (label/kind/expiry/hosts only; material never read here).
+    pub fn load_auth_profiles(&self) -> Vec<AuthRow> {
+        let Some(data_dir) = self.db_path.parent() else {
+            return Vec::new();
+        };
+        let now = rustysec_tools::cache::now_epoch_seconds();
+        rustysec_tools::auth::AuthVault::new(data_dir)
+            .list()
+            .unwrap_or_default()
+            .iter()
+            .map(|m| AuthRow {
+                label: m.label.clone(),
+                kind: m.kind.as_str().to_string(),
+                expiry: rustysec_tools::auth::expiry_phrase(m.expires_at_epoch, now),
+                hosts: m.hosts.clone(),
+            })
+            .collect()
+    }
+
+    fn coverage_inputs(&self, store: Option<&Store>) -> (CoverageInputs, Vec<String>) {
+        let executions = store
+            .and_then(|s| s.tool_executions_for_sessions(&[]).ok())
+            .unwrap_or_default();
+        let mut executed_tools: Vec<String> = executions.iter().map(|e| e.tool.clone()).collect();
+        executed_tools.sort();
+        executed_tools.dedup();
+        let auth_used = executions
+            .iter()
+            .any(|e| e.args_redacted_json.contains("auth_profile"));
+        let presence = adapter_presence(&self.external);
+        let db = rustysec_tools::wave_b::trivy_db_status(&self.external);
+        let memory_texts: Vec<String> = store
+            .and_then(|s| s.list_memory(None, false, 100).ok())
+            .unwrap_or_default()
+            .iter()
+            .map(|m| format!("{} {}", m.title, m.body_redacted))
+            .collect();
+        (
+            CoverageInputs {
+                executed_tools,
+                available_tools: presence
+                    .iter()
+                    .filter(|(_, present)| *present)
+                    .map(|(tool, _)| (*tool).to_string())
+                    .collect(),
+                missing_tools: presence
+                    .iter()
+                    .filter(|(_, present)| !*present)
+                    .map(|(tool, _)| (*tool).to_string())
+                    .collect(),
+                routed_skills: Vec::new(),
+                auth_used,
+                report_generated: false,
+                trivy_freshness: Some(if db["present"].as_bool() == Some(true) {
+                    format!(
+                        "operator-provisioned trivy DB present, age {} day(s){}",
+                        db["age_days"]
+                            .as_u64()
+                            .map(|d| d.to_string())
+                            .unwrap_or_else(|| "unknown".into()),
+                        if db["stale"].as_bool() == Some(true) {
+                            ", STALE"
+                        } else {
+                            ""
+                        }
+                    )
+                } else {
+                    "trivy DB not provisioned".to_string()
+                }),
+            },
+            memory_texts,
+        )
+    }
+
+    pub fn load_findings_bundle(&self) -> Result<FindingsBundle, String> {
+        let store = self.open_store()?;
+        let findings = match &store {
+            Some(store) => store
+                .list_findings(&FindingFilter {
+                    limit: Some(FINDING_CAP),
+                    ..Default::default()
+                })
+                .map_err(|e| e.to_string())?,
+            None => Vec::new(),
+        };
+        let (inputs, memory_texts) = self.coverage_inputs(store.as_ref());
+        Ok(FindingsBundle {
+            prioritized: rustysec_report::knowledge::prioritize(&findings, &memory_texts, 10),
+            coverage: rustysec_report::knowledge::coverage(&findings, &inputs),
+            findings,
+        })
+    }
+
     pub fn load_findings(&self) -> Result<Vec<FindingRow>, String> {
         match self.open_store()? {
             Some(store) => store
@@ -341,12 +457,18 @@ impl Loader {
             generated_at: rustysec_core::now_rfc3339(),
             ..Default::default()
         };
+        let (coverage_inputs, memory_texts) = match self.open_store()? {
+            Some(store) => self.coverage_inputs(Some(&store)),
+            None => self.coverage_inputs(None),
+        };
         let report = assemble(
             ReportData {
                 findings,
                 sessions,
                 usage,
                 evidence_meta,
+                coverage_inputs,
+                memory_texts,
                 ..Default::default()
             },
             &opts,
@@ -369,10 +491,14 @@ impl Loader {
     /// Initial snapshot for the first frame. Tools stay unloaded
     /// (lazy) so version probes never delay startup.
     pub fn load_initial(&self, report_type: &str, report_format: &str) -> Snapshot {
+        let bundle = self.load_findings_bundle().unwrap_or_default();
         Snapshot {
             dashboard: self.load_dashboard().unwrap_or_default(),
             sessions: self.load_sessions().unwrap_or_default(),
-            findings: self.load_findings().unwrap_or_default(),
+            findings: bundle.findings,
+            prioritized: bundle.prioritized,
+            coverage: bundle.coverage,
+            auth_profiles: self.load_auth_profiles(),
             tools: None,
             scope: self.scope_data(),
             report: self

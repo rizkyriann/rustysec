@@ -325,6 +325,9 @@ pub fn auth_command(cli: &Cli, action: &AuthAction) -> CliResult<u8> {
 // evidence; negative/inconclusive never auto-false-positives.
 // Zero LLM calls, no cache, scope + auth binding re-checked.
 
+/// CLI entry: prints captured lines (stdout for results, stderr
+/// for plan/prompts is not distinguished after capture; plan lines
+/// carry their own prefix).
 #[allow(clippy::too_many_arguments)]
 pub fn findings_validate(
     cli: &Cli,
@@ -342,6 +345,75 @@ pub fn findings_validate(
     yes: bool,
     dry_run: bool,
 ) -> CliResult<u8> {
+    let mut lines = Vec::new();
+    let result = findings_validate_impl(
+        cli,
+        loaded,
+        store,
+        id,
+        class_override,
+        url,
+        param,
+        method,
+        data,
+        auth_label,
+        ssrf_listener,
+        header,
+        yes,
+        dry_run,
+        &mut lines,
+    );
+    for line in &lines {
+        if line.starts_with("rustysec:") {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
+        }
+    }
+    result
+}
+
+/// TUI entry (Wave D 10.9): same validation path, output captured
+/// as a notice instead of printed over the terminal. `yes` must
+/// come from the TUI confirm modal (armed, default-deny).
+pub(crate) fn findings_validate_capture(
+    cli: &Cli,
+    loaded: &config_load::Loaded,
+    store: &Store,
+    id: &str,
+) -> CliResult<String> {
+    let mut lines = Vec::new();
+    let code = findings_validate_impl(
+        cli, loaded, store, id, None, None, None, None, None, None, None, None, true, false,
+        &mut lines,
+    )?;
+    let summary = lines
+        .iter()
+        .find(|l| l.contains("validation"))
+        .cloned()
+        .unwrap_or_else(|| format!("validation finished (exit {code})"));
+    Ok(summary)
+}
+
+#[allow(clippy::too_many_arguments)] // mirrors findings_validate + capture sink
+fn findings_validate_impl(
+    cli: &Cli,
+    loaded: &config_load::Loaded,
+    store: &Store,
+    id: &str,
+    class_override: Option<&str>,
+    url: Option<&str>,
+    param: Option<&str>,
+    method: Option<&str>,
+    data: Option<&str>,
+    auth_label: Option<&str>,
+    ssrf_listener: Option<&str>,
+    header: Option<&str>,
+    yes: bool,
+    dry_run: bool,
+    lines: &mut Vec<String>,
+) -> CliResult<u8> {
+    macro_rules! outln { ($($t:tt)*) => { lines.push(format!($($t)*)) } }
     use rustysec_tools::validation::{
         FindingRef, HttpTransport, ValidationClass, ValidationOptions, Verdict, build_plan,
         classify_finding, execute_plan,
@@ -463,7 +535,7 @@ pub fn findings_validate(
             .map_err(|e| CliError::new(1, format!("cannot audit validation event: {e}")))
     };
     if cli.json {
-        println!(
+        outln!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "schema_version": "validation-plan/v1",
@@ -476,7 +548,7 @@ pub fn findings_validate(
             .unwrap()
         );
     } else {
-        eprintln!(
+        outln!(
             "rustysec: validation plan for finding {} (status={}): class={} target={} param={}",
             row.id,
             row.status,
@@ -484,16 +556,16 @@ pub fn findings_validate(
             plan.target_display(),
             plan.param.as_deref().unwrap_or("-")
         );
-        eprintln!("rustysec: {}", plan.description);
+        outln!("rustysec: {}", plan.description);
         for request in &plan.requests {
-            eprintln!(
+            outln!(
                 "rustysec:   probe {} {} {}",
                 request.purpose,
                 request.method,
                 request.display_url()
             );
         }
-        eprintln!(
+        outln!(
             "rustysec: {} request(s) at <= {} req/s, intrusive approve-each, no cache, zero LLM calls{}",
             plan.requests.len(),
             rate_cap,
@@ -517,9 +589,10 @@ pub fn findings_validate(
     )?;
     if dry_run {
         if !cli.json {
-            println!(
+            outln!(
                 "dry-run: no requests sent; finding {} remains {}",
-                row.id, row.status
+                row.id,
+                row.status
             );
         }
         return Ok(0);
@@ -613,7 +686,7 @@ pub fn findings_validate(
         }),
     )?;
     if cli.json {
-        println!(
+        outln!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "schema_version": "validation-result/v1",
@@ -631,18 +704,21 @@ pub fn findings_validate(
             .unwrap()
         );
     } else {
-        println!(
+        outln!(
             "finding {} validation {}: {}",
             updated.id,
             outcome.verdict.as_str(),
             outcome.summary
         );
-        println!(
+        outln!(
             "  status {} -> {} · evidence {} · {} request(s) · zero LLM calls",
-            row.status, updated.status, evidence_id, outcome.requests_sent
+            row.status,
+            updated.status,
+            evidence_id,
+            outcome.requests_sent
         );
         if outcome.verdict == Verdict::Negative {
-            println!(
+            outln!(
                 "  negative probe does not auto-reject as false-positive; status unchanged (operator notes rule stands)"
             );
         }

@@ -410,11 +410,12 @@ fn refresh_patch(loader: &Loader, app: &App, screen: Screen) -> DataPatch {
             Ok(s) => DataPatch::Sessions(s),
             Err(e) => DataPatch::Error(e),
         },
-        Screen::Findings => match loader.load_findings() {
+        Screen::Findings => match loader.load_findings_bundle() {
             Ok(f) => DataPatch::Findings(f),
             Err(e) => DataPatch::Error(e),
         },
         Screen::Tools => DataPatch::Tools(loader.load_tools()),
+        Screen::Auth => DataPatch::Auth(loader.load_auth_profiles()),
         Screen::Report => match loader.load_report(&app.report_type, &app.report_format) {
             Ok(r) => DataPatch::Report(r),
             Err(e) => DataPatch::Error(e),

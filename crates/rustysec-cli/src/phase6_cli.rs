@@ -211,6 +211,19 @@ pub enum FindingsAction {
         #[arg(long = "dry-run")]
         dry_run: bool,
     },
+    /// Deterministic engagement prioritization (Wave D; Rust
+    /// scoring, not model-ranked; offline)
+    Prioritize {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+    /// Methodology coverage-gap disclosure (Wave D; offline)
+    Coverage {
+        #[arg(long)]
+        project: Option<String>,
+    },
     /// Export findings (finding-export/v1 JSON or Markdown)
     Export {
         #[arg(long, default_value = "json")]
@@ -796,6 +809,7 @@ pub fn session_command(cli: &Cli, action: &SessionAction) -> CliResult<u8> {
                         "findings": findings.iter().map(|f| serde_json::json!({
                             "finding": sanitize_finding(f),
                             "provenance": finding_provenance(f),
+                            "knowledge": rustysec_report::knowledge::map_finding(f),
                         })).collect::<Vec<_>>(),
                         "usage": {
                             "calls": totals.calls,
@@ -1283,6 +1297,69 @@ fn findings_filter(
     })
 }
 
+/// Wave D coverage/prioritization inputs from the store + cheap
+/// local probes (adapter presence, trivy DB metadata; no version
+/// execution, no network). Shared by findings/report surfaces.
+pub(crate) fn coverage_inputs(
+    loaded: &Loaded,
+    store: &Store,
+) -> (rustysec_report::knowledge::CoverageInputs, Vec<String>) {
+    let settings = crate::external_settings_from_config(&loaded.config);
+    let executions = store.tool_executions_for_sessions(&[]).unwrap_or_default();
+    let mut executed_tools: Vec<String> = executions.iter().map(|e| e.tool.clone()).collect();
+    executed_tools.sort();
+    executed_tools.dedup();
+    let auth_used = executions
+        .iter()
+        .any(|e| e.args_redacted_json.contains("auth_profile"));
+    let presence = rustysec_tools::external::adapter_presence(&settings);
+    let available_tools: Vec<String> = presence
+        .iter()
+        .filter(|(_, present)| *present)
+        .map(|(tool, _)| (*tool).to_string())
+        .collect();
+    let missing_tools: Vec<String> = presence
+        .iter()
+        .filter(|(_, present)| !*present)
+        .map(|(tool, _)| (*tool).to_string())
+        .collect();
+    let db = rustysec_tools::wave_b::trivy_db_status(&settings);
+    let trivy_freshness = Some(if db["present"].as_bool() == Some(true) {
+        format!(
+            "operator-provisioned trivy DB present, age {} day(s){} (offline profile; never downloaded in scan)",
+            db["age_days"]
+                .as_u64()
+                .map(|d| d.to_string())
+                .unwrap_or_else(|| "unknown".into()),
+            if db["stale"].as_bool() == Some(true) {
+                ", STALE — CVE results may miss recent advisories"
+            } else {
+                ""
+            }
+        )
+    } else {
+        "trivy DB not provisioned; trivy CVE coverage is unavailable until the operator provisions it offline".to_string()
+    });
+    let memory_texts: Vec<String> = store
+        .list_memory(None, false, 100)
+        .unwrap_or_default()
+        .iter()
+        .map(|m| format!("{} {}", m.title, m.body_redacted))
+        .collect();
+    (
+        rustysec_report::knowledge::CoverageInputs {
+            executed_tools,
+            available_tools,
+            missing_tools,
+            routed_skills: Vec::new(),
+            auth_used,
+            report_generated: false,
+            trivy_freshness,
+        },
+        memory_texts,
+    )
+}
+
 pub fn findings_command(cli: &Cli, action: &FindingsAction) -> CliResult<u8> {
     let (loaded, store) = open_store(cli)?;
     match action {
@@ -1311,6 +1388,7 @@ pub fn findings_command(cli: &Cli, action: &FindingsAction) -> CliResult<u8> {
                         "findings": findings.iter().map(|f| serde_json::json!({
                             "finding": sanitize_finding(f),
                             "provenance": finding_provenance(f),
+                            "knowledge": rustysec_report::knowledge::map_finding(f),
                         })).collect::<Vec<_>>(),
                     }))
                     .unwrap()
@@ -1351,6 +1429,7 @@ pub fn findings_command(cli: &Cli, action: &FindingsAction) -> CliResult<u8> {
                         "schema_version": "finding-show/v1",
                         "finding": sanitize_finding(&row),
                         "provenance": finding_provenance(&row),
+                        "knowledge": rustysec_report::knowledge::map_finding(&row),
                         "observations": observations,
                     }))
                     .unwrap()
@@ -1376,6 +1455,29 @@ pub fn findings_command(cli: &Cli, action: &FindingsAction) -> CliResult<u8> {
                 );
                 if let (Some(vector), Some(score)) = (&row.cvss_vector, row.cvss_score) {
                     println!("  cvss: {vector} = {score}");
+                }
+                let knowledge = rustysec_report::knowledge::map_finding(&row);
+                if !knowledge.cwe_ids.is_empty() || !knowledge.cve_ids.is_empty() {
+                    println!(
+                        "  knowledge: CWE={} CVE={} (mapping: {}){}{}",
+                        knowledge.cwe_ids.join(","),
+                        knowledge.cve_ids.join(","),
+                        knowledge.mapping_source,
+                        knowledge
+                            .package
+                            .as_ref()
+                            .map(|p| format!(" package={p}"))
+                            .unwrap_or_default(),
+                        knowledge
+                            .fixed_version
+                            .as_ref()
+                            .filter(|v| !v.is_empty())
+                            .map(|v| format!(" fixed={v}"))
+                            .unwrap_or_default()
+                    );
+                }
+                if let Some(note) = &knowledge.freshness_note {
+                    println!("  knowledge freshness: {note}");
                 }
                 println!(
                     "  evidence_ids: {}",
@@ -1554,6 +1656,80 @@ pub fn findings_command(cli: &Cli, action: &FindingsAction) -> CliResult<u8> {
             *yes,
             *dry_run,
         ),
+        FindingsAction::Prioritize { project, limit } => {
+            let filter = findings_filter(&store, &None, &None, project, &None, &None, &None)?;
+            let findings = store.list_findings(&filter).map_err(storage_err)?;
+            let (_inputs, memory_texts) = coverage_inputs(&loaded, &store);
+            let items =
+                rustysec_report::knowledge::prioritize(&findings, &memory_texts, (*limit).max(1));
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "schema_version": "prioritization/v1",
+                        "label": rustysec_report::knowledge::PRIORITIZATION_LABEL,
+                        "items": items,
+                    }))
+                    .unwrap()
+                );
+            } else if items.is_empty() {
+                println!("no open findings to prioritize");
+            } else {
+                println!(
+                    "prioritized next steps ({})",
+                    rustysec_report::knowledge::PRIORITIZATION_LABEL
+                );
+                for item in &items {
+                    println!(
+                        "[{}] {} {} ({}, {}) score={}",
+                        item.severity,
+                        item.finding_id,
+                        item.title,
+                        item.status,
+                        item.asset,
+                        item.score
+                    );
+                    println!("    next: {}", item.next_step);
+                    println!("    reasons: {}", item.reasons.join("; "));
+                }
+            }
+            Ok(0)
+        }
+        FindingsAction::Coverage { project } => {
+            let filter = findings_filter(&store, &None, &None, project, &None, &None, &None)?;
+            let findings = store.list_findings(&filter).map_err(storage_err)?;
+            let (inputs, _memory) = coverage_inputs(&loaded, &store);
+            let report = rustysec_report::knowledge::coverage(&findings, &inputs);
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "schema_version": "coverage/v1",
+                        "coverage": report,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                println!("methodology coverage (deterministic; absence of evidence is a gap)");
+                for phase in &report.phases {
+                    println!(
+                        "  {:<14} {} ({})",
+                        phase.phase,
+                        if phase.covered {
+                            "covered"
+                        } else {
+                            "NOT covered"
+                        },
+                        phase.evidence
+                    );
+                }
+                for gap in &report.gaps {
+                    println!("  gap: {gap}");
+                }
+                println!("  no adapter by design: {}", report.no_adapter.join("; "));
+            }
+            Ok(0)
+        }
         FindingsAction::Export {
             format,
             out,
@@ -1575,6 +1751,7 @@ pub fn findings_command(cli: &Cli, action: &FindingsAction) -> CliResult<u8> {
                         "contains_target_data": true,
                         "findings": findings.iter().map(sanitize_finding).collect::<Vec<_>>(),
                         "provenance": provenance,
+                        "knowledge": findings.iter().map(|f| (f.id.clone(), rustysec_report::knowledge::map_finding(f))).collect::<std::collections::BTreeMap<_, _>>(),
                     }))
                     .unwrap()
                 }

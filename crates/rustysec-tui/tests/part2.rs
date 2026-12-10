@@ -212,16 +212,19 @@ fn guided_scan_and_audit_forms_emit_submit_requests() {
     key(&mut app, KeyCode::Esc); // navigation
     ch(&mut app, 's'); // scan form
     type_text(&mut app, "127.0.0.1");
-    // Tab to tool toggles, enable httpx only.
+    // Tab to tool toggles, enable httpx only, Tab to auth label.
     key(&mut app, KeyCode::Tab);
     ch(&mut app, 'j');
     ch(&mut app, ' ');
+    key(&mut app, KeyCode::Tab);
+    type_text(&mut app, "dvwa-lab");
     let effects = key(&mut app, KeyCode::Enter);
     assert_eq!(
         effects,
         vec![Effect::Submit(SubmitRequest::GuidedScan {
             target: "127.0.0.1".into(),
             tools: vec!["httpx_probe".into()],
+            auth: Some("dvwa-lab".into()),
         })]
     );
     // Finish, then audit form with default gitleaks+semgrep.
@@ -557,4 +560,25 @@ fn frame_render_200x60_within_budget() {
     let avg = started.elapsed() / frames;
     eprintln!("avg frame render 200x60: {avg:?}");
     assert!(avg < Duration::from_millis(16), "avg frame render {avg:?}");
+}
+
+#[test]
+fn wave_d_findings_validate_and_auth_screen_keys() {
+    let mut app = app();
+    // Findings 'v' opens the intrusive confirm (armed, default deny).
+    ch(&mut app, '4');
+    ch(&mut app, 'v');
+    assert!(app.confirm.is_some());
+    assert!(key_at(&mut app, KeyCode::Enter, 30_000).is_empty());
+    assert_eq!(
+        key_at(&mut app, KeyCode::Char('y'), 30_000),
+        vec![Effect::Action(ActionRequest::FindingValidate {
+            id: "find_1".into()
+        })]
+    );
+    // Auth screen is 8; no profiles in fixture, D is a no-op.
+    ch(&mut app, '8');
+    assert_eq!(app.screen, rustysec_tui::Screen::Auth);
+    assert!(ch(&mut app, 'D').is_empty());
+    assert!(app.confirm.is_none());
 }

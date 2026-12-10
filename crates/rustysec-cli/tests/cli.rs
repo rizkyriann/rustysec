@@ -2509,3 +2509,78 @@ fn wave_c_findings_validate_promotion_and_denial() {
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert!(stdout(&out).contains("dalfox_xss"), "{}", stdout(&out));
 }
+
+#[test]
+fn wave_d_knowledge_prioritize_coverage_workflows() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run(
+        dir.path(),
+        &[
+            "findings",
+            "add",
+            "--title",
+            "Reflected XSS in search",
+            "--asset",
+            "http://127.0.0.1:8080/search?q=x",
+            "--severity",
+            "high",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    // Prioritize: deterministic label + validate next step.
+    let out = run(dir.path(), &["--json", "findings", "prioritize"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["schema_version"], "prioritization/v1");
+    assert!(v["label"].as_str().unwrap().contains("deterministic"));
+    assert_eq!(v["items"].as_array().unwrap().len(), 1);
+    assert!(
+        v["items"][0]["next_step"]
+            .as_str()
+            .unwrap()
+            .contains("findings validate"),
+        "{v}"
+    );
+    // Coverage: gaps disclosed, no-adapter classes named.
+    let out = run(dir.path(), &["findings", "coverage"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("NOT covered"), "{text}");
+    assert!(text.contains("authenticated"), "{text}");
+    assert!(text.contains("sqlmap"), "{text}");
+    // Report carries prioritization + coverage + CWE mapping.
+    let out = run(dir.path(), &["report", "--out", "-"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let md = stdout(&out);
+    assert!(
+        md.contains("Prioritized next steps (deterministic)"),
+        "{md}"
+    );
+    assert!(md.contains("Coverage and gaps (deterministic)"), "{md}");
+    assert!(md.contains("CWE-79"), "{md}");
+    assert!(
+        md.to_ascii_lowercase().contains("no live cve fetch"),
+        "{md}"
+    );
+    // Wave D workflow templates listed; web-authenticated needs --auth.
+    let out = run(dir.path(), &["workflow", "list"], &[]);
+    let text = stdout(&out);
+    for name in ["recon-full", "web-authenticated", "validate-findings"] {
+        assert!(text.contains(name), "{text}");
+    }
+    let out = run(
+        dir.path(),
+        &[
+            "workflow",
+            "run",
+            "web-authenticated",
+            "--target",
+            "http://127.0.0.1:8080/?q=x",
+            "--yes",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("--auth"), "{}", stderr(&out));
+}

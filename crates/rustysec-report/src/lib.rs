@@ -7,6 +7,7 @@
 //! This crate is provider-free.
 
 pub mod cvss;
+pub mod knowledge;
 pub mod model;
 pub mod narrative;
 pub mod remediation;

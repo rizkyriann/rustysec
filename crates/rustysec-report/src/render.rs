@@ -189,7 +189,42 @@ fn md_finding(out: &mut String, f: &ReportFinding, report: &Report, executive: b
     out.push_str(&format!("- Asset: {}\n", escape_md(fstr(f, "asset"))));
     let cwes = cwe_of(f);
     if !cwes.is_empty() {
-        out.push_str(&format!("- CWE: {}\n", escape_md(&cwes.join(", "))));
+        out.push_str(&format!(
+            "- CWE: {} (mapping: {})\n",
+            escape_md(&cwes.join(", ")),
+            escape_md(&f.knowledge.mapping_source)
+        ));
+    }
+    if !f.knowledge.cve_ids.is_empty() {
+        out.push_str(&format!(
+            "- CVE: {}{}{}{}\n",
+            escape_md(&f.knowledge.cve_ids.join(", ")),
+            f.knowledge
+                .package
+                .as_ref()
+                .map(|p| format!(" · package {}", escape_md(p)))
+                .unwrap_or_default(),
+            f.knowledge
+                .installed_version
+                .as_ref()
+                .map(|v| format!(" {} installed", escape_md(v)))
+                .unwrap_or_default(),
+            f.knowledge
+                .fixed_version
+                .as_ref()
+                .filter(|v| !v.is_empty())
+                .map(|v| format!(" · fixed in {}", escape_md(v)))
+                .unwrap_or_default()
+        ));
+    }
+    if let Some(hint) = &f.knowledge.cvss_vector_hint {
+        out.push_str(&format!(
+            "- CVSS vector hint (deterministic class hint, not a score): {}\n",
+            escape_md(hint)
+        ));
+    }
+    if let Some(note) = &f.knowledge.freshness_note {
+        out.push_str(&format!("- Knowledge freshness: {}\n", escape_md(note)));
     }
     out.push_str(&format!(
         "- Scope attestation: {}\n",
@@ -472,6 +507,50 @@ pub fn render_markdown(report: &Report) -> String {
         }
     }
 
+    if report.report_type != ReportType::BugBounty && !report.prioritization.is_empty() {
+        out.push_str("\n## Prioritized next steps (deterministic)\n\n");
+        out.push_str("Rust scoring over severity/status/seen-count/coverage/memory; not model-ranked. Suggestions only — approvals still apply.\n\n");
+        for item in &report.prioritization {
+            out.push_str(&format!(
+                "- [{}] `{}` {} ({}, {}) score={} — {}\n  - reasons: {}\n",
+                escape_md(&item.severity),
+                item.finding_id,
+                escape_md(&item.title),
+                escape_md(&item.status),
+                escape_md(&item.asset),
+                item.score,
+                escape_md(&item.next_step),
+                escape_md(&item.reasons.join("; "))
+            ));
+        }
+    }
+    if report.report_type != ReportType::BugBounty {
+        out.push_str("\n## Coverage and gaps (deterministic)\n\n");
+        for phase in &report.coverage.phases {
+            out.push_str(&format!(
+                "- {}: {} ({})\n",
+                escape_md(&phase.phase),
+                if phase.covered {
+                    "covered"
+                } else {
+                    "NOT covered"
+                },
+                escape_md(&phase.evidence)
+            ));
+        }
+        for gap in &report.coverage.gaps {
+            out.push_str(&format!("- Gap: {}\n", escape_md(gap)));
+        }
+        if !report.coverage.no_adapter.is_empty() {
+            out.push_str(&format!(
+                "- No adapter by design: {}\n",
+                escape_md(&report.coverage.no_adapter.join("; "))
+            ));
+        }
+        for note in &report.knowledge_notes {
+            out.push_str(&format!("- Knowledge: {}\n", escape_md(note)));
+        }
+    }
     out.push_str("\n## Limitations\n\n");
     if report.limitations.is_empty() {
         out.push_str("- None recorded.\n");
@@ -591,6 +670,39 @@ pub fn render_html(report: &Report) -> String {
             html_finding(&mut out, f, report, false);
         }
     }
+    if report.report_type != ReportType::BugBounty && !report.prioritization.is_empty() {
+        out.push_str("<h2>Prioritized next steps (deterministic)</h2><p>Rust scoring; not model-ranked. Suggestions only.</p><ul>");
+        for item in &report.prioritization {
+            out.push_str(&format!(
+                "<li>[{}] <code>{}</code> {} score={} — {}</li>",
+                escape_html(&item.severity),
+                escape_html(&item.finding_id),
+                escape_html(&item.title),
+                item.score,
+                escape_html(&item.next_step)
+            ));
+        }
+        out.push_str("</ul>");
+    }
+    if report.report_type != ReportType::BugBounty {
+        out.push_str("<h2>Coverage and gaps (deterministic)</h2><ul>");
+        for phase in &report.coverage.phases {
+            out.push_str(&format!(
+                "<li>{}: {} ({})</li>",
+                escape_html(&phase.phase),
+                if phase.covered {
+                    "covered"
+                } else {
+                    "NOT covered"
+                },
+                escape_html(&phase.evidence)
+            ));
+        }
+        for gap in &report.coverage.gaps {
+            out.push_str(&format!("<li>Gap: {}</li>", escape_html(gap)));
+        }
+        out.push_str("</ul>");
+    }
     out.push_str("<h2>Limitations</h2><ul>");
     for l in &report.limitations {
         out.push_str(&format!("<li>{}</li>", escape_html(l)));
@@ -625,6 +737,14 @@ fn html_finding(out: &mut String, f: &ReportFinding, report: &Report, executive:
         escape_html(fstr(f, "status")),
         escape_html(fstr(f, "asset"))
     ));
+    if !f.knowledge.cwe_ids.is_empty() || !f.knowledge.cve_ids.is_empty() {
+        out.push_str(&format!(
+            "<p>CWE: {} · CVE: {} (mapping: {})</p>\n",
+            escape_html(&f.knowledge.cwe_ids.join(", ")),
+            escape_html(&f.knowledge.cve_ids.join(", ")),
+            escape_html(&f.knowledge.mapping_source)
+        ));
+    }
     if executive {
         return;
     }
@@ -682,7 +802,7 @@ fn html_finding(out: &mut String, f: &ReportFinding, report: &Report, executive:
 
 pub fn render_csv(report: &Report) -> String {
     let mut out = String::from(
-        "id,title,severity,cvss_score,cvss_vector,status,confidence,asset,source,rule_id,seen_count,first_seen_at,last_seen_at,evidence_ids,unverified\n",
+        "id,title,severity,cvss_score,cvss_vector,status,confidence,asset,source,rule_id,seen_count,first_seen_at,last_seen_at,evidence_ids,unverified,cwe_ids,cve_ids,package,fixed_version\n",
     );
     let mut rows: Vec<&ReportFinding> = report.findings.iter().collect();
     rows.extend(report.appendix_findings.iter());
@@ -717,6 +837,10 @@ pub fn render_csv(report: &Report) -> String {
                 .collect::<Vec<_>>()
                 .join(";"),
             f.unverified.to_string(),
+            f.knowledge.cwe_ids.join(";"),
+            f.knowledge.cve_ids.join(";"),
+            f.knowledge.package.clone().unwrap_or_default(),
+            f.knowledge.fixed_version.clone().unwrap_or_default(),
         ];
         out.push_str(
             &cells
@@ -735,7 +859,7 @@ pub fn render_csv(report: &Report) -> String {
 fn is_code_finding(f: &ReportFinding) -> bool {
     matches!(
         f.provenance.source_class.as_str(),
-        "semgrep" | "gitleaks" | "manual"
+        "semgrep" | "gitleaks" | "manual" | "trivy"
     ) && !fstr(f, "asset").contains("://")
 }
 
@@ -795,6 +919,8 @@ pub fn render_sarif(report: &Report) -> String {
                 "findingId": fstr(f, "id"),
                 "status": fstr(f, "status"),
                 "evidenceIds": f.evidence.iter().map(|e| e.id.clone()).collect::<Vec<_>>(),
+                "cweIds": f.knowledge.cwe_ids,
+                "cveIds": f.knowledge.cve_ids,
             }
         }));
     }

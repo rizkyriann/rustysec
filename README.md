@@ -108,6 +108,15 @@ stable absolute cost per task. See
   A 184-skill bug-bounty collection loads as 184 `compat`, 0 invalid.
 - Project skills (`.rustysec/skills`) are untrusted and non-routable until
   you explicitly pass `--trust-project-skills`.
+- **Reference indexing (Wave D)**: `references/*.md` of native and compat
+  skills (declared or merely present) plus compat body sections are
+  indexed as metadata only — section titles, keywords, CWE/CVE/tool
+  mentions, sizes, hash prefix. `skills show` lists the index,
+  `skills explain` suggests slices deterministically, and slices load
+  only on explicit `--reference <skill>:<file>#<section-slug>` (or a
+  compat body-section slug) under the reference token cap, with
+  provenance/trust and omitted sections disclosed. Untrusted skills are
+  neither indexed nor loaded; no catalog is shipped or authored.
 
 ### External tool adapters
 
@@ -192,6 +201,20 @@ rustysec auth forget dvwa-lab
   against third parties. Model opinion never promotes. v1 probe
   transport is HTTP-only; HTTPS findings get a typed limitation
   (use dalfox/nuclei/httpx re-checks).
+- **Knowledge layer (Wave D)**: deterministic CWE/CVE mapping
+  (explicit CWE, validation class, nuclei tags, trivy CVE/package/fixed
+  version, dalfox, rule/title keywords) with CVSS vector *hints* and
+  remediation pointers; engagement prioritization
+  (`rustysec findings prioritize`) scoring severity/status/seen-count/
+  regression/CVSS/exposure/explicit-memory mentions with reasons and
+  labeled next-step suggestions — the model never ranks alone; and
+  methodology coverage-gap disclosure (`rustysec findings coverage`,
+  scan synthesis context, reports, TUI dashboard) naming phases/tools
+  not covered, missing adapters, unverified areas, and no-adapter
+  classes (sqlmap deferred; burp/interactsh non-goals). CVE/version
+  data comes only from operator-local sources (trivy offline DB age
+  disclosed via `tools doctor`, nuclei templates, operator citations);
+  **no live CVE fetch**.
 - Explicit-write long-term memory with provenance labels and a hard
   injection cap; tool/model output can never write memory.
 - Summary transcripts by default (redacted, capped); full transcript is
@@ -208,12 +231,22 @@ rustysec auth forget dvwa-lab
 - Optional LLM narrative is grounding-validated: it must cite finding /
   evidence IDs, and invented IDs, assets, severities, or CVSS numbers get
   the narrative rejected with a deterministic fallback.
+- Reports embed the Wave D knowledge layer: per-finding CWE/CVE mapping
+  (beside the exact `finding/v1` object), prioritized next steps, and
+  coverage gaps (Markdown/HTML/JSON; CSV/SARIF carry CWE/CVE columns/
+  properties). Workflow templates add `recon-full`,
+  `web-authenticated` (requires `--auth`), and `validate-findings`.
 
 ### Terminal UI
 
 `rustysec tui` runs in your terminal (including over SSH/tmux):
-Dashboard/Usage, live Agent screen with streaming and budget gauges,
-Sessions, Findings, Tools doctor, Scope viewer, and Report preview.
+Dashboard/Usage (with coverage + prioritized next steps), live Agent
+screen with streaming and budget gauges, Sessions, Findings (knowledge
+mapping + priority; `v` validates via confirm modal), Tools doctor,
+Scope viewer, Report preview, and Auth profiles (labels/expiry only;
+`D` forgets, add via CLI). Guided scan/audit forms cover all Phase 10
+tools (dalfox intrusive approve-each; trivy in audit) plus an auth-label
+field.
 Browsing spends zero tokens. The approval modal defaults to **Deny**,
 has a 300 ms arming delay, and Enter/Space/paste/mouse can never approve.
 
@@ -338,6 +371,15 @@ rustysec skills validate --skills-compat ~/bug-bounty-skill
 rustysec --mode bug-bounty --scope scope.toml \
   chat --skills-compat ~/bug-bounty-skill "hunt SSRF"
 
+# Phase 10 Wave D: knowledge layer (offline, deterministic)
+rustysec skills show hunt-ssrf --skills-compat ~/bug-bounty-skill  # reference index
+rustysec findings prioritize        # scored next steps, not model-ranked
+rustysec findings coverage          # methodology gaps, missing adapters
+rustysec workflow run recon-full --target 127.0.0.1:8080 --yes
+rustysec workflow run web-authenticated \
+  --target "http://127.0.0.1:8080/vulnerabilities/xss_r/?name=test" \
+  --auth dvwa-lab --yes
+
 # Sessions, findings, reports, usage (offline, zero tokens)
 rustysec session list
 rustysec findings list --status unverified
@@ -460,9 +502,12 @@ rate limits, budgets, and tool advertisement are Rust code.
 - [Skills compatibility](docs/skills-compatibility.md) and the
   [skill contract](skills/README.md)
 - [Benchmarks](docs/benchmark/) — mock reports and live measurements
+- [Phase 10 expansion plan](docs/expansion-plan.md) (Waves A–D) and
+  [decision 0013](docs/decisions/0013-phase-10-expansion.md)
 - Live-smoke procedures: [Phase 4](docs/live-smoke-phase-4.md) ·
   [Phase 5](docs/live-smoke-phase-5.md) · [Phase 6](docs/live-smoke-phase-6.md) ·
-  [Phase 8](docs/live-smoke-phase-8.md) · [Phase 9](docs/live-smoke-phase-9.md)
+  [Phase 8](docs/live-smoke-phase-8.md) · [Phase 9](docs/live-smoke-phase-9.md) ·
+  [Phase 10 DVWA authenticated (consolidated A–D)](docs/live-smoke-phase-10-dvwa.md)
 
 ## Development
 

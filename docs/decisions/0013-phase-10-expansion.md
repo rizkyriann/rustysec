@@ -732,3 +732,183 @@ Dalfox was not installed during Wave C. Verify in
 - Validation playbooks against a real DVWA (marker reflection,
   SQLi differential, exposed-file signatures) — verified only
   against fake loopback servers so far.
+
+## Wave D — knowledge layer + final integration (implemented 2026-12-11)
+
+Plan §8 + step 10.9, defaults DX-1…DX-18 as approved. No new
+dependencies, no catalog authored or shipped, no live CVE fetch,
+no installs, no live key, no live target. All numbers below are
+mock/offline measurements, not live results.
+
+### Reference indexing and slicing (§8.1)
+
+- `crates/rustysec-skills/src/references.rs`: trusted native and
+  compat skills get a metadata-only `reference_index` at
+  discovery: declared `references:` union discovered
+  `references/*.md` (bare filenames only, dotfiles and path
+  separators refused, canonical-path confinement inside
+  `references/` so symlink escapes are refused, ≤16 files,
+  ≤512 KiB indexed per file with `index_truncated` disclosed,
+  ≤64 sections per file with `omitted_sections` counted).
+  Section metadata: heading, slug (duplicates suffixed `-2`,
+  `-3`), level, estimated tokens, keywords, CWE/CVE IDs
+  (year/sequence-validated), and tool mentions; file hash prefix
+  recorded for provenance. Compat body `SectionInfo` gained the
+  same keyword/CWE/CVE/tool mentions. Untrusted skills are
+  neither indexed nor loaded.
+- Slices remain explicit-need only (prior live-test rule):
+  `suggest_reference_slices` scores metadata (keyword overlap,
+  exact CWE/CVE, tool mentions) and returns the exact
+  `--reference <skill>:<file>#<section-slug>` (or compat
+  body-section slug) load hint; nothing auto-loads. Loaded
+  slices disclose skill/file/section, source, trust, declared
+  vs discovered-undeclared, omitted sections (count + up to five
+  headings + load syntax), and are tightened to the remaining
+  reference token cap with truncation disclosed; text stays
+  priority 7, HTML-comment-stripped and secret-redacted, labeled
+  data-not-instructions. `skills show` prints the index;
+  `skills explain` prints/JSON-emits candidates.
+
+### CWE/CVE mapping (§8.2)
+
+- `crates/rustysec-report/src/knowledge.rs` (`KnowledgeMapping`,
+  beside the exact `finding/v1` object because that schema is
+  `additionalProperties: false`; mapped CWEs are unioned into the
+  allowed `cwe_ids`). Deterministic source priority: explicit
+  CWE → Wave C validation class (xss 79, sqli 89, ssrf 918,
+  exposed-file 200, header-tls 693) → nuclei tags/template →
+  trivy class/CVE (secret 798, misconfig 16, CVE 1395, license
+  deliberately unmapped) → dalfox 79 → rule-ID keywords →
+  title keywords only when nothing structured mapped. Trivy
+  CVE/package/installed/fixed-version are extracted; remediation
+  pointer is "upgrade <package> to <fixed>, then re-run
+  trivy_scan" when known. CVSS vectors are class hints, labeled
+  not-a-score; operator CVSS stays authoritative.
+- Freshness: CVE/version data is operator-local only. Trivy DB
+  age comes from metadata-only `trivy_db_status` and is repeated
+  in findings/reports/coverage; unprobed freshness points at
+  `tools doctor` instead of guessing. nmap/whatweb banners
+  disclose that version-to-CVE matching was not asserted.
+
+### Prioritization and coverage (§8.3, §8.4)
+
+- `prioritize(findings, memory_texts, limit)`: deterministic
+  score over severity, status, regression, seen-count (capped),
+  confidence, CVSS, network-vs-loopback exposure, and explicit
+  operator-memory mentions (capped boost); resolved and
+  rejected-false-positive findings excluded; every item carries
+  score reasons and a labeled next step (secret rotation without
+  third-party validity testing, package upgrade + rescan,
+  validate via `findings validate`, triage, manual review).
+  Label states deterministic Rust scoring, not model-ranked,
+  approvals still apply. Surfaces: `findings prioritize`
+  (text/`--json` `prioritization/v1`), reports, TUI dashboard +
+  finding detail.
+- `coverage(...)`: phases recon/fingerprint/crawl/discovery/
+  vuln-scan/local-audit/authenticated/validation/report from
+  recorded executions and finding source classes; gaps name
+  phases not covered, authenticated crawl/testing not done,
+  unverified candidate areas, missing adapters (cheap binary
+  presence only — `tools doctor` version probes remain
+  authoritative), trivy DB freshness, and no-adapter classes
+  (sqlmap deferred to Phase 11 detection-only; burp and
+  interactsh/public OAST non-goals; amass deferred). Surfaces:
+  `findings coverage` (`coverage/v1`), scan synthesis context
+  line (instructs the model not to claim unrun coverage),
+  reports, TUI dashboard.
+
+### Final integration (step 10.9)
+
+- CLI: findings list/show/export JSON carry `knowledge`;
+  workflow templates `recon-full`, `web-authenticated`
+  (refuses without `--auth`, exit 2), `validate-findings` join
+  the existing three; `workflow run --auth <profile>` added.
+  New workflows pin their named tools; `recon-report` keeps the
+  default-pipeline skip-and-disclose behavior.
+- TUI: guided scan form covers subfinder/httpx/nuclei/nmap/
+  katana/ffuf/whatweb/dalfox plus an auth-label field (label
+  only; changing it reprepares, never reuses old auth); guided
+  audit adds trivy; Findings `v` opens the intrusive validation
+  confirm (armed, default-deny; Enter/Space/paste cannot
+  confirm) and runs the captured validation path; Auth screen
+  (8, appended to preserve 1–7 mapping) lists label/kind/expiry/
+  hosts only and `D` forgets after destructive confirm. Adding
+  auth material stays CLI stdin/file only.
+- Reports: Markdown/HTML prioritized-next-steps + coverage
+  sections (omitted for bug-bounty), JSON
+  `prioritization`/`coverage`/`knowledge_notes` (schema updated),
+  CSV CWE/CVE/package/fixed columns, SARIF CWE/CVE properties
+  and trivy code findings.
+- Consolidated live procedure:
+  `docs/live-smoke-phase-10-dvwa.md` (Waves A–D, authenticated
+  DVWA, localhost-only). Not run during Wave D.
+
+### Deviations and design choices
+
+- Native skill body sections are not indexed (discovery reads
+  frontmatter prefixes only by design); native coverage is
+  `references/`, compat coverage adds enriched body sections.
+- Routed skills are not recorded in the store, so coverage
+  discloses routed-skill methodology as unverified rather than
+  assuming it.
+- Coverage missing-adapter detection uses binary presence, not
+  version fitness, to keep reports fast and offline.
+- TUI validation confirm is the single-run intrusive approval;
+  the backend then calls the captured validation path with
+  `yes=true` and no class/url/auth overrides.
+- Prioritization top-10 JSON measured 1,268 est. tokens (mock,
+  100 findings); the benchmark cap is set at 1,400 with reasons
+  and labels included, disclosed rather than trimmed silently.
+
+### Offline gates (Wave D)
+
+`cargo fmt --all -- --check` clean; `cargo clippy --workspace
+--all-targets -j2 -- -D warnings` clean; `cargo test
+--workspace -j2` — 322 passed (baseline 315; +4 knowledge unit,
++1 reference index/slice, +1 CLI knowledge/workflows, +1 TUI
+validate/auth keys); release build `-j2` with workspace
+`TMPDIR` — binary 17,449,208 bytes (16.6 MiB); `cargo audit` —
+301 crate dependencies, 1,640 advisories, no vulnerabilities;
+mock benchmark Wave D rows: prioritization-top10 1,268/1,400
+est. tokens, coverage-context-line 58/200, reference-index
+metadata 468 vs 2,943 raw (20 sections); hermetic release
+`tools doctor` exit 0 (eleven adapters missing with hints under
+hermetic PATH, auth none, ffuf wordlist unconfigured, trivy DB
+not provisioned). Gated corpus test passed read-only
+(`RUSTYSEC_SKILL_CORPUS`, 184 compat, before/after hashes
+asserted byte-identical); aggregate sorted-path content hash
+`64fdbf311102362f25fdedfa495c98b73414889bcfb394cacb1892519444bcaf`
+(concatenated `SKILL.md` contents in sorted relative-path
+order; the Wave C aggregate used a different, unrecorded
+framing, so the two aggregates are not directly comparable —
+the before/after assertion is the unchanged proof). No new
+dependencies in Wave D (`Cargo.toml`/`Cargo.lock` untouched).
+
+### Unverified (Wave D)
+
+- Knowledge/report/CLI/TUI surfaces are mock/unit/integration
+  verified only; no live provider, live DVWA, or real scanner
+  binary was exercised. Wave A–C real-binary flag/output-shape
+  caveats above remain open.
+- Trivy DB metadata field spellings remain Appendix-C
+  unverified; freshness degrades to age-unknown, never
+  fabricated.
+- TUI validation and auth-forget paths are key/modal tested,
+  not live-tested against DVWA.
+- The consolidated DVWA procedure is documentation until the
+  operator runs it with a fresh environment-supplied key.
+
+## Phase 10 final summary (Waves A–D)
+
+Eleven typed adapters (gitleaks, semgrep, subfinder, httpx,
+nuclei, nmap, katana, ffuf, whatweb, trivy, dalfox), auth-session
+vault, safe validation engine, and deterministic knowledge layer
+(reference indexing, CWE/CVE mapping, prioritization, coverage
+disclosure) across CLI, TUI, workflows, and reports. Test count
+grew 268 (compat adapter) → 315 (Wave C) → 322 (Wave D), all
+offline mock/fake-binary verification; live claims remain
+limited to the earlier Phase 1–9/DVWA runs recorded in memory,
+and Phase 10 live verification is the consolidated opt-in
+procedure above. Deferred/non-goals unchanged: sqlmap (Phase 11
+detection-only), burp, interactsh/public OAST, amass, live CVE
+fetch, shipped knowledge catalog, skill authoring.

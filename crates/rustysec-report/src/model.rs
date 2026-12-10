@@ -5,6 +5,7 @@
 //! validator (D8-16). No provider types; fully offline.
 
 use crate::cvss;
+use crate::knowledge::{CoverageInputs, CoverageReport, KnowledgeMapping, PrioritizedFinding};
 use crate::remediation::remediation_for;
 use rustysec_core::redact::redact;
 use rustysec_storage::{FindingRow, SessionRow, TaskRow, UsageRow};
@@ -129,6 +130,9 @@ pub struct ReportFinding {
     pub unverified: bool,
     /// Operator citation records (Phase 8 §6.5), rendered verbatim.
     pub citations: Vec<Citation>,
+    /// Wave D deterministic CWE/CVE mapping (beside finding/v1).
+    #[serde(default)]
+    pub knowledge: KnowledgeMapping,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,6 +219,15 @@ pub struct Report {
     pub narrative: Option<Narrative>,
     pub truncated: bool,
     pub total_matching: u64,
+    /// Wave D deterministic prioritization (capped, labeled).
+    #[serde(default)]
+    pub prioritization: Vec<PrioritizedFinding>,
+    /// Wave D methodology coverage-gap disclosure.
+    #[serde(default)]
+    pub coverage: CoverageReport,
+    /// Wave D knowledge freshness/provenance notes.
+    #[serde(default)]
+    pub knowledge_notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -329,6 +342,11 @@ pub struct ReportData {
     pub observation_sessions: BTreeMap<String, Vec<String>>,
     pub audit_chain_ok: Option<bool>,
     pub audit_events: Option<u64>,
+    /// Wave D coverage/prioritization inputs (executed/missing
+    /// tools, routed skills, auth use, trivy freshness, memory).
+    pub coverage_inputs: CoverageInputs,
+    /// Explicit operator memory texts (prioritization boost only).
+    pub memory_texts: Vec<String>,
 }
 
 pub fn severity_rank(sev: &str) -> u8 {
@@ -430,7 +448,27 @@ fn to_report_finding(
     data: &ReportData,
     completeness: &mut Completeness,
 ) -> ReportFinding {
-    let finding = sanitize_finding(row);
+    let knowledge = crate::knowledge::map_finding_with_freshness(
+        row,
+        data.coverage_inputs.trivy_freshness.as_deref(),
+    );
+    let mut finding = sanitize_finding(row);
+    if !knowledge.cwe_ids.is_empty()
+        && let Some(obj) = finding.as_object_mut()
+    {
+        // finding/v1 allows cwe_ids: union explicit + mapped so
+        // renderers/SARIF see the deterministic mapping.
+        obj.insert(
+            "cwe_ids".into(),
+            serde_json::Value::Array(
+                knowledge
+                    .cwe_ids
+                    .iter()
+                    .map(|c| serde_json::Value::String(c.clone()))
+                    .collect(),
+            ),
+        );
+    }
     let unverified =
         matches!(row.status.as_str(), "candidate" | "unverified") || row.evidence_ids.is_empty();
     // CVSS recompute (vector authoritative, D8-10).
@@ -517,6 +555,8 @@ fn to_report_finding(
     let (remediation, remediation_source) =
         if !own_remediation.is_empty() && !own_remediation.starts_with("unassessed") {
             (own_remediation, "finding".to_string())
+        } else if let Some(pointer) = &knowledge.remediation_pointer {
+            (pointer.clone(), "knowledge-mapping".to_string())
         } else if let Some(mapped) = remediation_for(row.rule_id.as_deref(), &cwe_ids) {
             (mapped.to_string(), "mapping".to_string())
         } else {
@@ -558,6 +598,7 @@ fn to_report_finding(
         })
         .unwrap_or_default();
     ReportFinding {
+        knowledge,
         citations,
         finding,
         provenance: Provenance {
@@ -726,6 +767,34 @@ pub fn assemble(data: ReportData, opts: &ReportOptions) -> Report {
             limitations.push(w.clone());
         }
     }
+    // Wave D knowledge layer: deterministic prioritization +
+    // coverage gaps over all matching findings (before cap).
+    let prioritization = crate::knowledge::prioritize(&data.findings, &data.memory_texts, 10);
+    let mut coverage_inputs = data.coverage_inputs.clone();
+    if coverage_inputs.executed_tools.is_empty() {
+        coverage_inputs.executed_tools = data.tools.iter().map(|t| t.name.clone()).collect();
+    }
+    coverage_inputs.report_generated = true;
+    let coverage = crate::knowledge::coverage(&data.findings, &coverage_inputs);
+    for gap in coverage.gaps.iter().take(8) {
+        limitations.push(format!("Coverage gap: {gap}"));
+    }
+    let mut knowledge_notes: Vec<String> = vec![
+        "CWE/CVE mapping and prioritization are deterministic Rust tables/scoring (Wave D); the model did not rank findings. No live CVE fetch was performed.".to_string(),
+    ];
+    if let Some(note) = &coverage_inputs.trivy_freshness {
+        knowledge_notes.push(format!("Trivy DB freshness: {note}"));
+    }
+    if data
+        .findings
+        .iter()
+        .any(|f| !crate::knowledge::map_finding(f).cve_ids.is_empty())
+        && coverage_inputs.trivy_freshness.is_none()
+    {
+        knowledge_notes.push(
+            "CVE findings present but trivy DB freshness was not probed for this report; run `rustysec tools doctor` for DB age.".to_string(),
+        );
+    }
 
     // Timeline: sessions, tasks, finding first-seen (titles/outcomes only).
     let mut timeline: Vec<TimelineEntry> = Vec::new();
@@ -857,6 +926,9 @@ pub fn assemble(data: ReportData, opts: &ReportOptions) -> Report {
         narrative: None,
         truncated,
         total_matching,
+        prioritization,
+        coverage,
+        knowledge_notes,
     };
     report.report_id = report_id(&report);
     report

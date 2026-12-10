@@ -125,6 +125,7 @@ fn fixture_app() -> App {
             completeness_warnings: vec![],
             redaction_gate: None,
         },
+        ..Default::default()
     };
     App::new(
         Header {
