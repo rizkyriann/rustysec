@@ -52,6 +52,18 @@ These are mock-measured context/call numbers under the script assumptions below.
 | httpx_probe | 1000 | 28668 | 1076 | 1200 | true |
 | nuclei_scan | 100 | 3440 | 1465 | 1500 | true |
 
+## Phase 6 resume/memory scenario (mock)
+
+Follow-up task after a long prior session (plan §12): cold start vs naive full-history resend vs Phase 6 resume+memory. Targets to evaluate, not claims: resume input ≤ cold at equal rubric; resume ≥40% below naive on long sessions.
+
+| Config | Input est. tokens | API calls | Notes |
+|---|---:|---:|---|
+| cold | 4387 | 3 | no persistence: 2 re-derivation tool steps + final (script assumption) |
+| naive-history | 3850 | 1 | full-history resend with baseline assembly |
+| resume+memory | 1602 | 1 | WM snapshot + last summaries + findings counts + 2 memory items, capped |
+
+Resume vs cold: input -63.5%, calls 3 -> 1. Resume vs naive-history: input -58.4% (target ≥40% below: met in mock). Mock only; live hypothesis unproven.
+
 ## Script assumptions
 
 - Each scripted step is one LLM call proposing one tool; the final answer is one call.
@@ -65,4 +77,5 @@ These are mock-measured context/call numbers under the script assumptions below.
 - B3 fourth step is fs_hash instead of git history: the committed fixture is not a git repository and the harness does not spawn git.
 - Mock numbers measure context size and scripted call count only; live provider numbers require the gated live procedure.
 - Phase 5 scanner envelopes measured over generated fixture records (1000 hosts, 100 findings); raw baseline is unfiltered JSONL size, mock only.
+- Phase 6 resume scenario: cold-start call count (3) is a script assumption (2 re-derivation steps + final); naive/resume are 1 call each. Input figures are assembled-message estimates, mock only.
 

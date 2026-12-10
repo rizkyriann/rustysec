@@ -1,8 +1,10 @@
 # RustySec Phase 6 Implementation Plan — Memory, Storage, and Session Management
 
-Status: **plan only — not approved, not built.** Rizky: "Rencanakan
-Phase 6, jangan build dulu" (2026-12-10). Building starts only after
-separate approval of this plan and its §3 defaults.
+Status: **approved and built** (Rizky approved the plan and defaults
+D6-1…D6-18 after the plan-only phase; storage Step 6.1 commit
+`c37c6f7`, CLI/agent/context Steps 6.2–6.8 after). Deviations and
+mock measurements: `docs/decisions/0008-phase-6-decisions.md`.
+Live verification pending a fresh key (`docs/live-smoke-phase-6.md`).
 
 Sources: PRD §6 (non-goals), §7.5 (FR-CTX-1…5), §7.7 (FR-SEC-4/5),
 §10.4–10.5 (modes/autonomy, multi-agent readiness), §11 (token
@@ -1160,7 +1162,6 @@ memory mem_01J… stored (trust=operator, project=lab) · redaction: clean
 
 ## Approval
 
-Plan only. Building Phase 6 starts only after Rizky approves this
-plan and defaults D6-1…D6-18 (§3), per his standing pattern:
-plan first, build after separate approval. No code was written for
-this plan; the only repository change is this document.
+Approved by Rizky (plan + defaults D6-1…D6-18) and built; see
+decision record 0008 for deviations (agent-proposed memory approval
+UX deferred, project-mismatch warn+audit) and mock measurements.

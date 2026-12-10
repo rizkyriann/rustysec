@@ -6,7 +6,7 @@ deterministic Rust code does everything it can locally, and the LLM is invoked
 only for judgment, with compact structured context. See
 [`docs/PRD.md`](docs/PRD.md) for the full product requirements.
 
-> **Status: Phase 5 (External Tool Integrations) implemented.**
+> **Status: Phase 6 (Memory, Storage, Session Management) implemented.**
 > Budgets are enforced (soft warnings, hard stops, exit 4), context is
 > assembled under a token cap with deterministic compression, tool
 > output is filtered per tool with evidence-slice retrieval, a
@@ -21,9 +21,13 @@ only for judgment, with compact structured context. See
 > On top of Phase 4 budgets/cache, Phase 3 instruction/skill loading,
 > and the Phase 2 bounded agent loop. Five external adapters
 > (gitleaks, semgrep, subfinder, httpx, nuclei) run user-installed
-> binaries through the policy gate; `scan` is real, `session` remains
-> a Phase 6 stub. Live scanner verification is pending installed
-> tools + a fresh key (docs/live-smoke-phase-5.md).
+> binaries through the policy gate; `scan` is real. Phase 6 makes
+> sessions listable/resumable/exportable/deletable, findings durable
+> and deduplicated, long-term memory explicit and deletable, and
+> storage operable (`data` commands, audit hash chain) — see
+> `docs/storage.md` and `docs/decisions/0008-phase-6-decisions.md`.
+> Live verification is pending a fresh key
+> (docs/live-smoke-phase-6.md); mock numbers are not a live claim.
 
 ## Build
 
@@ -280,6 +284,42 @@ Scope is enforcement, not legal permission — only scan targets you
 are authorized to test. DNS-rebinding residual risk is documented in
 docs/decisions/0006-phase-5-decisions.md.
 
+## Phase 6: sessions, findings, memory, data
+
+```sh
+rustysec chat "audit this repo"            # session persisted (summary transcript)
+rustysec session list                      # id, title, mode, tasks, findings, tokens
+rustysec session show sess_...             # tasks, working memory, findings, usage
+rustysec session resume sess_... "follow up"   # scope re-validated; approvals never carry
+rustysec --scope scope.toml scan example.com --session sess_...  # hash must match
+rustysec session export sess_... --out bundle.json   # session-bundle/v1 (target data!)
+rustysec session import bundle.json        # new id, provenance imported
+rustysec session delete sess_... --yes     # findings kept unless --with-findings
+rustysec findings list --status unverified
+rustysec findings status find_... validated --evidence ev_...
+rustysec findings export --format md       # unverified explicitly marked
+rustysec memory add --kind false-positive-note "generic-api-key in config.txt is synthetic"
+rustysec memory list / forget mem_... --yes
+rustysec data status / check / prune [--apply] / backup / restore / audit-verify / cache list
+```
+
+Transcript persistence is summary-by-default (redacted, capped
+prompt/answer + working-memory snapshot; `--store-transcript` for
+full redacted text, `--no-transcript` for metadata only; mode
+disclosed in the status line). Resume rehydrates working memory,
+last task summaries, and findings counts under a token cap instead
+of resending history; an exhausted session budget refuses resume
+(exit 4, zero provider calls) until explicitly raised. Tool
+findings are upserted into the durable store before reaching the
+model, so envelope IDs are stable across runs (`seen x2`).
+Long-term memory is explicit-write only, provenance-labeled, and
+injected as a low-priority droppable segment — it can never widen
+scope, create approvals, or raise budgets. All list/show/export
+commands work offline without an API key; destructive commands
+confirm or fail closed. See `docs/storage.md` for the full
+stored-data inventory, retention, deletion, backup, audit-chain
+honest scope, and the deferred encryption-at-rest evaluation.
+
 ## Usage
 
 ```sh
@@ -295,16 +335,17 @@ Usage data lives in embedded SQLite (rusqlite, bundled) at
 call that produced usage data leaves one record conforming to
 [`schemas/usage-record.schema.json`](schemas/usage-record.schema.json);
 provider-reported counts are preferred, local estimates are flagged
-`estimated`. Offline commands (`config`, `usage`, `--help`, stubs) need no
+`estimated`. Offline commands (`config`, `usage`, `session`/`findings`/`memory`/`data` list/show/export, `--help`) need no
 network and no API key.
 
 ## Exit codes
 
-`0` success · `1` general error · `2` usage/config error (including
-stubs) · `3` policy/scope block · `4` budget/context hard stop ·
+`0` success · `1` general error · `2` usage/config/not-found error ·
+`3` policy/scope block (incl. resume scope mismatch) · `4`
+budget/context hard stop (incl. exhausted resumed session) ·
 `5` provider error · `6` tool/no-progress/limit · `130` user interrupt.
 
-## Workspace layout (Phase 5)
+## Workspace layout (Phase 6)
 
 ```text
 crates/
@@ -328,6 +369,8 @@ docs/phase-2-plan.md   Phase 2 implementation plan
 docs/phase-3-plan.md   Phase 3 implementation plan
 docs/phase-4-plan.md   Phase 4 implementation plan
 docs/phase-5-plan.md   Phase 5 implementation plan
+docs/phase-6-plan.md   Phase 6 implementation plan
+docs/storage.md        stored-data inventory, retention, deletion, backup
 benchmarks/fixtures/   benchmark fixture repo/skills/instructions (fictional)
 docs/skills-compatibility.md  compatibility report guide
 docs/decisions/        decision records
@@ -335,6 +378,7 @@ docs/benchmark/        phase measurements
 docs/live-smoke-phase-3.md  live smoke procedure Phase 2+3 (fresh key via env)
 docs/live-smoke-phase-4.md  live smoke procedure Phase 2+3+4 (fresh key via env)
 docs/live-smoke-phase-5.md  live verification Phase 5 (lab fixture + fresh key)
+docs/live-smoke-phase-6.md  live verification Phase 6 (resume/findings/memory, fresh key)
 ```
 
 Dependency direction: `cli → agent → (token, context, skills, tools,

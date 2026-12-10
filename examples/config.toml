@@ -202,15 +202,36 @@ active_ttl_hours = 2 # active probe results
 analysis_ttl_hours = 168 # reusable analysis keyed by evidence hash + skill/model version
 
 # ---------------------------------------------------------------------------
-# Storage (PRD §17). SQLite + filesystem under XDG-style directories;
+# Storage (PRD §17, Phase 6). SQLite (WAL) + filesystem under XDG-style directories;
+# see docs/storage.md for what is stored, retention, deletion, and backup.
 # config under ~/.config/rustysec/, data under ~/.local/share/rustysec/.
 # Directories are created with restrictive permissions where supported.
 # ---------------------------------------------------------------------------
 [storage]
 # data_dir = "~/.local/share/rustysec" # default shown; uncomment to override
-evidence_retention_days = 90
-audit_retention_days = 365
-session_retention_days = 0 # 0 = keep until user deletes
+evidence_retention_days = 90 # enforced by `data prune` (dry-run default)
+audit_retention_days = 365 # enforced; audit chain re-anchored on prune
+session_retention_days = 0 # 0 = keep forever; else idle/archived only
+transcript_mode = "summary" # summary | full | off (Phase 6, D6-2): summary =
+# redacted capped prompt/answer + working memory; full = redacted full text
+# (opt-in); off = metadata + working memory only. Per-run flags:
+# --store-transcript / --no-transcript. Unredacted text is never stored.
+warn_db_mb = 1024 # soft size warnings in `data status` (never truncated)
+warn_evidence_mb = 4096
+
+# ---------------------------------------------------------------------------
+# Long-term memory (Phase 6, FR-CTX-4). Explicit operator writes only
+# (`memory add`, REPL /remember); tool/model output never writes memory.
+# Retrieval is deterministic keyword scoring (no embeddings), injected as a
+# low-priority labeled segment under these caps; below the relevance
+# threshold nothing is injected. Memory is advisory data, never policy,
+# scope, approval, or budget authority.
+# ---------------------------------------------------------------------------
+[memory]
+enabled = true
+max_injected_items = 8
+max_injected_tokens = 600
+min_relevance_score = 0.35
 
 # ---------------------------------------------------------------------------
 # Security controls (PRD §18). These defaults are conservative. Note:
