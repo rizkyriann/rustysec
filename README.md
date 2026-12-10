@@ -6,11 +6,13 @@ deterministic Rust code does everything it can locally, and the LLM is invoked
 only for judgment, with compact structured context. See
 [`docs/PRD.md`](docs/PRD.md) for the full product requirements.
 
-> **Status: Phase 9 TUI part 1 implemented** (read-only screens,
-> approval modal state machine; live agent wiring is part 2) on top
-> of Phase 8 reporting. `rustysec tui` browses dashboard/usage,
-> sessions, findings, tools doctor, scope, and report preview with
-> zero tokens — see `docs/tui.md`.
+> **Status: Phase 9 TUI implemented** (live agent screen, approval
+> bridge, session/finding/report actions) on top of Phase 8
+> reporting. `rustysec tui` browses dashboard/usage, sessions,
+> findings, tools doctor, scope, and report preview with zero
+> tokens; the Agent screen runs the same budgeted loop as `chat`
+> — see `docs/tui.md`. Live-LLM/SSH/tmux verification pending a
+> fresh key (`docs/live-smoke-phase-9.md`).
 > Phase 7 skill authoring is skipped by the project owner (own skills;
 > engine from Phase 3). Deterministic offline reports (`rustysec report`)
 > render the findings store with zero LLM calls; narrative is opt-in
@@ -352,21 +354,23 @@ evidence IDs, and is rejected whole if it invents IDs, assets,
 severities, or CVSS numbers. See `docs/reporting.md` and
 `docs/examples/`.
 
-## Phase 9: terminal UI (part 1)
+## Phase 9: terminal UI
 
 ```sh
 rustysec tui                                  # TTY required; global flags apply
 rustysec --mode audit --scope scope.toml tui
 ```
 
-Dashboard/Usage, Sessions, Findings, Tools doctor, Scope viewer +
-matcher test, and Report preview over the same core APIs as the
-CLI; browsing spends zero tokens. The Agent screen is a
-prompt/scrollback placeholder in part 1 (no provider call on
-submit, labeled in-screen); live agent wiring, the approval
-bridge, and actions land in part 2. Approval modal rules (default
-Deny, 300 ms arming, Enter/Space/paste/mouse never approve, fixed
-keys) are implemented and tested. See `docs/tui.md`.
+Dashboard/Usage, live Agent (chat + guided scan/audit forms,
+streaming deltas, envelope cards, budget gauges, cancellation),
+Sessions (resume/rename/archive/delete/export), Findings
+(status/export), Tools doctor, Scope viewer + matcher test, and
+Report preview/export — all over the same core APIs as the CLI;
+browsing spends zero tokens and the provider is constructed only
+on submit. Approval modal rules (default Deny, 300 ms arming,
+Enter/Space/paste/mouse never approve, fixed keys, `v` full args)
+are implemented and tested end-to-end through the real policy
+gate. See `docs/tui.md`.
 
 ## Usage
 
@@ -393,7 +397,7 @@ network and no API key.
 budget/context hard stop (incl. exhausted resumed session) ·
 `5` provider error · `6` tool/no-progress/limit · `130` user interrupt.
 
-## Workspace layout (Phase 9 part 1)
+## Workspace layout (Phase 9)
 
 ```text
 crates/
@@ -435,13 +439,16 @@ docs/live-smoke-phase-4.md  live smoke procedure Phase 2+3+4 (fresh key via env)
 docs/live-smoke-phase-5.md  live verification Phase 5 (lab fixture + fresh key)
 docs/live-smoke-phase-6.md  live verification Phase 6 (resume/findings/memory, fresh key)
 docs/live-smoke-phase-8.md  live verification Phase 8 narrative (fresh key)
+docs/live-smoke-phase-9.md  live verification Phase 9 TUI (PTY smoke + manual checklist)
 ```
 
 Dependency direction: `cli → agent → (token, context, skills, tools,
 providers, storage) → core` and `cli → report → (core, storage, token)`;
 the policy gate never depends on provider code and receives no skill
 input. The TUI (`cli → tui → (core, storage, tools, report)`) is
-presentation/input state only, behind the default-on `tui` feature. Skills are the project owner's
+presentation/input state only, behind the default-on `tui` feature;
+the CLI owns the live backend (agent tasks + actions) behind the
+TUI's `Backend` seam. Skills are the project owner's
 own; the engine loads them — no skill content is authored in this repo
 (benchmark fixture skills are test data under `benchmarks/fixtures/`).
 

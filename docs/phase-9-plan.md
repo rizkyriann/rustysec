@@ -1,10 +1,9 @@
 # RustySec Phase 9 Implementation Plan — TUI
 
-Status: **approved and building.** Rizky approved the plan
+Status: **implemented (parts 1+2).** Rizky approved the plan
 defaults D9-1…D9-16 and build ("oke gas build", 2026-12-10).
-Part 1 (crate, entry, state machine, read-only screens, approval
-modal state machine) is implemented; part 2 (live agent wiring,
-approval bridge, actions) remains. See
+Live-LLM/SSH/tmux verification pending a fresh key / real
+terminal (`docs/live-smoke-phase-9.md`). See
 `docs/decisions/0010-phase-9-decisions.md` and `docs/tui.md`.
 
 Sources: PRD §6 (NG-5: CLI first, TUI later), §7.8 (FR-CLI-4),

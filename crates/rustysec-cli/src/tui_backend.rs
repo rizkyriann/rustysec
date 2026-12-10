@@ -182,6 +182,7 @@ impl Backend for CliBackend {
         let gate_cancel = self.gate_cancel.clone();
         let running = self.running.clone();
         std::thread::spawn(move || {
+            crate::SUPPRESS_STDERR_NOTICES.with(|q| q.set(true));
             let result = run_submit(
                 &cli,
                 &state,
@@ -207,9 +208,11 @@ impl Backend for CliBackend {
     }
 
     fn action(&mut self, action: ActionRequest) -> Result<ActionOutcome, String> {
+        crate::SUPPRESS_STDERR_NOTICES.with(|q| q.set(true));
         phase6_cli::WRITE_OUT_QUIET.with(|q| q.set(true));
         let result = self.action_inner(action);
         phase6_cli::WRITE_OUT_QUIET.with(|q| q.set(false));
+        crate::SUPPRESS_STDERR_NOTICES.with(|q| q.set(false));
         result
     }
 

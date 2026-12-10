@@ -553,5 +553,6 @@ fn frame_render_200x60_within_budget() {
         let _ = render_to_string(&app, 200, 60);
     }
     let avg = started.elapsed() / frames;
+    eprintln!("avg frame render 200x60: {avg:?}");
     assert!(avg < Duration::from_millis(16), "avg frame render {avg:?}");
 }

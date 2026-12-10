@@ -1,11 +1,11 @@
-# Decision 0010 — Phase 9 TUI part 1 (defaults approved, deviations)
+# Decision 0010 — Phase 9 TUI (defaults approved, deviations; parts 1+2)
 
 Date: 2026-12-10. Rizky approved the Phase 9 plan defaults
-D9-1…D9-16 and build ("oke gas build"). This record covers
-**part 1 of 2**: crate + entry + state machine + read-only
-screens + approval modal state machine. Part 2 (live agent
-wiring, approval bridge, actions, hardening/docs/live-smoke)
-remains; Phase 9 is not done until it lands.
+D9-1…D9-16 and build ("oke gas build"). Part 1 (crate + entry +
+state machine + read-only screens + approval modal state machine)
+and part 2 (live agent wiring, approval bridge, actions,
+hardening/docs/live-smoke) are both implemented; Phase 9 TUI is
+complete pending live-LLM/SSH/tmux verification (see end).
 
 ## As built (part 1)
 
@@ -160,3 +160,114 @@ workspace stays at 1.85. No other new direct dependencies
   `docs/live-smoke-phase-9.md`, RSS/idle-CPU measurement, usage
   parity mock test vs CLI. Live verification needs a fresh key
   via env, lab-only targets; the exposed Groq key is not reused.
+
+## Part 2 as built (2026-12-10, completes Phase 9)
+
+- **Backend seam**: `rustysec-tui` defines `Backend`/`SubmitRequest`/
+  `ActionRequest`/`AgentUiEvent`; `rustysec-cli` implements it
+  (`tui_backend.rs`) over the exact CLI machinery. `chat_command`
+  was split into `prepare_chat` + dispatch + `finish_chat_session`
+  (shared by chat/scan/audit/TUI); guided scan/audit plan builders
+  extracted and shared with the TUI forms. Dependency direction
+  unchanged (`cli → tui → (core, storage, tools, report)`); the
+  TUI crate still has no provider/agent dependency and no policy
+  logic. Provider construction happens only inside submit.
+- **Agent live screen**: chat submit, guided scan form (target +
+  subfinder/httpx/nuclei toggles, none = default pipeline), guided
+  audit form (path + gitleaks/semgrep toggles), resume-into-agent.
+  One backend thread per task holds the `ChatContext` (session/
+  history/gate persist across submits like the REPL; profile switch
+  chat/scan/audit re-prepares resuming the same session).
+  `AgentEvent` → bounded (256) `EventBridge`: deltas coalesce
+  (pending buffer + UI drain/coalesce), tool/usage/budget/
+  termination never drop. Envelope cards, classification/routing
+  line, context line, live budget gauges, termination summary.
+  Cancellation: new agent `CancelToken` (Notify + flag; gate cancel
+  flag tripped for tool subprocesses; guided pins checked between
+  steps); first Esc/Ctrl-C cancels, second exits (D9-16). Plain
+  chat (tool_calling off) streams/cancels through the same hooks.
+  Stderr notices/logging suppressed on the backend thread so the
+  alternate screen is never corrupted.
+- **Approval bridge**: `TuiApprovalHandler` (oneshot-style reply
+  channel, channel-close deny, `approval_timeout_secs` timeout deny
+  + modal close via control channel, `session_offered =
+  !never_preapprovable`, budget-remaining fed from usage events).
+  Queue serialization in App; `v` full-args view with scroll.
+  Safety tests drive the **real policy gate** + fake network-active
+  tool through App+bridge: type-ahead/Enter/paste cannot approve,
+  approve-once executes, Esc-deny blocks, audit event sequence
+  identical to a direct CLI-equivalent handler.
+- **Actions**: session resume (offline pre-checks + full validation
+  on submit; approvals never carry; local-only when scope not
+  re-supplied), rename, archive/unarchive, delete (confirm modal,
+  findings kept), export bundle; finding status (storage rules
+  surfaced verbatim) + export; report export via Phase 8
+  gather/render/redaction-gate/atomic-0600/audit path (overwrite
+  refused, no narrative/template/mark-reported — CLI-only).
+  Phase 6/8 helpers extracted and shared with CLI arms; audit
+  events identical. Actions blocked while a task runs. Parity
+  table in `docs/tui.md`.
+- **Usage parity**: mock-provider test runs the same scripted task
+  via CLI `chat` and via the TUI backend; recorded usage rows
+  (calls/input/output) identical. Submit without API key is a
+  clean scrollback error with zero usage rows.
+
+## Measurements (D9-13 final; this VM, release, `-j 2`)
+
+| Metric | Budget | Actual |
+|---|---|---|
+| Binary TUI on | ≤ Phase 8 + 2.5 MiB | 15,791,096 B (15.06 MiB); Phase 8 baseline 14,929,656 B → **+0.82 MiB** |
+| Binary TUI off | 0 growth (plan) | 14,971,256 B (**+41,600 B** vs baseline; see deviation 2) |
+| Idle RSS (dashboard) | ≤ 25 MiB | **8.8 MiB** (8,976 KiB, unchanged after 60 s) |
+| Idle CPU | ~0 | **0.000 s over 60 s** observation (PTY, dashboard open) |
+| First frame | ≤ 100 ms | **<1 ms** (0 ms at ms resolution, empty DB, PTY 80×24) |
+| Frame render 200×60 | ≤ 16 ms | **1.27 ms avg** (TestBackend, release, 50 frames, 500-line scrollback) |
+| Tests | baseline 240 | **254 workspace tests** (+14 part 2) |
+| cargo audit | clean | 300 deps, 1,640 advisories, zero vulnerabilities |
+
+PTY smoke (`scripts/live-smoke-phase-9.sh`, release, 80×24):
+no-TTY exit 2 with CLI pointer; dashboard renders, `3`/`2`
+navigate, submit without key shows clean error, Esc+`q` quits
+exit 0, terminal restored. Gates: fmt clean; clippy workspace
+all-targets `-D warnings` clean with `tui` feature on and CLI
+feature off; release builds both configs.
+
+## Deviations / interpretations (part 2)
+
+7. **Backend in CLI, not agent dep in TUI**: plan §5.2 allowed
+   `tui → agent`; part 1's narrower direction was kept and the
+   live wiring lives behind a `Backend` trait implemented by the
+   CLI. Stronger no-TUI-only-logic guarantee; same parity.
+8. **Event channel**: bounded std channel + forwarding threads
+   instead of crossterm `EventStream`/Tokio mpsc for agent events
+   (input reader unchanged from part 1). Behavior identical:
+   no polling, redraw on change, delta coalescing, non-delta
+   events never drop.
+9. **Resume prepares on submit**: `R` runs offline pre-checks and
+   lands on Agent; provider construction + full resume validation
+   happen on first prompt (browsing/resume stay zero-token and
+   provider-free). Scope-hash mismatch is caught at `R` when a
+   scope file was supplied, and again at submit regardless.
+10. **Report export subset**: deterministic export only; narrative,
+    template, `--force`, `--mark-reported`, and redaction-warning
+    override stay CLI-only (documented in `docs/tui.md`).
+11. **Finding export format**: JSON from TUI (`x`); Markdown export
+    remains CLI (`findings export --format md`).
+12. **Session delete from TUI keeps findings** (`--with-findings`
+    stays CLI-only, like other destructive widening).
+13. **Feature-off growth** is +41,600 B total vs Phase 8 (not 0):
+    `[tui]` config model, subcommand stub, agent `CancelToken`,
+    and CLI hooks are always compiled so behavior/help are
+    identical; no ratatui/crossterm/backend code is in the
+    feature-off build (clippy-verified, warnings clean).
+
+## Remaining live verification (honest status)
+
+- Live LLM through the TUI (chat/guided/approval modal with real
+  provider): **pending a fresh key via env**; the exposed Phase 1
+  Groq key was not reused. Mock parity + real-gate safety tests
+  cover the wiring offline.
+- SSH/tmux/real-terminal manual checklist in
+  `docs/live-smoke-phase-9.md`: pending a real terminal session;
+  PTY smoke covers launch/navigate/submit-without-key/quit/restore.
+- PRD token hypothesis unchanged: still unproven live.

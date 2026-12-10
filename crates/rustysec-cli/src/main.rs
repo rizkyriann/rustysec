@@ -482,9 +482,21 @@ fn overrides(cli: &Cli) -> Overrides {
     }
 }
 
+thread_local! {
+    /// Phase 9: while the TUI owns the terminal, stderr notices
+    /// would corrupt the alternate screen; the backend sets this
+    /// on its thread and surfaces errors in scrollback instead.
+    pub(crate) static SUPPRESS_STDERR_NOTICES: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn stderr_notices_suppressed() -> bool {
+    SUPPRESS_STDERR_NOTICES.with(|q| q.get())
+}
+
 pub(crate) fn load_config(cli: &Cli) -> CliResult<Loaded> {
     let loaded = load(&overrides(cli)).map_err(|e| CliError::new(2, e))?;
-    if !cli.quiet {
+    if !cli.quiet && !stderr_notices_suppressed() {
         for w in &loaded.warnings {
             eprintln!("rustysec: {w}");
         }
@@ -501,11 +513,13 @@ pub(crate) fn require_valid(loaded: &Loaded) -> CliResult<()> {
             "{v} contains a secret value in a config file; remove it and use the environment variable named by provider.api_key_env"
         ));
     }
-    for w in &warnings {
-        eprintln!("rustysec: warning: {w}");
-    }
-    for k in &loaded.unknown_keys {
-        eprintln!("rustysec: warning: unknown config key: {k}");
+    if !stderr_notices_suppressed() {
+        for w in &warnings {
+            eprintln!("rustysec: warning: {w}");
+        }
+        for k in &loaded.unknown_keys {
+            eprintln!("rustysec: warning: unknown config key: {k}");
+        }
     }
     if all_errors.is_empty() {
         Ok(())
@@ -527,6 +541,16 @@ fn init_logging(cli: &Cli, loaded: &Loaded) {
     };
     let filter = tracing_subscriber::EnvFilter::try_new(level)
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    if stderr_notices_suppressed() {
+        // TUI owns the terminal; logs must not corrupt the
+        // alternate screen (plan §9.3).
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::sink)
+            .with_ansi(false)
+            .try_init();
+        return;
+    }
     let builder = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
