@@ -1317,25 +1317,21 @@ pub fn findings_command(cli: &Cli, action: &FindingsAction) -> CliResult<u8> {
             println!("deleted finding {}", deleted.id);
             Ok(0)
         }
-        FindingsAction::Cvss { id, vector } => {
-            return crate::phase8_cli::findings_cvss(cli, id, vector);
-        }
+        FindingsAction::Cvss { id, vector } => crate::phase8_cli::findings_cvss(cli, id, vector),
         FindingsAction::Cite {
             id,
             url,
             title,
             cve,
             affected,
-        } => {
-            return crate::phase8_cli::findings_cite(
-                cli,
-                id,
-                url,
-                title.as_deref(),
-                cve.as_deref(),
-                affected.as_deref(),
-            );
-        }
+        } => crate::phase8_cli::findings_cite(
+            cli,
+            id,
+            url,
+            title.as_deref(),
+            cve.as_deref(),
+            affected.as_deref(),
+        ),
         FindingsAction::Export {
             format,
             out,

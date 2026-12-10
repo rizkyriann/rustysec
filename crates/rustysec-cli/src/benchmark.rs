@@ -134,6 +134,17 @@ pub struct BenchmarkReport {
     pub scanner_envelopes: Vec<ScannerEnvelope>,
     /// Phase 6 resume/memory scenario (mock, plan §12).
     pub resume_scenario: Vec<ResumeScenario>,
+    /// Phase 8 reporting scenario (mock, plan §12).
+    pub reporting_scenario: Vec<ReportingScenario>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReportingScenario {
+    pub config: String,
+    pub input_est_tokens: u64,
+    pub api_calls: u64,
+    pub grounding: String,
+    pub notes: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1049,6 +1060,85 @@ fn resume_scenario(fixtures: &Fixtures) -> Result<Vec<ResumeScenario>, String> {
     ])
 }
 
+/// Phase 8 reporting scenario (mock, plan §12): deterministic report
+/// costs 0 calls by construction; narrative cost is the compact
+/// projection size; adversarial narrative must be rejected.
+fn reporting_scenario() -> Vec<ReportingScenario> {
+    use rustysec_report::model::{Narrative, ReportData, ReportOptions, assemble};
+    use rustysec_report::narrative::{
+        estimate_projection_tokens, executive_projection, polish_projection, validate_narrative,
+    };
+    use rustysec_storage::FindingRow;
+    let findings: Vec<FindingRow> = (0..50)
+        .map(|i| FindingRow {
+            id: format!("find_BENCH{i}"),
+            fingerprint: format!("fp{i}"),
+            fingerprint_version: "v1".into(),
+            project_id: None,
+            source_class: "nuclei".into(),
+            rule_id: Some("tpl".into()),
+            title: format!("Fixture finding {i}"),
+            severity: "medium".into(),
+            confidence: "high".into(),
+            status: "validated".into(),
+            asset: format!("https://host{i}.example.com"),
+            cvss_vector: None,
+            cvss_score: None,
+            detail_json: "{}".into(),
+            first_seen_at: "2026-12-10T00:00:00Z".into(),
+            last_seen_at: "2026-12-10T00:00:00Z".into(),
+            seen_count: 1,
+            regressed_at: None,
+            created_at: "2026-12-10T00:00:00Z".into(),
+            updated_at: "2026-12-10T00:00:00Z".into(),
+            evidence_ids: vec![format!("ev_BENCH{i}")],
+        })
+        .collect();
+    let report = assemble(
+        ReportData {
+            findings,
+            ..Default::default()
+        },
+        &ReportOptions::default(),
+    );
+    let adversarial = Narrative {
+        executive: Some("Critical finding find_INVENTED compromises everything.".into()),
+        polish: Default::default(),
+        label: "mock".into(),
+    };
+    let rejected = !validate_narrative(&report, &adversarial).is_empty();
+    vec![
+        ReportingScenario {
+            config: "deterministic".into(),
+            input_est_tokens: 0,
+            api_calls: 0,
+            grounding: "by construction".into(),
+            notes: "50 findings rendered offline; zero LLM calls (design fact)".into(),
+        },
+        ReportingScenario {
+            config: "narrative-executive".into(),
+            input_est_tokens: estimate_projection_tokens(&executive_projection(&report)),
+            api_calls: 1,
+            grounding: "validator".into(),
+            notes: "compact projection for 50 findings; target <=1500 est. tokens".into(),
+        },
+        ReportingScenario {
+            config: "narrative-polish".into(),
+            input_est_tokens: estimate_projection_tokens(&polish_projection(&report)),
+            api_calls: 1,
+            grounding: "validator".into(),
+            notes: "batched polish projection for 50 findings".into(),
+        },
+        ReportingScenario {
+            config: "narrative-adversarial".into(),
+            input_est_tokens: 0,
+            api_calls: 1,
+            grounding: if rejected { "rejected" } else { "NOT REJECTED" }.into(),
+            notes: "scripted mock invents a finding; validator must reject".into(),
+        },
+    ]
+}
+
 /// Run the mock benchmark `runs` times; identical numbers every run or
 /// `repeatable` is false (variance in a deterministic mock is a bug).
 pub fn run_mock(runs: usize) -> Result<BenchmarkReport, String> {
@@ -1128,6 +1218,7 @@ pub fn run_mock(runs: usize) -> Result<BenchmarkReport, String> {
         ],
         scanner_envelopes: scanner_envelopes(),
         resume_scenario: resume_scenario(&fixtures)?,
+        reporting_scenario: reporting_scenario(),
     })
 }
 
@@ -1264,6 +1355,17 @@ pub fn render_markdown(report: &BenchmarkReport) -> String {
             }
         ));
     }
+    out.push_str("\n## Phase 8 reporting scenario (mock)\n\n");
+    out.push_str(
+        "| Config | Input est. tokens | API calls | Grounding | Notes |\n|---|---:|---:|---|---|\n",
+    );
+    for r in &report.reporting_scenario {
+        out.push_str(&format!(
+            "| {} | {} | {} | {} | {} |\n",
+            r.config, r.input_est_tokens, r.api_calls, r.grounding, r.notes
+        ));
+    }
+    out.push_str("\nDeterministic reporting is zero-token by construction (design fact, not a benchmark result). Narrative figures are projection-size estimates, mock only.\n");
     out.push_str("\n## Script assumptions\n\n");
     for item in &report.script_assumptions {
         out.push_str(&format!("- {item}\n"));
@@ -1330,6 +1432,10 @@ mod tests {
         assert!(markdown.contains("MOCK-MEASURED"));
         assert!(markdown.contains("Hypothesis evaluation"));
         assert!(markdown.contains("Phase 6 resume/memory scenario"));
+        assert!(markdown.contains("Phase 8 reporting scenario"));
+        assert_eq!(report.reporting_scenario.len(), 4);
+        assert_eq!(report.reporting_scenario[0].api_calls, 0);
+        assert_eq!(report.reporting_scenario[3].grounding, "rejected");
         assert_eq!(report.resume_scenario.len(), 3);
         let resume = report
             .resume_scenario

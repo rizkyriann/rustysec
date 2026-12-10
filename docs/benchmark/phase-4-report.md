@@ -64,6 +64,17 @@ Follow-up task after a long prior session (plan §12): cold start vs naive full-
 
 Resume vs cold: input -63.5%, calls 3 -> 1. Resume vs naive-history: input -58.4% (target ≥40% below: met in mock). Mock only; live hypothesis unproven.
 
+## Phase 8 reporting scenario (mock)
+
+| Config | Input est. tokens | API calls | Grounding | Notes |
+|---|---:|---:|---|---|
+| deterministic | 0 | 0 | by construction | 50 findings rendered offline; zero LLM calls (design fact) |
+| narrative-executive | 2488 | 1 | validator | compact projection for 50 findings; target <=1500 est. tokens |
+| narrative-polish | 4324 | 1 | validator | batched polish projection for 50 findings |
+| narrative-adversarial | 0 | 1 | rejected | scripted mock invents a finding; validator must reject |
+
+Deterministic reporting is zero-token by construction (design fact, not a benchmark result). Narrative figures are projection-size estimates, mock only.
+
 ## Script assumptions
 
 - Each scripted step is one LLM call proposing one tool; the final answer is one call.

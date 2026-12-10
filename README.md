@@ -6,7 +6,11 @@ deterministic Rust code does everything it can locally, and the LLM is invoked
 only for judgment, with compact structured context. See
 [`docs/PRD.md`](docs/PRD.md) for the full product requirements.
 
-> **Status: Phase 6 (Memory, Storage, Session Management) implemented.**
+> **Status: Phase 8 (Reporting and Advanced Workflows) implemented.**
+> Phase 7 skill authoring is skipped by the project owner (own skills;
+> engine from Phase 3). Deterministic offline reports (`rustysec report`)
+> render the findings store with zero LLM calls; narrative is opt-in
+> and grounding-validated — see `docs/reporting.md`.
 > Budgets are enforced (soft warnings, hard stops, exit 4), context is
 > assembled under a token cap with deterministic compression, tool
 > output is filtered per tool with evidence-slice retrieval, a
@@ -85,7 +89,7 @@ defaults. `--config <path>` replaces both files. See
 [`examples/config.toml`](examples/config.toml) for every setting.
 `[agent]`, `[tools]`, `[scope]`, `[skills]`, `[paths]`, `[budgets]`,
 `[context]`, `[cache]`, and `provider.tool_calling` are live;
-`[reporting]` is parsed and validated but inert until Phase 8.
+`[reporting]` sets report defaults (format/type/author/template/narrative tier).
 
 Pricing (`[models.pricing]`, USD per 1M tokens) is user-maintained; leave
 it at `0.0` to track tokens without cost estimates (displayed as
@@ -320,6 +324,29 @@ confirm or fail closed. See `docs/storage.md` for the full
 stored-data inventory, retention, deletion, backup, audit-chain
 honest scope, and the deferred encryption-at-rest evaluation.
 
+## Phase 8: reporting and workflows
+
+```sh
+rustysec report --type audit --out audit.md     # deterministic, offline, zero LLM calls
+rustysec report --type bug-bounty --finding find_... --out submission.md
+rustysec report --type executive --format html --out exec.html  # print-ready (PDF path)
+rustysec report check                           # completeness + redaction gate (CI)
+rustysec report --narrative executive --yes     # opt-in, grounding-validated, diff sidecar
+rustysec findings cvss find_... --vector CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H
+rustysec findings cite find_... --url https://… --cve CVE-2026-0001 --affected "<2.4.50"
+rustysec workflow list
+rustysec workflow run bounty-single --finding find_... --yes
+```
+
+Reports are a typed `report/v1` model rendered to Markdown/JSON/
+HTML/CSV/SARIF. Unverified findings appear only in a marked
+appendix; the redaction gate blocks export if a secret pattern
+survives; every export is audit-logged with a content hash.
+Narrative spends from the reporting budget, must cite finding/
+evidence IDs, and is rejected whole if it invents IDs, assets,
+severities, or CVSS numbers. See `docs/reporting.md` and
+`docs/examples/`.
+
 ## Usage
 
 ```sh
@@ -345,7 +372,7 @@ network and no API key.
 budget/context hard stop (incl. exhausted resumed session) ·
 `5` provider error · `6` tool/no-progress/limit · `130` user interrupt.
 
-## Workspace layout (Phase 6)
+## Workspace layout (Phase 8)
 
 ```text
 crates/
@@ -357,6 +384,7 @@ crates/
   rustysec-tools/      registry, policy gate, scope, fs tools, git templates
   rustysec-skills/     instruction loading, skill discovery/validation/routing
   rustysec-agent/      classification, bounded loop, budget/routing integration
+  rustysec-report/     report/v1 model, renderers, CVSS, narrative grounding
   rustysec-cli/        binary `rustysec`: parsing, REPL, rendering, exit codes
 instructions/          runtime instruction files (loaded every task)
 skills/                skill contract: README + _template only, no catalog
@@ -370,6 +398,9 @@ docs/phase-3-plan.md   Phase 3 implementation plan
 docs/phase-4-plan.md   Phase 4 implementation plan
 docs/phase-5-plan.md   Phase 5 implementation plan
 docs/phase-6-plan.md   Phase 6 implementation plan
+docs/phase-8-plan.md   Phase 8 implementation plan (Phase 7 authoring skipped)
+docs/reporting.md      reporting guide (types, formats, narrative, workflows)
+docs/examples/         example reports from fixture data
 docs/storage.md        stored-data inventory, retention, deletion, backup
 benchmarks/fixtures/   benchmark fixture repo/skills/instructions (fictional)
 docs/skills-compatibility.md  compatibility report guide
@@ -379,12 +410,13 @@ docs/live-smoke-phase-3.md  live smoke procedure Phase 2+3 (fresh key via env)
 docs/live-smoke-phase-4.md  live smoke procedure Phase 2+3+4 (fresh key via env)
 docs/live-smoke-phase-5.md  live verification Phase 5 (lab fixture + fresh key)
 docs/live-smoke-phase-6.md  live verification Phase 6 (resume/findings/memory, fresh key)
+docs/live-smoke-phase-8.md  live verification Phase 8 narrative (fresh key)
 ```
 
 Dependency direction: `cli → agent → (token, context, skills, tools,
-providers, storage) → core`; the policy gate never depends on provider
-code and receives no skill input. Later crates (report, tui) do not
-exist yet and must not be created empty. Skills are the project owner's
+providers, storage) → core` and `cli → report → (core, storage, token)`;
+the policy gate never depends on provider code and receives no skill
+input. The Phase 9 TUI crate does not exist yet. Skills are the project owner's
 own; the engine loads them — no skill content is authored in this repo
 (benchmark fixture skills are test data under `benchmarks/fixtures/`).
 

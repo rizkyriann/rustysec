@@ -322,10 +322,7 @@ fn gather(
                 .map_err(|e| CliError::new(2, e))?;
             (scope.name.clone(), Some(scope.hash.clone()))
         }
-        None => (
-            session.as_ref().and_then(|_| None),
-            session.as_ref().and_then(|s| s.scope_hash.clone()),
-        ),
+        None => (None, session.as_ref().and_then(|s| s.scope_hash.clone())),
     };
 
     let (audit_chain_ok, audit_events) = if args.audit_appendix {

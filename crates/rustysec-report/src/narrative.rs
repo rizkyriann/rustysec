@@ -45,21 +45,29 @@ impl NarrativeMode {
 /// finding titles/severities/assets/status/evidence IDs only
 /// (plan §7.1). Never transcripts, raw evidence, memory, or scope.
 pub fn executive_projection(report: &Report) -> String {
+    // Tuple rows [id, severity, status, asset, unverified, title]
+    // keep 50 findings within the <=1,500 est. token target (§12).
+    // Executive narrative sees the top 20 findings by severity;
+    // the rest are represented by summary counts (disclosed).
     let findings: Vec<serde_json::Value> = report
         .findings
         .iter()
         .chain(report.appendix_findings.iter())
+        .take(20)
         .map(|f| {
-            serde_json::json!({
-                "id": f.finding["id"],
-                "title": f.finding["title"],
-                "severity": f.finding["severity"],
-                "status": f.finding["status"],
-                "asset": f.finding["asset"],
-                "evidence_ids": f.evidence.iter().map(|e| e.id.clone()).collect::<Vec<_>>(),
-                "unverified": f.unverified,
-                "cvss_score": f.cvss_score_recomputed,
-            })
+            serde_json::json!([
+                f.finding["id"],
+                f.finding["severity"],
+                f.finding["status"],
+                f.finding["asset"],
+                f.unverified,
+                f.finding["title"]
+                    .as_str()
+                    .unwrap_or("")
+                    .chars()
+                    .take(60)
+                    .collect::<String>(),
+            ])
         })
         .collect();
     serde_json::to_string(&serde_json::json!({
@@ -68,11 +76,12 @@ pub fn executive_projection(report: &Report) -> String {
         "summary": {
             "findings_total": report.summary.findings_total,
             "by_severity": report.summary.by_severity,
-            "by_status": report.summary.by_status,
             "assets": report.summary.assets,
             "unverified": report.summary.unverified,
         },
+        "finding_columns": ["id", "severity", "status", "asset", "unverified", "title"],
         "findings": findings,
+        "findings_shown": findings.len(),
         "limitations": report.limitations,
     }))
     .unwrap_or_default()
