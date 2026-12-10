@@ -55,8 +55,8 @@ pub fn escape_md(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
-            '\\' | '`' | '*' | '_' | '{' | '}' | '[' | ']' | '(' | ')' | '#' | '+' | '-' | '.'
-            | '!' | '|' | '<' | '>' => {
+            '\\' | '`' | '*' | '_' | '{' | '}' | '[' | ']' | '(' | ')' | '#' | '!' | '|' | '<'
+            | '>' => {
                 out.push('\\');
                 out.push(c);
             }
@@ -276,6 +276,29 @@ fn md_finding(out: &mut String, f: &ReportFinding, report: &Report, executive: b
             // the same way — never active markup from finding text.
             out.push_str(&format!("  - `{}`\n", r.replace('`', "'")));
         }
+    }
+    for c in &f.citations {
+        out.push_str(&format!(
+            "- Citation: `{}`{}{}{} (version match: {})\n",
+            c.url.replace('`', "'"),
+            c.cve
+                .as_ref()
+                .map(|v| format!(" {}", escape_md(v)))
+                .unwrap_or_default(),
+            c.title
+                .as_ref()
+                .map(|v| format!(" — {}", escape_md(v)))
+                .unwrap_or_default(),
+            c.affected
+                .as_ref()
+                .map(|v| format!(" affected {}", escape_md(v)))
+                .unwrap_or_default(),
+            match c.version_match {
+                Some(true) => "yes",
+                Some(false) => "no",
+                None => "not determined",
+            }
+        ));
     }
     if let Some(notes) = f
         .finding

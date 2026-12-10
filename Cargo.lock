@@ -1334,6 +1334,7 @@ dependencies = [
  "rustysec-agent",
  "rustysec-core",
  "rustysec-providers",
+ "rustysec-report",
  "rustysec-skills",
  "rustysec-storage",
  "rustysec-token",

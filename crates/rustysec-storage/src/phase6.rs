@@ -9,8 +9,8 @@
 //! deletion keeps findings/audit/memory per §8.5.
 
 use crate::{
-    AUDIT_GENESIS, AuditEventRow, CacheStats, StorageError, Store, audit_event_hash,
-    ensure_dir_0700, insert_audit_conn, set_0600, sha256_hex,
+    AUDIT_GENESIS, AuditEventRow, CacheStats, StorageError, Store, ToolExecutionRow,
+    audit_event_hash, ensure_dir_0700, insert_audit_conn, set_0600, sha256_hex,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -1865,7 +1865,7 @@ impl Store {
                         WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END DESC,
                        last_seen_at DESC, id DESC LIMIT ?",
         );
-        args.push((filter.limit.unwrap_or(100).clamp(1, 1000) as i64).into());
+        args.push((filter.limit.unwrap_or(100).clamp(1, 100_000) as i64).into());
         sql.push_str(&args.len().to_string());
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(args.iter()), finding_from_row)?;
@@ -2803,6 +2803,163 @@ impl Store {
 
     pub fn cache_clear(&self) -> Result<u64, StorageError> {
         Ok(self.conn.execute("DELETE FROM cache_entries", [])? as u64)
+    }
+
+    // ------------------------------------------------ Phase 8 reporting reads/writes
+
+    /// Tool executions for methodology sections (Phase 8 §6.1).
+    /// Empty session list = all executions.
+    pub fn tool_executions_for_sessions(
+        &self,
+        session_ids: &[String],
+    ) -> Result<Vec<ToolExecutionRow>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, session_id, task_id, agent_id, tool, risk_class,
+                    args_redacted_json, target, scope_verdict, scope_hash,
+                    approval_id, status, error_code, duration_ms, exit_status,
+                    evidence_id, cached, created_at
+             FROM tool_executions ORDER BY created_at, id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(ToolExecutionRow {
+                id: row.get(0)?,
+                session_id: row.get(1)?,
+                task_id: row.get(2)?,
+                agent_id: row.get(3)?,
+                tool: row.get(4)?,
+                risk_class: row.get(5)?,
+                args_redacted_json: row.get(6)?,
+                target: row.get(7)?,
+                scope_verdict: row.get(8)?,
+                scope_hash: row.get(9)?,
+                approval_id: row.get(10)?,
+                status: row.get(11)?,
+                error_code: row.get(12)?,
+                duration_ms: row.get::<_, i64>(13)? as u64,
+                exit_status: row.get(14)?,
+                evidence_id: row.get(15)?,
+                cached: row.get::<_, i64>(16)? != 0,
+                created_at: row.get(17)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let row = r?;
+            if session_ids.is_empty() || session_ids.contains(&row.session_id) {
+                out.push(row);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn audit_event_count(&self) -> Result<u64, StorageError> {
+        Ok(self
+            .conn
+            .query_row("SELECT COUNT(*) FROM audit_events", [], |r| {
+                r.get::<_, i64>(0)
+            })? as u64)
+    }
+
+    pub fn sessions_for_project(&self, project_id: &str) -> Result<Vec<SessionRow>, StorageError> {
+        self.list_sessions(true, Some(project_id), 1000)
+    }
+
+    /// Set CVSS vector+computed score (Phase 8 D8-10; score is
+    /// computed by the report crate, storage just persists).
+    pub fn update_finding_cvss(
+        &self,
+        id_or_prefix: &str,
+        vector: &str,
+        score: f64,
+    ) -> Result<FindingRow, StorageError> {
+        let id = self.resolve_id("findings", id_or_prefix)?;
+        let tx = self.conn.unchecked_transaction()?;
+        let old = self
+            .finding_by_id_conn(&tx, &id)?
+            .ok_or_else(|| StorageError::NotFound(format!("finding {id}")))?;
+        let mut detail: serde_json::Map<String, serde_json::Value> =
+            match serde_json::from_str::<serde_json::Value>(&old.detail_json) {
+                Ok(serde_json::Value::Object(map)) => map,
+                _ => serde_json::Map::new(),
+            };
+        detail.insert(
+            "cvss".into(),
+            serde_json::json!({"vector": vector, "score": score}),
+        );
+        tx.execute(
+            "UPDATE findings SET cvss_vector = ?2, cvss_score = ?3,
+                    detail_json = ?4, updated_at = ?5 WHERE id = ?1",
+            params![
+                id,
+                vector,
+                score,
+                serde_json::Value::Object(detail).to_string(),
+                rustysec_core::now_rfc3339()
+            ],
+        )?;
+        audit(
+            &tx,
+            "finding_cvss_set",
+            serde_json::json!({"finding_id": id, "vector": vector, "score": score}),
+        )?;
+        let row = self
+            .finding_by_id_conn(&tx, &id)?
+            .ok_or_else(|| StorageError::NotFound(format!("finding {id}")))?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    /// Attach an operator citation record (Phase 8 §6.5): appended
+    /// to detail `citations` and the finding/v1 `references` list.
+    pub fn add_finding_citation(
+        &self,
+        id_or_prefix: &str,
+        citation: serde_json::Value,
+    ) -> Result<FindingRow, StorageError> {
+        let id = self.resolve_id("findings", id_or_prefix)?;
+        let tx = self.conn.unchecked_transaction()?;
+        let old = self
+            .finding_by_id_conn(&tx, &id)?
+            .ok_or_else(|| StorageError::NotFound(format!("finding {id}")))?;
+        let mut detail: serde_json::Map<String, serde_json::Value> =
+            match serde_json::from_str::<serde_json::Value>(&old.detail_json) {
+                Ok(serde_json::Value::Object(map)) => map,
+                _ => serde_json::Map::new(),
+            };
+        let mut citations = detail
+            .get("citations")
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
+        citations.push(citation.clone());
+        detail.insert("citations".into(), serde_json::Value::Array(citations));
+        if let Some(url) = citation.get("url").and_then(|v| v.as_str()) {
+            let mut refs = detail
+                .get("references")
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+            if !refs.iter().any(|r| r.as_str() == Some(url)) {
+                refs.push(serde_json::Value::String(url.to_string()));
+            }
+            detail.insert("references".into(), serde_json::Value::Array(refs));
+        }
+        tx.execute(
+            "UPDATE findings SET detail_json = ?2, updated_at = ?3 WHERE id = ?1",
+            params![
+                id,
+                serde_json::Value::Object(detail).to_string(),
+                rustysec_core::now_rfc3339()
+            ],
+        )?;
+        audit(
+            &tx,
+            "finding_citation_added",
+            serde_json::json!({"finding_id": id, "citation": citation}),
+        )?;
+        let row = self
+            .finding_by_id_conn(&tx, &id)?
+            .ok_or_else(|| StorageError::NotFound(format!("finding {id}")))?;
+        tx.commit()?;
+        Ok(row)
     }
 }
 

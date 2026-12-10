@@ -8,6 +8,7 @@
 mod benchmark;
 mod config_load;
 mod phase6_cli;
+mod phase8_cli;
 
 use clap::{Parser, Subcommand};
 use config_load::{Loaded, Overrides, flatten, load};
@@ -98,13 +99,13 @@ pub(crate) struct Cli {
     config: Option<PathBuf>,
     /// Model name override (keeps the selected tier's pricing)
     #[arg(long, global = true)]
-    model: Option<String>,
+    pub(crate) model: Option<String>,
     /// Model tier: cheap|standard|strong
     #[arg(long, global = true)]
-    tier: Option<String>,
+    pub(crate) tier: Option<String>,
     /// Operation mode: learn|lab|bug-bounty|audit
     #[arg(long, global = true)]
-    mode: Option<String>,
+    pub(crate) mode: Option<String>,
     /// Autonomy: manual|assisted|autonomous
     #[arg(long, global = true)]
     autonomy: Option<String>,
@@ -127,7 +128,7 @@ pub(crate) struct Cli {
     no_budget: bool,
     /// Network scope file (allowlist/exclusions TOML)
     #[arg(long, global = true)]
-    scope: Option<PathBuf>,
+    pub(crate) scope: Option<PathBuf>,
     /// Bypass the tool-output cache (read and write) for this run
     #[arg(long = "no-cache", global = true)]
     no_cache: bool,
@@ -321,6 +322,19 @@ enum Command {
     Data {
         #[command(subcommand)]
         action: phase6_cli::DataAction,
+    },
+    /// Deterministic reports from the findings store (offline; narrative opt-in, Phase 8)
+    #[command(args_conflicts_with_subcommands = true)]
+    Report {
+        #[command(flatten)]
+        args: Box<phase8_cli::ReportArgs>,
+        #[command(subcommand)]
+        action: Option<phase8_cli::ReportAction>,
+    },
+    /// Deterministic workflow templates over guided tools + report (Phase 8)
+    Workflow {
+        #[command(subcommand)]
+        action: phase8_cli::WorkflowAction,
     },
 }
 
@@ -568,6 +582,13 @@ fn run(cli: &Cli) -> CliResult<u8> {
         Some(Command::Findings { action }) => phase6_cli::findings_command(cli, action),
         Some(Command::Memory { action }) => phase6_cli::memory_command(cli, action),
         Some(Command::Data { action }) => phase6_cli::data_command(cli, action),
+        Some(Command::Report { args, action }) => match action {
+            Some(phase8_cli::ReportAction::Check { args }) => {
+                phase8_cli::report_command(cli, args, true)
+            }
+            None => phase8_cli::report_command(cli, args, false),
+        },
+        Some(Command::Workflow { action }) => phase8_cli::workflow_command(cli, action),
         Some(Command::Config { action }) => config_command(cli, action),
         Some(Command::Usage { session, since }) => usage_command(cli, session, since),
         Some(Command::Chat {
@@ -1056,7 +1077,12 @@ fn tools_command(cli: &Cli, action: &ToolsAction) -> CliResult<u8> {
 /// deterministic pipeline (pinned steps, or default subfinder ->
 /// httpx -> nuclei over available tools) executes in Rust through
 /// the policy gate, followed by one synthesis LLM call.
-fn scan_command(cli: &Cli, target: &str, tools: &[String], options: &ChatOptions) -> CliResult<u8> {
+pub(crate) fn scan_command(
+    cli: &Cli,
+    target: &str,
+    tools: &[String],
+    options: &ChatOptions,
+) -> CliResult<u8> {
     let loaded = load_config(cli)?;
     require_valid(&loaded)?;
     let cfg = &loaded.config;

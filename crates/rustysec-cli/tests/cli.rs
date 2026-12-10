@@ -1787,3 +1787,234 @@ fn phase6_memory_injection_and_transcript_off() {
     let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(v["items"].as_array().unwrap().len(), 1);
 }
+
+// ---------------------------------------------------------- Phase 8 report --
+
+#[test]
+fn phase8_report_offline_formats_check_and_workflow_list() {
+    let dir = tempfile::tempdir().unwrap();
+    // Seed a finding offline (candidate -> unverified appendix).
+    let out = run(
+        dir.path(),
+        &[
+            "findings",
+            "add",
+            "--title",
+            "Hardcoded secret in config",
+            "--asset",
+            "src/config.rs:10",
+            "--severity",
+            "high",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let list = run(dir.path(), &["--json", "findings", "list"], &[]);
+    let v: serde_json::Value = serde_json::from_str(&stdout(&list)).unwrap();
+    let finding_id = v["findings"][0]["finding"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // CVSS computed by Rust; cite attaches operator record.
+    let out = run(
+        dir.path(),
+        &[
+            "findings",
+            "cvss",
+            &finding_id,
+            "--vector",
+            "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("9.8"), "{}", stdout(&out));
+    let out = run(
+        dir.path(),
+        &[
+            "findings",
+            "cite",
+            &finding_id,
+            "--url",
+            "https://cwe.mitre.org/data/definitions/798.html",
+            "--cve",
+            "CVE-2026-0001",
+            "--affected",
+            "<2.0",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    // Deterministic report to stdout, no API key (AC-15), zero LLM.
+    let out = run(dir.path(), &["report", "--out", "-"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let md = stdout(&out);
+    assert!(md.contains("UNVERIFIED"), "{md}");
+    assert!(md.contains(&finding_id), "{md}");
+    assert!(md.contains("CVE-2026-0001"), "{md}");
+
+    for format in ["json", "html", "csv", "sarif"] {
+        let out = run(
+            dir.path(),
+            &["report", "--format", format, "--out", "-"],
+            &[],
+        );
+        assert_eq!(out.status.code(), Some(0), "{format}: {}", stderr(&out));
+        assert!(!stdout(&out).is_empty());
+    }
+    let out = run(
+        dir.path(),
+        &["report", "--format", "json", "--out", "-"],
+        &[],
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["schema_version"], "report/v1");
+
+    // report check writes nothing, exit 0 with warnings allowed.
+    let out = run(dir.path(), &["report", "check"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("report check OK"), "{}", stdout(&out));
+
+    // File write: atomic, no overwrite without --force.
+    let report_path = dir.path().join("report.md");
+    let rp = report_path.to_string_lossy().to_string();
+    let out = run(dir.path(), &["report", "--out", &rp], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(report_path.exists());
+    let out = run(dir.path(), &["report", "--out", &rp], &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    let out = run(dir.path(), &["report", "--out", &rp, "--force"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    // Audit chain still verifies after report_exported events.
+    let out = run(dir.path(), &["data", "audit-verify"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    // Workflow list + unknown workflow exit 2.
+    let out = run(dir.path(), &["workflow", "list"], &[]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(stdout(&out).contains("recon-report"));
+    let out = run(dir.path(), &["workflow", "run", "nope", "--yes"], &[]);
+    assert_eq!(out.status.code(), Some(2));
+    // bounty-single workflow: review pause + report, offline.
+    let out = run(
+        dir.path(),
+        &[
+            "workflow",
+            "run",
+            "bounty-single",
+            "--finding",
+            &finding_id,
+            "--yes",
+            "--out",
+            "-",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("Bug Bounty"), "{}", stdout(&out));
+}
+
+#[test]
+fn phase8_narrative_mock_grounded_and_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run(
+        dir.path(),
+        &[
+            "findings",
+            "add",
+            "--title",
+            "Hardcoded secret in config",
+            "--asset",
+            "src/config.rs:10",
+            "--severity",
+            "high",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let list = run(dir.path(), &["--json", "findings", "list"], &[]);
+    let v: serde_json::Value = serde_json::from_str(&stdout(&list)).unwrap();
+    let finding_id = v["findings"][0]["finding"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let json_reply = |text: &str| {
+        serde_json::json!({
+            "choices": [{"message": {"content": text}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 200, "completion_tokens": 40}
+        })
+        .to_string()
+    };
+    // Grounded narrative accepted.
+    let (url, _captured) = mock_provider(vec![json_reply(&format!(
+        "One high severity finding {finding_id} requires rotation of the exposed credential."
+    ))]);
+    let cfg = write_mock_config(dir.path(), &url);
+    let out = run(
+        dir.path(),
+        &[
+            "--config",
+            cfg.to_str().unwrap(),
+            "report",
+            "--out",
+            "-",
+            "--narrative",
+            "executive",
+            "--yes",
+        ],
+        &[("RUSTYSEC_API_KEY", "synthetic-key-0000")],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("AI-drafted summary"),
+        "{}",
+        stdout(&out)
+    );
+
+    // Invented finding rejected -> deterministic fallback, exit 0.
+    let (url, _captured) = mock_provider(vec![json_reply(
+        "Critical finding find_INVENTED99 compromises everything.",
+    )]);
+    let cfg = write_mock_config(dir.path(), &url);
+    let out = run(
+        dir.path(),
+        &[
+            "--config",
+            cfg.to_str().unwrap(),
+            "report",
+            "--out",
+            "-",
+            "--narrative",
+            "executive",
+            "--yes",
+        ],
+        &[("RUSTYSEC_API_KEY", "synthetic-key-0000")],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stderr(&out).contains("rejected"), "{}", stderr(&out));
+    assert!(
+        !stdout(&out).contains("find_INVENTED99"),
+        "{}",
+        stdout(&out)
+    );
+
+    // Narrative usage attributed to reporting phase.
+    let usage = run(
+        dir.path(),
+        &["--config", cfg.to_str().unwrap(), "usage", "--json"],
+        &[],
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout(&usage)).unwrap();
+    assert!(
+        v["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["phase"] == "reporting"),
+        "{v}"
+    );
+}

@@ -257,10 +257,15 @@ format = "text" # text | json
 # file = "~/.local/share/rustysec/rustysec.log" # default: stderr only
 
 # ---------------------------------------------------------------------------
-# Reporting (PRD §22 Phase 8; MVP: simple Markdown export, FR-SEC-5).
-# Findings without evidence are exported only as explicitly unverified.
+# Reporting (PRD §22 Phase 8): deterministic offline reports by default;
+# LLM narrative is explicit opt-in (--narrative). Findings without
+# evidence are reported only as explicitly unverified.
 # ---------------------------------------------------------------------------
 [reporting]
-format = "markdown"
-include_unverified = true # exported with explicit unverified marking
-warn_on_redaction_patterns = true # export warns if secret patterns remain (SEC-7)
+format = "markdown" # md | json | html | csv | sarif (PDF deferred, D8-3)
+default_type = "findings" # findings | session | project | bug-bounty | audit | executive
+include_unverified = true # appendix with explicit UNVERIFIED marking
+warn_on_redaction_patterns = true # report export blocks if secret patterns remain (SEC-7/D8-12)
+narrative_tier = "standard" # cheap | standard | strong (narrative opt-in only)
+# author = "Your Name"
+# template_path = "~/my-report-template.md" # placeholder-only operator template

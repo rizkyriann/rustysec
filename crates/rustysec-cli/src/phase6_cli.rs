@@ -154,6 +154,25 @@ pub enum FindingsAction {
         #[arg(long)]
         yes: bool,
     },
+    /// Set CVSS 3.1 vector; Rust computes the score (Phase 8)
+    Cvss {
+        id: String,
+        #[arg(long)]
+        vector: String,
+    },
+    /// Attach an operator citation record (never fetched, Phase 8)
+    Cite {
+        id: String,
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        cve: Option<String>,
+        /// Affected version range, e.g. "<2.4.50"
+        #[arg(long)]
+        affected: Option<String>,
+    },
     /// Export findings (finding-export/v1 JSON or Markdown)
     Export {
         #[arg(long, default_value = "json")]
@@ -1297,6 +1316,25 @@ pub fn findings_command(cli: &Cli, action: &FindingsAction) -> CliResult<u8> {
             let deleted = store.delete_finding(&row.id).map_err(storage_err)?;
             println!("deleted finding {}", deleted.id);
             Ok(0)
+        }
+        FindingsAction::Cvss { id, vector } => {
+            return crate::phase8_cli::findings_cvss(cli, id, vector);
+        }
+        FindingsAction::Cite {
+            id,
+            url,
+            title,
+            cve,
+            affected,
+        } => {
+            return crate::phase8_cli::findings_cite(
+                cli,
+                id,
+                url,
+                title.as_deref(),
+                cve.as_deref(),
+                affected.as_deref(),
+            );
         }
         FindingsAction::Export {
             format,

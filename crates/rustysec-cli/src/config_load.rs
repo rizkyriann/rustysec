@@ -113,6 +113,9 @@ fn known_leaf_paths() -> Vec<String> {
         "tools.nuclei_templates_dir",
         "tools.nuclei_custom_templates_dir",
         "tools.subfinder_provider_config",
+        // Phase 8 reporting defaults (plan §9).
+        "reporting.author",
+        "reporting.template_path",
     ] {
         out.push(extra.to_string());
     }

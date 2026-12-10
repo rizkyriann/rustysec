@@ -19,6 +19,7 @@ rustysec-storage = { path = "../rustysec-storage" }
 rustysec-tools = { path = "../rustysec-tools" }
 rustysec-skills = { path = "../rustysec-skills" }
 rustysec-agent = { path = "../rustysec-agent" }
+rustysec-report = { path = "../rustysec-report" }
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

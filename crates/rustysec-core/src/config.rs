@@ -436,6 +436,13 @@ pub struct Reporting {
     pub format: String,
     pub include_unverified: bool,
     pub warn_on_redaction_patterns: bool,
+    // Phase 8 (plan §9): report defaults; CLI flags win.
+    pub default_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub template_path: Option<String>,
+    pub narrative_tier: String,
 }
 impl Default for Reporting {
     fn default() -> Self {
@@ -443,6 +450,10 @@ impl Default for Reporting {
             format: "markdown".into(),
             include_unverified: true,
             warn_on_redaction_patterns: true,
+            default_type: "findings".into(),
+            author: None,
+            template_path: None,
+            narrative_tier: "standard".into(),
         }
     }
 }

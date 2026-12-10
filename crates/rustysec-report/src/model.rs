@@ -127,6 +127,18 @@ pub struct ReportFinding {
     /// Recomputed CVSS score when a vector exists (vector authoritative).
     pub cvss_score_recomputed: Option<f64>,
     pub unverified: bool,
+    /// Operator citation records (Phase 8 §6.5), rendered verbatim.
+    pub citations: Vec<Citation>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Citation {
+    pub url: String,
+    pub title: Option<String>,
+    pub cve: Option<String>,
+    pub affected: Option<String>,
+    /// Deterministic version match vs asset version; None = not determined.
+    pub version_match: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -516,7 +528,37 @@ fn to_report_finding(
                 "none".to_string(),
             )
         };
+    let detail_raw: serde_json::Value =
+        serde_json::from_str(&row.detail_json).unwrap_or_else(|_| serde_json::json!({}));
+    let asset_version = crate::remediation::asset_version(&row.asset);
+    let citations: Vec<Citation> = detail_raw
+        .get("citations")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|c| {
+                    let url = c.get("url")?.as_str()?.to_string();
+                    let affected = c
+                        .get("affected")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    let version_match = match (&asset_version, &affected) {
+                        (Some(v), Some(range)) => crate::remediation::version_matches(v, range),
+                        _ => None,
+                    };
+                    Some(Citation {
+                        url: redact(&url),
+                        title: c.get("title").and_then(|v| v.as_str()).map(redact),
+                        cve: c.get("cve").and_then(|v| v.as_str()).map(redact),
+                        affected,
+                        version_match,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     ReportFinding {
+        citations,
         finding,
         provenance: Provenance {
             source_class: row.source_class.clone(),
