@@ -115,15 +115,17 @@ fn phase5_tools_and_scan_exit_codes() {
     );
     assert_eq!(out.status.code(), Some(6), "{}", stderr(&out));
     assert!(stderr(&out).contains("httpx_probe"), "{}", stderr(&out));
-    // In-scope scan without key: clean key error after plan print.
+    // In-scope scan without --tool and no scanners installed
+    // (hermetic PATH): deterministic default pipeline has no
+    // available steps -> exit 6 before any key/model check.
     let out = run(
         dir.path(),
         &["--scope", &scope_arg, "scan", "example.com"],
         &[],
     );
-    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert_eq!(out.status.code(), Some(6), "{}", stderr(&out));
     assert!(
-        stderr(&out).contains("RUSTYSEC_API_KEY"),
+        stderr(&out).contains("no scanner tools available"),
         "{}",
         stderr(&out)
     );
@@ -975,11 +977,16 @@ fn instructions_relative_to_config_file_from_foreign_cwd() {
 fn mock_e2e_scan_pipeline_with_fake_httpx() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
-    // Fake httpx: version probe + fixture JSONL, records argv.
+    // Fake httpx: version probe + fixture JSONL; counts real runs so
+    // the repeat scan must be served from cache (decision 0007).
+    let counter = dir.path().join("httpx-runs");
     let fake = dir.path().join("httpx");
     std::fs::write(
         &fake,
-        "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then echo \"httpx version 1.6.0\"; exit 0; fi\necho '{\"url\":\"https://www.example.com\",\"host\":\"www.example.com\",\"status_code\":200,\"title\":\"Example\",\"tech\":[\"nginx\"]}'\n",
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then echo \"httpx version 1.6.0\"; exit 0; fi\necho run >> {}\necho '{{\"url\":\"https://www.example.com\",\"host\":\"www.example.com\",\"status_code\":200,\"title\":\"Example\",\"tech\":[\"nginx\"]}}'\n",
+            counter.display()
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -989,52 +996,93 @@ fn mock_e2e_scan_pipeline_with_fake_httpx() {
         "allowlist=[\"example.com\",\"*.example.com\"]\nexclusions=[\"admin.example.com\"]\n",
     )
     .unwrap();
-    let (url, captured) = mock_provider(vec![
-        sse_tool_call(
-            "call_1",
-            "httpx_probe",
-            "{\"targets\":[\"www.example.com\"]}",
-        ),
-        sse_final("Scan done: www.example.com alive (200, nginx), evidence cited."),
-    ]);
-    let cfg = dir.path().join("config.toml");
-    std::fs::write(
-        &cfg,
-        format!(
-            "[provider]\nbase_url = \"{url}\"\n[models]\ncheap=\"mock-cheap\"\nstandard=\"mock-standard\"\nstrong=\"mock-strong\"\n[agent]\nmode=\"bug-bounty\"\nautonomy=\"assisted\"\n[tools]\nhttpx_path=\"{}\"\n",
-            fake.display()
-        ),
-    )
-    .unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_rustysec"))
-        .args([
-            "--config",
-            cfg.to_str().unwrap(),
-            "--scope",
-            scope.to_str().unwrap(),
-            "scan",
-            "example.com",
-            "--tool",
-            "httpx_probe",
-            "--approve-class",
-            "network-active",
-        ])
-        .env("HOME", dir.path())
-        .env("XDG_CONFIG_HOME", dir.path().join(".config"))
-        .env("XDG_DATA_HOME", dir.path().join(".local/share"))
-        .env("RUSTYSEC_API_KEY", "synthetic-key-0000")
-        .current_dir(dir.path())
-        .output()
+    let run_scan = |url: &str| {
+        let cfg = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg,
+            format!(
+                "[provider]\nbase_url = \"{url}\"\n[models]\ncheap=\"mock-cheap\"\nstandard=\"mock-standard\"\nstrong=\"mock-strong\"\n[agent]\nmode=\"bug-bounty\"\nautonomy=\"assisted\"\n[tools]\nhttpx_path=\"{}\"\n",
+                fake.display()
+            ),
+        )
         .unwrap();
+        Command::new(env!("CARGO_BIN_EXE_rustysec"))
+            .args([
+                "--config",
+                cfg.to_str().unwrap(),
+                "--scope",
+                scope.to_str().unwrap(),
+                "scan",
+                "example.com",
+                "--tool",
+                "httpx_probe",
+                "--approve-class",
+                "network-active",
+            ])
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path().join(".config"))
+            .env("XDG_DATA_HOME", dir.path().join(".local/share"))
+            .env("RUSTYSEC_API_KEY", "synthetic-key-0000")
+            .current_dir(dir.path())
+            .output()
+            .unwrap()
+    };
+    // First scan: deterministic httpx, then exactly one synthesis call.
+    let (url, captured) = mock_provider(vec![sse_final(
+        "Scan done: www.example.com alive (200, nginx), evidence cited.",
+    )]);
+    let out = run_scan(&url);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     assert!(stdout(&out).contains("Scan done"), "{}", stdout(&out));
-    let requests = captured.lock().unwrap().join("\n");
+    let requests = captured.lock().unwrap();
+    assert_eq!(requests.len(), 1, "one synthesis LLM call");
+    let request = &requests[0];
     assert!(
-        requests.contains("httpx_probe"),
-        "tool advertised: {requests}"
+        !request.contains("\"tools\""),
+        "no tools advertised in synthesis: {request}"
     );
     assert!(
-        requests.contains("www.example.com"),
+        request.contains("www.example.com"),
         "envelope reached model"
+    );
+    assert!(request.contains("already enforced by Rust"), "{request}");
+    assert!(
+        !request.contains("scope.toml"),
+        "scope file path must not reach the model"
+    );
+    assert!(
+        !request.contains("instruction:scope-policy"),
+        "scope-policy slimmed from guided synthesis"
+    );
+    drop(requests);
+    // Guided scan context target (live was ~4304 est. tokens).
+    let err = stderr(&out);
+    let est_tokens: u64 = err
+        .split("segments, ~")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("context line missing: {err}"));
+    assert!(est_tokens < 3000, "guided scan context est {est_tokens}");
+    assert_eq!(
+        std::fs::read_to_string(&counter).unwrap().lines().count(),
+        1
+    );
+    // Repeat scan: cache hit + age disclosure, zero re-execution.
+    let (url, captured) = mock_provider(vec![sse_final("Scan done (cached).")]);
+    let out = run_scan(&url);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(captured.lock().unwrap().len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(&counter).unwrap().lines().count(),
+        1,
+        "repeat guided scan must not re-execute httpx"
+    );
+    let err = stderr(&out);
+    assert!(err.contains("cache hits=1"), "cache hit disclosed: {err}");
+    let request = captured.lock().unwrap()[0].clone();
+    assert!(
+        request.contains("cache_age_seconds"),
+        "cache age in envelope: {request}"
     );
 }

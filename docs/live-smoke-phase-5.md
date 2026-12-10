@@ -37,7 +37,10 @@ The script refuses without `RUSTYSEC_API_KEY` (exit 2), builds a
 throwaway planted-secret repo and a localhost scope file, then runs:
 tools doctor, audit with pinned gitleaks+semgrep, scan of the lab
 target with pinned httpx (pre-approved network-active class), a
-repeat scan (cache hit with age expected), and `usage`.
+repeat scan, and `usage`. Guided pins execute deterministically in
+Rust before one synthesis call (decision 0007); the script asserts
+the planted secret never prints and the repeat scan discloses
+`cache hits=1`.
 
 ## Pass criteria
 
@@ -46,7 +49,9 @@ repeat scan (cache hit with age expected), and `usage`.
   appears in transcript, envelope, or logs.
 - Scan completes with a non-empty final answer; only in-scope hosts
   in envelopes; rate flags visible in audit records.
-- Repeat scan discloses cache hit + age.
+- Repeat scan discloses cache hit + age (script-asserted); each
+  guided run makes exactly one synthesis LLM call and the model
+  never sees the scope file path.
 - Record date, tool versions, token totals, envelope sizes, and any
   deviation in `docs/decisions/0006-phase-5-decisions.md`. Only then
   may live numbers sit beside the mock benchmark — labeled live.

@@ -65,6 +65,20 @@ impl OptimizationProfile {
     }
 }
 
+/// One deterministic guided tool step (decision 0007): constructed
+/// by the CLI from operator flags/target only, executed by Rust
+/// through the policy gate before any LLM call. `targets_from_previous`
+/// replaces the `targets` argument with hosts extracted from the
+/// previous step's envelope (subfinder subdomains / httpx alive URLs)
+/// when that step succeeded with results; otherwise the literal
+/// `targets` in `arguments` are the fallback.
+#[derive(Debug, Clone)]
+pub struct GuidedToolCall {
+    pub tool: String,
+    pub arguments: serde_json::Value,
+    pub targets_from_previous: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
     pub mode: Mode,
@@ -97,6 +111,10 @@ pub struct AgentConfig {
     pub max_context_tokens: Option<u64>,
     pub compression_trigger_fraction: f64,
     pub optimization: OptimizationProfile,
+    /// Deterministic guided pinned tools (decision 0007). Non-empty
+    /// switches the task to guided synthesis: pins run first through
+    /// the gate, no tools are advertised, one synthesis LLM call.
+    pub guided_tools: Vec<GuidedToolCall>,
 }
 
 /// Per-task skill routing inputs (index snapshot + operator options).
@@ -265,6 +283,9 @@ pub struct TaskOutcome {
     pub budget: BudgetSummary,
     /// Tool envelopes served from cache/dedup during this task.
     pub cache_hits: u64,
+    /// Guided deterministic tool envelopes, in execution order
+    /// (empty for model-mediated tasks).
+    pub tool_envelopes: Vec<CompactToolResult>,
 }
 
 fn emit(on_event: &EventHandler, event: &AgentEvent) {
@@ -323,6 +344,31 @@ fn preflight(
     }
 }
 
+/// Hosts handed from one guided step to the next (decision 0007):
+/// subfinder `data.subdomains[]`, httpx `data.hosts[].url`. Envelope
+/// data is already scope-post-filtered by the adapters; the gate
+/// re-checks every target on the next step regardless.
+fn extract_handoff_hosts(envelope: &CompactToolResult) -> Vec<String> {
+    let mut hosts = Vec::new();
+    if let Some(subs) = envelope.data.get("subdomains").and_then(|v| v.as_array()) {
+        hosts.extend(
+            subs.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string())),
+        );
+    }
+    if let Some(rows) = envelope.data.get("hosts").and_then(|v| v.as_array()) {
+        hosts.extend(rows.iter().filter_map(|row| {
+            row.get("url")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        }));
+    }
+    hosts.sort();
+    hosts.dedup();
+    hosts.truncate(256);
+    hosts
+}
+
 /// Deterministic hard-stop outcome before the loop starts (state
 /// summary for resume, AC-9): no model-generated text.
 #[allow(clippy::too_many_arguments)]
@@ -354,6 +400,7 @@ fn budget_stop_outcome(
         output_tokens: totals_out,
         budget,
         cache_hits: 0,
+        tool_envelopes: Vec::new(),
     }
 }
 
@@ -443,10 +490,15 @@ impl<'a> Agent<'a> {
         // ---- classification (deterministic first, D2-2). The capped
         // cheap fallback is charged to `planning` and budget-checked
         // before any network traffic.
+        let guided = !self.config.guided_tools.is_empty();
         let mut classification = classify_rules(prompt, self.config.mode);
+        if guided {
+            classification.needs_tools = true;
+        }
         if classification.ambiguous
             && self.config.classification_fallback
             && self.config.tools_enabled
+            && !guided
         {
             let request = CompletionRequest {
                 model: self.config.cheap_model.clone(),
@@ -541,6 +593,7 @@ impl<'a> Agent<'a> {
             );
             if decision.error.is_none()
                 && decision.ambiguous
+                && !guided
                 && engine.routing_auto
                 && engine.pinned.is_empty()
                 && self.config.optimization != OptimizationProfile::Baseline
@@ -630,6 +683,7 @@ impl<'a> Agent<'a> {
                     output_tokens: totals_out,
                     budget: tracker.summary(),
                     cache_hits: 0,
+                    tool_envelopes: Vec::new(),
                 };
             }
             if self.config.optimization == OptimizationProfile::Baseline {
@@ -695,7 +749,10 @@ impl<'a> Agent<'a> {
             }
             _ => None,
         };
-        let advertised = if self.config.tools_enabled && classification.needs_tools {
+        let advertised = if guided {
+            // Decision 0007: synthesis advertises no tools at all.
+            Vec::new()
+        } else if self.config.tools_enabled && classification.needs_tools {
             self.gate.registry().advertised_filtered(
                 self.config.mode,
                 self.config.autonomy,
@@ -743,18 +800,8 @@ impl<'a> Agent<'a> {
                 .as_ref()
                 .map(|e| e.pinned.clone())
                 .unwrap_or_default(),
-        );
-        emit(
-            on_event,
-            &AgentEvent::ContextAssembled {
-                segments: assembler.segments(
-                    &classification.category,
-                    "(assembling)",
-                    rustysec_skills::instructions::reporting_intent(prompt),
-                ),
-                routing: routing.clone(),
-            },
-        );
+        )
+        .with_guided_synthesis(guided);
         let mut memory = WorkingMemory {
             classification: classification.category.clone(),
             checklist: vec![
@@ -782,9 +829,222 @@ impl<'a> Agent<'a> {
         let mut final_text = String::new();
         let mut termination = TerminationReason::Completed;
         let mut cache_hits = 0u64;
-        let mut final_only = false;
+        let mut final_only = guided;
         // Deterministic hard-stop detail (budget/context), if any.
         let mut stop_detail: Option<String> = None;
+        let mut guided_envelopes: Vec<CompactToolResult> = Vec::new();
+
+        // ---- Guided deterministic pinned execution (decision 0007):
+        // pins run in operator order through the full policy gate
+        // (schema, scope, approval, cache-after-gate, rate limit,
+        // audit) BEFORE any LLM call. The model only synthesizes.
+        if guided {
+            memory.checklist = vec![
+                "deterministic pinned tools executed by Rust".into(),
+                "synthesize from envelopes with evidence IDs".into(),
+            ];
+            let pins = self.config.guided_tools.clone();
+            let mut proposals: Vec<ToolCallProposal> = Vec::new();
+            let mut policy_block: Option<String> = None;
+            for (i, pin) in pins.iter().enumerate() {
+                let mut arguments = pin.arguments.clone();
+                if pin.targets_from_previous
+                    && let Some(prev) = guided_envelopes.last()
+                    && prev.status == Status::Ok
+                {
+                    let hosts = extract_handoff_hosts(prev);
+                    if !hosts.is_empty()
+                        && let Some(obj) = arguments.as_object_mut()
+                    {
+                        obj.insert(
+                            "targets".into(),
+                            serde_json::Value::Array(
+                                hosts.into_iter().map(serde_json::Value::String).collect(),
+                            ),
+                        );
+                    }
+                }
+                let args_json = arguments.to_string();
+                tool_calls += 1;
+                emit(
+                    on_event,
+                    &AgentEvent::ToolProposed {
+                        tool: pin.tool.clone(),
+                        target: None,
+                    },
+                );
+                let dedup_key = format!(
+                    "{}:{}",
+                    pin.tool,
+                    self.gate
+                        .normalized_args(&pin.tool, &arguments)
+                        .unwrap_or_else(|| canonical_args(&args_json))
+                );
+                let envelope =
+                    if let Some((cached, at, args_redacted)) = dedup.get(&dedup_key).cloned() {
+                        cache_hits += 1;
+                        let mut envelope = cached;
+                        envelope.cached = true;
+                        envelope.cache_age_seconds = Some(at.elapsed().as_secs());
+                        envelope.duration_ms = 0;
+                        self.gate.record_cached(&envelope, &args_redacted);
+                        emit(
+                            on_event,
+                            &AgentEvent::ToolResult {
+                                envelope: Box::new(envelope.clone()),
+                                approval_decision: None,
+                            },
+                        );
+                        envelope
+                    } else {
+                        let gate_outcome = self.gate.process(
+                            &pin.tool,
+                            &args_json,
+                            approval,
+                            session_tokens + totals_in + totals_out,
+                        );
+                        let envelope = gate_outcome.envelope.clone();
+                        if envelope.cached {
+                            cache_hits += 1;
+                        }
+                        emit(
+                            on_event,
+                            &AgentEvent::ToolResult {
+                                envelope: Box::new(envelope.clone()),
+                                approval_decision: gate_outcome.approval_decision.clone(),
+                            },
+                        );
+                        if envelope.status == Status::Ok {
+                            dedup.insert(
+                                dedup_key,
+                                (envelope.clone(), Instant::now(), arguments.clone()),
+                            );
+                        }
+                        if gate_outcome.abort {
+                            policy_block = Some(format!(
+                                "{} aborted at approval: {}",
+                                pin.tool, envelope.summary
+                            ));
+                        }
+                        envelope
+                    };
+                if let Some(ev) = &envelope.evidence_id
+                    && !memory.evidence_ids.contains(ev)
+                {
+                    memory.evidence_ids.push(ev.clone());
+                }
+                memory.ledger.push(format!(
+                    "{} {} -> {} {}{}",
+                    pin.tool,
+                    envelope.target.as_deref().unwrap_or(""),
+                    envelope.status.as_str(),
+                    envelope.summary,
+                    if envelope.cached {
+                        format!(
+                            " (cache hit, age {}s)",
+                            envelope.cache_age_seconds.unwrap_or(0)
+                        )
+                    } else {
+                        String::new()
+                    }
+                ));
+                proposals.push(ToolCallProposal {
+                    id: format!("guided-{}", i + 1),
+                    name: pin.tool.clone(),
+                    arguments: args_json,
+                });
+                let is_policy = envelope.status == Status::Blocked
+                    || matches!(
+                        envelope.error_code,
+                        Some(ErrorCode::Scope) | Some(ErrorCode::ApprovalDenied)
+                    );
+                if is_policy && policy_block.is_none() {
+                    policy_block = Some(format!("{}: {}", pin.tool, envelope.summary));
+                }
+                if envelope.status != Status::Ok {
+                    blocked_calls += 1;
+                }
+                guided_envelopes.push(envelope);
+                if policy_block.is_some() {
+                    break;
+                }
+            }
+            transcript.push(TranscriptEntry::Assistant {
+                text: "Deterministic guided tools executed by Rust through the policy gate.".into(),
+                tool_calls: proposals.clone(),
+            });
+            for (proposal, envelope) in proposals.iter().zip(guided_envelopes.iter()) {
+                transcript.push(TranscriptEntry::Tool {
+                    call_id: proposal.id.clone(),
+                    envelope: Box::new(envelope.clone()),
+                });
+            }
+            let any_ok = guided_envelopes.iter().any(|e| e.status == Status::Ok);
+            let pre_termination = if policy_block.is_some() {
+                Some(TerminationReason::PolicyBlocked)
+            } else if !any_ok {
+                Some(TerminationReason::ToolFailure)
+            } else {
+                None
+            };
+            if let Some(reason) = pre_termination {
+                // No LLM call is wasted on a blocked/failed guided run.
+                let detail = policy_block.unwrap_or_else(|| {
+                    guided_envelopes
+                        .iter()
+                        .map(|e| format!("{}: {}", e.tool, e.summary))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                });
+                let budget = tracker.summary();
+                return TaskOutcome {
+                    final_text: format!(
+                        "Stopped ({}) before any model call. {detail} Evidence: {}.",
+                        reason.as_str(),
+                        if memory.evidence_ids.is_empty() {
+                            "none".to_string()
+                        } else {
+                            memory.evidence_ids.join(", ")
+                        }
+                    ),
+                    termination: reason,
+                    summary: format!(
+                        "task {} after 0 step(s), {tool_calls} tool call(s), {blocked_calls} blocked; evidence: {}; cache hits={cache_hits}; budget task {}/{} session {}/{} tokens; {detail}",
+                        reason.as_str(),
+                        if memory.evidence_ids.is_empty() {
+                            "none".to_string()
+                        } else {
+                            memory.evidence_ids.join(", ")
+                        },
+                        budget.task_used,
+                        budget.task_limit,
+                        budget.session_used,
+                        budget.session_limit
+                    ),
+                    steps: 0,
+                    tool_calls,
+                    blocked_calls,
+                    classification,
+                    routing,
+                    input_tokens: totals_in,
+                    output_tokens: totals_out,
+                    budget,
+                    cache_hits,
+                    tool_envelopes: guided_envelopes,
+                };
+            }
+        }
+        emit(
+            on_event,
+            &AgentEvent::ContextAssembled {
+                segments: assembler.segments(
+                    &classification.category,
+                    "(assembling)",
+                    rustysec_skills::instructions::reporting_intent(prompt),
+                ),
+                routing: routing.clone(),
+            },
+        );
 
         'outer: loop {
             if steps >= self.config.max_steps {
@@ -962,6 +1222,27 @@ impl<'a> Agent<'a> {
                 stop_detail =
                     Some("provider returned an empty response (no content, no tool calls)".into());
                 memory.ledger.push("provider error: empty response".into());
+                break 'outer;
+            }
+            if guided && !outcome.tool_calls.is_empty() {
+                // Synthesis advertises no tools; proposals are never
+                // executed. Content, if any, stands; otherwise this is
+                // a provider/protocol failure, not a tool step.
+                if outcome.content.trim().is_empty() {
+                    termination = TerminationReason::ProviderError;
+                    stop_detail = Some(
+                        "guided synthesis proposed tools despite none being advertised; proposals were not executed"
+                            .into(),
+                    );
+                    memory
+                        .ledger
+                        .push("guided synthesis tool proposals rejected".into());
+                } else {
+                    final_text = outcome.content.clone();
+                    memory
+                        .ledger
+                        .push("guided synthesis tool proposals ignored (not executed)".into());
+                }
                 break 'outer;
             }
             if final_only && !outcome.tool_calls.is_empty() {
@@ -1233,6 +1514,7 @@ impl<'a> Agent<'a> {
             output_tokens: totals_out,
             budget,
             cache_hits,
+            tool_envelopes: guided_envelopes,
         }
     }
 
@@ -1507,6 +1789,7 @@ mod tests {
             max_context_tokens: None,
             compression_trigger_fraction: 0.75,
             optimization: OptimizationProfile::Optimized,
+            guided_tools: Vec::new(),
         };
         (gate, config)
     }
@@ -2228,6 +2511,204 @@ mod tests {
             out.final_text.contains("empty response"),
             "{}",
             out.final_text
+        );
+    }
+
+    #[tokio::test]
+    async fn guided_pins_execute_before_single_synthesis_call() {
+        // Decision 0007 regression: repeat live scan never called the
+        // pinned tool. Pins now run deterministically first, in order,
+        // and synthesis is exactly one call with no tools advertised.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+        let (mut gate, mut config) = setup(dir.path(), 24);
+        config.scope_summary = "scope file /secret/path/scope.toml (hash abc)".into();
+        config.guided_tools = vec![
+            GuidedToolCall {
+                tool: "fs_list".into(),
+                arguments: serde_json::json!({}),
+                targets_from_previous: false,
+            },
+            GuidedToolCall {
+                tool: "fs_read".into(),
+                arguments: serde_json::json!({"path": "a.txt"}),
+                targets_from_previous: false,
+            },
+        ];
+        let captured: CapturedRequests = Default::default();
+        let provider = MockProvider {
+            script: Mutex::new(Script::Queue(VecDeque::from(vec![outcome(
+                "Synthesis from envelopes.",
+                vec![],
+            )]))),
+            classify_reply: None,
+            captured: captured.clone(),
+        };
+        let mut agent = Agent::new(config, &mut gate);
+        let mut recorder = TestRecorder::default();
+        let mut deny = DenyAll;
+        let out = agent
+            .run_task(
+                &provider,
+                "summarize deterministic results",
+                &[],
+                &mut deny,
+                &mut recorder,
+                &events(),
+                0,
+            )
+            .await;
+        assert_eq!(out.termination, TerminationReason::Completed);
+        assert_eq!(out.tool_calls, 2);
+        assert_eq!(out.steps, 1, "one synthesis step");
+        assert_eq!(out.tool_envelopes.len(), 2);
+        assert_eq!(out.tool_envelopes[0].tool, "fs_list");
+        assert_eq!(out.tool_envelopes[1].tool, "fs_read");
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 1, "exactly one LLM call");
+        assert!(requests[0].1.is_empty(), "no tools advertised");
+        assert!(requests[0].0.contains("already enforced by Rust"));
+        assert!(requests[0].0.contains("Do not read any scope file"));
+        assert!(
+            !requests[0].0.contains("/secret/path/scope.toml"),
+            "scope file path must not reach the model"
+        );
+        assert!(
+            !requests[0].0.contains("instruction:scope-policy"),
+            "scope-policy not loaded for synthesis"
+        );
+        assert!(
+            !requests[0].0.contains("instruction:tool-policy"),
+            "tool-policy not loaded for synthesis"
+        );
+        assert!(requests[0].0.contains("fs_list"), "envelope in context");
+    }
+
+    #[tokio::test]
+    async fn guided_approval_denied_makes_zero_provider_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut gate, mut config) = setup(dir.path(), 24);
+        // shell_template is approval-gated in the fixture gate.
+        config.guided_tools = vec![GuidedToolCall {
+            tool: "shell_template".into(),
+            arguments: serde_json::json!({"template": "git_status"}),
+            targets_from_previous: false,
+        }];
+        let captured: CapturedRequests = Default::default();
+        let provider = MockProvider {
+            script: Mutex::new(Script::Queue(VecDeque::from(vec![outcome(
+                "should never be requested",
+                vec![],
+            )]))),
+            classify_reply: None,
+            captured: captured.clone(),
+        };
+        let mut agent = Agent::new(config, &mut gate);
+        let mut recorder = TestRecorder::default();
+        let mut deny = DenyAll;
+        let out = agent
+            .run_task(
+                &provider,
+                "summarize deterministic results",
+                &[],
+                &mut deny,
+                &mut recorder,
+                &events(),
+                0,
+            )
+            .await;
+        assert_eq!(out.termination, TerminationReason::PolicyBlocked);
+        assert_eq!(out.termination.exit_code(), 3);
+        assert!(captured.lock().unwrap().is_empty(), "zero provider calls");
+        assert_eq!(out.tool_envelopes.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn guided_synthesis_tool_proposals_never_execute() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+        let (mut gate, mut config) = setup(dir.path(), 24);
+        config.guided_tools = vec![GuidedToolCall {
+            tool: "fs_list".into(),
+            arguments: serde_json::json!({}),
+            targets_from_previous: false,
+        }];
+        let captured: CapturedRequests = Default::default();
+        let provider = MockProvider {
+            script: Mutex::new(Script::Queue(VecDeque::from(vec![outcome(
+                "",
+                vec![call("call_1", "fs_read", r#"{"path":"a.txt"}"#)],
+            )]))),
+            classify_reply: None,
+            captured: captured.clone(),
+        };
+        let mut agent = Agent::new(config, &mut gate);
+        let mut recorder = TestRecorder::default();
+        let mut deny = DenyAll;
+        let out = agent
+            .run_task(
+                &provider,
+                "summarize deterministic results",
+                &[],
+                &mut deny,
+                &mut recorder,
+                &events(),
+                0,
+            )
+            .await;
+        assert_eq!(out.termination, TerminationReason::ProviderError);
+        assert_eq!(out.tool_calls, 1, "only the deterministic pin ran");
+        assert_eq!(captured.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn guided_partial_failure_synthesizes_with_disclosure() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+        let (mut gate, mut config) = setup(dir.path(), 24);
+        config.guided_tools = vec![
+            GuidedToolCall {
+                tool: "fs_list".into(),
+                arguments: serde_json::json!({}),
+                targets_from_previous: false,
+            },
+            GuidedToolCall {
+                tool: "fs_read".into(),
+                arguments: serde_json::json!({"path": "missing.txt"}),
+                targets_from_previous: false,
+            },
+        ];
+        let captured: CapturedRequests = Default::default();
+        let provider = MockProvider {
+            script: Mutex::new(Script::Queue(VecDeque::from(vec![outcome(
+                "One step failed; disclosed.",
+                vec![],
+            )]))),
+            classify_reply: None,
+            captured: captured.clone(),
+        };
+        let mut agent = Agent::new(config, &mut gate);
+        let mut recorder = TestRecorder::default();
+        let mut deny = DenyAll;
+        let out = agent
+            .run_task(
+                &provider,
+                "summarize deterministic results",
+                &[],
+                &mut deny,
+                &mut recorder,
+                &events(),
+                0,
+            )
+            .await;
+        assert_eq!(out.termination, TerminationReason::Completed);
+        assert_eq!(out.tool_envelopes.len(), 2);
+        assert_eq!(out.tool_envelopes[1].status, Status::Error);
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].0.contains("missing.txt") || requests[0].0.contains("does not exist"),
+            "error envelope disclosed to synthesis"
         );
     }
 }

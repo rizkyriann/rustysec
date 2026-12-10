@@ -10,8 +10,8 @@ mod config_load;
 use clap::{Parser, Subcommand};
 use config_load::{Loaded, Overrides, flatten, load};
 use rustysec_agent::{
-    Agent, AgentConfig, AgentEvent, EventHandler, OptimizationProfile, RecordedUsage,
-    SkillEngineConfig, UsageEvent, UsageRecorder,
+    Agent, AgentConfig, AgentEvent, EventHandler, GuidedToolCall, OptimizationProfile,
+    RecordedUsage, SkillEngineConfig, UsageEvent, UsageRecorder,
 };
 use rustysec_core::{Autonomy, Mode, RiskClass, Tier};
 use rustysec_providers::{
@@ -58,7 +58,7 @@ struct ChatOptions {
     trust_project_skills: bool,
     allow_missing_tools: bool,
     forced_references: Vec<String>,
-    pinned_tools: Vec<String>,
+    guided_tools: Vec<GuidedToolCall>,
 }
 
 #[derive(Parser, Debug)]
@@ -173,11 +173,11 @@ enum Command {
         #[arg(long)]
         since: Option<String>,
     },
-    /// Guided external-tool scan of an in-scope target (requires --scope)
+    /// Guided external-tool scan of an in-scope target (requires --scope; deterministic pipeline, one synthesis call)
     Scan {
         /// Target domain/host/URL (must be in the scope file)
         target: String,
-        /// Pin a scanner step (repeatable): subfinder_enum|httpx_probe|nuclei_scan
+        /// Pin a scanner step (repeatable, executed deterministically by Rust before synthesis): subfinder_enum|httpx_probe|nuclei_scan
         #[arg(long = "tool")]
         tools: Vec<String>,
         /// Pre-approve a risk class for this run (repeatable)
@@ -235,7 +235,7 @@ enum Command {
         /// Force a reference slice: <skill>:<file> (repeatable, debugging)
         #[arg(long = "reference")]
         references: Vec<String>,
-        /// Pin a local scanner step (repeatable): gitleaks_scan|semgrep_scan
+        /// Pin a local scanner step (repeatable, executed deterministically by Rust before synthesis): gitleaks_scan|semgrep_scan
         #[arg(long = "tool")]
         tools: Vec<String>,
     },
@@ -485,7 +485,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
                 trust_project_skills: *trust_project_skills,
                 allow_missing_tools: *allow_missing_tools,
                 forced_references: references.clone(),
-                pinned_tools: tools.clone(),
+                guided_tools: Vec::new(),
             },
         ),
         Some(Command::Tools { action }) => tools_command(cli, action),
@@ -519,7 +519,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
                 trust_project_skills: *trust_project_skills,
                 allow_missing_tools: *allow_missing_tools,
                 forced_references: references.clone(),
-                pinned_tools: Vec::new(),
+                guided_tools: Vec::new(),
             },
         ),
         Some(Command::Audit {
@@ -536,16 +536,32 @@ fn run(cli: &Cli) -> CliResult<u8> {
             references,
             tools,
         }) => {
+            if *no_tools && !tools.is_empty() {
+                return Err(CliError::new(
+                    2,
+                    "--tool cannot be combined with --no-tools (pinned tools execute deterministically)",
+                ));
+            }
+            for tool in tools {
+                if !matches!(tool.as_str(), "gitleaks_scan" | "semgrep_scan") {
+                    return Err(CliError::new(
+                        2,
+                        format!("unknown local scanner tool '{tool}' (gitleaks_scan|semgrep_scan)"),
+                    ));
+                }
+            }
             let audit_prompt = if tools.is_empty() {
                 prompt.clone()
             } else {
-                Some(format!(
-                    "{} Use these pinned local scanner tools where available: {}.",
-                    prompt
-                        .clone()
-                        .unwrap_or_else(|| DEFAULT_AUDIT_PROMPT.to_string()),
-                    tools.join(", ")
-                ))
+                Some(match prompt {
+                    Some(custom) => format!(
+                        "{custom} Deterministic scanner envelopes follow; synthesize only from them, cite evidence IDs, disclose errors and cache status, and never print secret values."
+                    ),
+                    None => format!(
+                        "Summarize the deterministic local scanner results for {}: observations, evidence IDs, errors and cache status. Never print secret values. This is a basic guided review only.",
+                        path.display()
+                    ),
+                })
             };
             let words: Vec<String> = audit_prompt
                 .clone()
@@ -572,7 +588,14 @@ fn run(cli: &Cli) -> CliResult<u8> {
                     trust_project_skills: *trust_project_skills,
                     allow_missing_tools: *allow_missing_tools,
                     forced_references: references.clone(),
-                    pinned_tools: tools.clone(),
+                    guided_tools: tools
+                        .iter()
+                        .map(|tool| GuidedToolCall {
+                            tool: tool.clone(),
+                            arguments: serde_json::json!({"path": path.display().to_string()}),
+                            targets_from_previous: false,
+                        })
+                        .collect(),
                 },
             )
         }
@@ -942,9 +965,11 @@ fn tools_command(cli: &Cli, action: &ToolsAction) -> CliResult<u8> {
     Ok(0)
 }
 
-/// Guided scan (Phase 5, §9): scope required before any model call
-/// (exit 3), pinned missing tools exit 6, then the agent pipeline
-/// subfinder -> httpx -> nuclei with Rust-generated target lists.
+/// Guided scan (Phase 5 §9, decision 0007): scope required before
+/// any model call (exit 3), pinned missing tools exit 6, then the
+/// deterministic pipeline (pinned steps, or default subfinder ->
+/// httpx -> nuclei over available tools) executes in Rust through
+/// the policy gate, followed by one synthesis LLM call.
 fn scan_command(cli: &Cli, target: &str, tools: &[String], options: &ChatOptions) -> CliResult<u8> {
     let loaded = load_config(cli)?;
     require_valid(&loaded)?;
@@ -1015,21 +1040,98 @@ fn scan_command(cli: &Cli, target: &str, tools: &[String], options: &ChatOptions
             _ => {}
         }
     }
-    let steps = if tools.is_empty() {
-        "subfinder_enum, then httpx_probe on in-scope hosts, then nuclei_scan (default profile)"
-            .to_string()
-    } else {
-        tools.join(", then ")
+    // Deterministic guided pipeline (decision 0007): pinned steps in
+    // operator order, or the default subfinder -> httpx -> nuclei
+    // pipeline over available tools. Steps execute in Rust through
+    // the policy gate before one synthesis LLM call; hand-off hosts
+    // come from the previous envelope, re-checked by the gate.
+    let bare_domain = !target.contains("://")
+        && !target.contains('/')
+        && !target.contains(':')
+        && target.parse::<std::net::IpAddr>().is_err();
+    let available = |name: &str| {
+        descriptors
+            .iter()
+            .any(|d| d.tool == name && d.availability.is_available())
     };
+    let mut guided: Vec<GuidedToolCall> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
+    if tools.is_empty() {
+        if bare_domain && available("subfinder_enum") {
+            guided.push(GuidedToolCall {
+                tool: "subfinder_enum".into(),
+                arguments: serde_json::json!({"domain": target}),
+                targets_from_previous: false,
+            });
+        } else if bare_domain {
+            skipped.push("subfinder_enum (missing)".into());
+        }
+        for name in ["httpx_probe", "nuclei_scan"] {
+            if available(name) {
+                guided.push(GuidedToolCall {
+                    tool: name.into(),
+                    arguments: if name == "nuclei_scan" {
+                        serde_json::json!({"targets": [target], "profile": "default"})
+                    } else {
+                        serde_json::json!({"targets": [target]})
+                    },
+                    targets_from_previous: !guided.is_empty(),
+                });
+            } else {
+                skipped.push(format!("{name} (missing)"));
+            }
+        }
+        if guided.is_empty() {
+            return Err(CliError::new(
+                6,
+                "no scanner tools available for the default scan pipeline; run `rustysec tools doctor` for install hints",
+            ));
+        }
+    } else {
+        for (i, tool) in tools.iter().enumerate() {
+            let arguments = match tool.as_str() {
+                "subfinder_enum" => {
+                    if !bare_domain {
+                        return Err(CliError::new(
+                            2,
+                            "subfinder_enum requires a bare domain target (not a URL, host:port, or IP)",
+                        ));
+                    }
+                    serde_json::json!({"domain": target})
+                }
+                "httpx_probe" => serde_json::json!({"targets": [target]}),
+                _ => serde_json::json!({"targets": [target], "profile": "default"}),
+            };
+            guided.push(GuidedToolCall {
+                tool: tool.clone(),
+                arguments,
+                targets_from_previous: i > 0
+                    && matches!(tool.as_str(), "httpx_probe" | "nuclei_scan"),
+            });
+        }
+    }
+    let steps = guided
+        .iter()
+        .map(|g| g.tool.as_str())
+        .collect::<Vec<_>>()
+        .join(", then ");
     if !cli.quiet {
         eprintln!(
-            "rustysec: scan plan for {target}: {steps}; rate cap {} req/s; approvals per autonomy; target lists are generated from scope",
+            "rustysec: scan plan for {target}: {steps} (deterministic, executed by Rust; one synthesis call){}; rate cap {} req/s; approvals per autonomy; target lists are generated from scope",
+            if skipped.is_empty() {
+                String::new()
+            } else {
+                format!("; skipped: {}", skipped.join(", "))
+            },
             settings.rate_per_second
         );
     }
     let prompt = format!(
-        "Scan the in-scope target {target} using only these scanner steps in order: {steps}.          Hand off only in-scope results between steps, cite evidence IDs, summarize findings by severity,          and never widen scope or follow redirects to out-of-scope hosts."
+        "Summarize the deterministic scanner results for the in-scope target {target} (steps: {steps}). Cite evidence IDs, disclose errors, blocked steps, and cache status, and never invent results or widen scope."
     );
+    let mut options = options.clone();
+    options.guided_tools = guided;
+    let options = &options;
     let words: Vec<String> = prompt.split_whitespace().map(|w| w.to_string()).collect();
     chat_command(cli, &words, options)
 }
@@ -2590,7 +2692,10 @@ fn chat_command(cli: &Cli, prompt_words: &[String], options: &ChatOptions) -> Cl
         }
     }
 
-    let tools_enabled = !options.no_tools && cfg.provider.tool_calling;
+    // Guided pinned tools execute deterministically in Rust and do
+    // not need provider tool-calling; synthesis advertises no tools.
+    let tools_enabled =
+        !options.no_tools && (cfg.provider.tool_calling || !options.guided_tools.is_empty());
     if !cfg.provider.tool_calling && !options.no_tools && !cli.quiet {
         eprintln!("rustysec: provider.tool_calling = false; running plain chat without tools");
     }
@@ -2638,10 +2743,10 @@ fn chat_command(cli: &Cli, prompt_words: &[String], options: &ChatOptions) -> Cl
     }
 
     // Pinned scanner tools must exist (exit 6, never silently skip).
-    if !options.pinned_tools.is_empty() {
+    if !options.guided_tools.is_empty() {
         let settings = external_settings_from_config(cfg);
         let descriptors = rustysec_tools::external::descriptors(&settings);
-        for tool in &options.pinned_tools {
+        for tool in options.guided_tools.iter().map(|g| &g.tool) {
             match descriptors.iter().find(|d| d.tool == tool) {
                 None => {
                     return Err(CliError::new(2, format!("unknown scanner tool '{tool}'")));
@@ -2985,6 +3090,11 @@ fn run_agent_task(
         max_context_tokens: cfg.context.max_context_tokens,
         compression_trigger_fraction: cfg.context.compression_trigger_fraction,
         optimization: OptimizationProfile::Optimized,
+        guided_tools: if ctx.agent_tasks_started <= 1 {
+            ctx.options.guided_tools.clone()
+        } else {
+            Vec::new()
+        },
         skills: ctx.skill_index.as_ref().map(|index| SkillEngineConfig {
             index: index.clone(),
             pinned: ctx.options.pinned_skills.clone(),
@@ -3313,6 +3423,7 @@ fn run_agent_task(
                 "output_tokens": outcome.output_tokens,
                 "budget": outcome.budget,
                 "cache_hits": outcome.cache_hits,
+                "tool_envelopes": outcome.tool_envelopes,
                 "session_id": ctx.session_id,
                 "task_id": task_id,
             })

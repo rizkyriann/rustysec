@@ -135,6 +135,12 @@ pub struct ContextAssembler {
     /// Skill names (or full segment names) pinned by the operator:
     /// never dropped under budget pressure.
     pub pinned_skill_names: Vec<String>,
+    /// Guided deterministic synthesis (decision 0007): pinned tools
+    /// already ran in Rust through the policy gate, so no tools are
+    /// advertised and scope/tool policy segments are not loaded. The
+    /// mode summary states scope was enforced by Rust and never
+    /// carries the scope file path (the model must not read it).
+    pub guided_synthesis: bool,
 }
 
 impl ContextAssembler {
@@ -168,6 +174,7 @@ impl ContextAssembler {
             compression_trigger_fraction: 0.75,
             baseline_profile: false,
             pinned_skill_names: Vec::new(),
+            guided_synthesis: false,
         }
     }
 
@@ -191,6 +198,11 @@ impl ContextAssembler {
         self
     }
 
+    pub fn with_guided_synthesis(mut self, guided: bool) -> Self {
+        self.guided_synthesis = guided;
+        self
+    }
+
     /// Ordered segments for one task. `tools_advertised`/`has_scope`/
     /// `reporting_intent` drive the D3-10 selection matrix; security and
     /// scope segments are never dropped to save tokens.
@@ -205,6 +217,16 @@ impl ContextAssembler {
         // benchmark measures. Redaction/policy are unaffected (§12.2).
         let mut out = if self.baseline_profile {
             self.instructions.segments.clone()
+        } else if self.guided_synthesis {
+            // Decision 0007: deterministic pinned tools already ran
+            // through the Rust policy gate (scope + approval enforced
+            // in code). Synthesis needs system/security/token only —
+            // no scope-policy, no tool-policy, no tool schemas.
+            self.instructions
+                .select(self.mode, false, false, reporting_intent)
+                .into_iter()
+                .filter(|s| s.name != "instruction:scope-policy")
+                .collect()
         } else {
             self.instructions.select(
                 self.mode,
@@ -213,10 +235,12 @@ impl ContextAssembler {
                 reporting_intent,
             )
         };
-        out.push(Segment::new(
-            "mode-summary".into(),
-            4,
-            "rust".into(),
+        let mode_summary = if self.guided_synthesis {
+            format!(
+                "Mode {}. Autonomy {}. Guided deterministic run: pinned tools were executed by Rust through the policy gate before this synthesis; scope and approvals are already enforced by Rust. Do not read any scope file, do not re-confirm the allowlist, and do not request tools. Synthesize only from the tool envelopes and evidence IDs provided; disclose errors, blocked steps, and cache status; never invent results (never say 'authorized').",
+                self.mode, self.autonomy
+            )
+        } else {
             format!(
                 "Mode {}. Autonomy {}. Roots: {}. {}. Tools: {}. \
 Stay in the configured scope (never say 'authorized'). Rust policy gate decides every tool call; blocked is final.",
@@ -229,7 +253,13 @@ Stay in the configured scope (never say 'authorized'). Rust policy gate decides 
                 } else {
                     self.tool_names.join(", ")
                 }
-            ),
+            )
+        };
+        out.push(Segment::new(
+            "mode-summary".into(),
+            4,
+            "rust".into(),
+            mode_summary,
             false,
         ));
         out.extend(self.skill_segments.iter().cloned());
@@ -1284,6 +1314,7 @@ mod tests {
                 compression_trigger_fraction: self.compression_trigger_fraction,
                 baseline_profile: self.baseline_profile,
                 pinned_skill_names: self.pinned_skill_names.clone(),
+                guided_synthesis: self.guided_synthesis,
             }
         }
     }

@@ -29,17 +29,29 @@ EOF
 echo "== tools doctor =="
 "$BIN" tools doctor
 
-echo "== audit with pinned local scanners =="
-"$BIN" audit "$FIXTURE/repo" --tool gitleaks_scan --tool semgrep_scan
+echo "== audit with pinned local scanners (deterministic, one synthesis call) =="
+"$BIN" audit "$FIXTURE/repo" --tool gitleaks_scan --tool semgrep_scan \
+    >"$FIXTURE/audit.log" 2>&1
+cat "$FIXTURE/audit.log"
+if grep -q "synthetic-secret-value-0000" "$FIXTURE/audit.log"; then
+    echo "FAIL: planted secret value printed" >&2; exit 1
+fi
 
-echo "== scan lab target (httpx) =="
+echo "== scan lab target (httpx, deterministic) =="
 "$BIN" --scope "$FIXTURE/scope.toml" scan 127.0.0.1 \
-    --tool httpx_probe --approve-class network-active
-
-echo "== repeat scan (cache hit + age expected) =="
+    --tool httpx_probe --approve-class network-active \
+    >"$FIXTURE/scan1.log" 2>&1
+cat "$FIXTURE/scan1.log"
+echo "== repeat scan (cache hit + age required) =="
 "$BIN" --scope "$FIXTURE/scope.toml" scan 127.0.0.1 \
-    --tool httpx_probe --approve-class network-active
-
+    --tool httpx_probe --approve-class network-active \
+    >"$FIXTURE/scan2.log" 2>&1
+cat "$FIXTURE/scan2.log"
+# Decision 0007 regression: the repeat scan must actually execute
+# the pinned step (from cache) — model-mediated skipping fails here.
+if ! grep -q "cache hits=1" "$FIXTURE/scan2.log"; then
+    echo "FAIL: repeat scan did not disclose a cache hit" >&2; exit 1
+fi
 echo "== usage =="
 "$BIN" usage
-echo "live-smoke-phase-5 done: verify secret value never printed above"
+echo "live-smoke-phase-5 done: secret absent, repeat scan cache-hit verified"
