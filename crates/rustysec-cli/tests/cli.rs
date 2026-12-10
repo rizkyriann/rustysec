@@ -36,6 +36,10 @@ fn help_documents_exit_codes_and_stubs() {
     assert!(text.contains("Exit codes"), "{text}");
     assert!(text.contains("scan"), "{text}");
     assert!(text.contains("130"), "{text}");
+    assert!(text.contains("4 budget"), "{text}");
+    assert!(text.contains("--budget-tokens"), "{text}");
+    assert!(text.contains("--no-budget"), "{text}");
+    assert!(text.contains("--no-cache"), "{text}");
 }
 
 #[test]
@@ -50,21 +54,35 @@ fn stub_commands_exit_2() {
 }
 
 #[test]
-fn reserved_flags_error_with_guidance() {
+fn phase4_flags_are_live_and_clean_without_key() {
     let dir = tempfile::tempdir().unwrap();
+    // Live flags: with no API key the failure is the clean key error,
+    // never a reserved-flag error.
     for args in [
         vec!["--budget-tokens", "100", "chat", "hi"],
         vec!["--no-cache", "chat", "hi"],
+        vec!["--no-budget", "chat", "hi"],
+        vec!["chat", "--budget-tokens", "100", "hi"],
     ] {
         let out = run(dir.path(), &args, &[]);
-        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", stderr(&out));
         assert!(
-            stderr(&out).contains("not available in Phase 3"),
-            "{}",
+            stderr(&out).contains("RUSTYSEC_API_KEY"),
+            "{args:?}: {}",
             stderr(&out)
         );
-        assert!(stderr(&out).contains("Phase 4"), "{}", stderr(&out));
+        assert!(!stderr(&out).contains("not available"), "{}", stderr(&out));
     }
+    // Invalid combinations are usage errors.
+    let out = run(dir.path(), &["--budget-tokens", "0", "chat", "hi"], &[]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("at least 1"), "{}", stderr(&out));
+    let out = run(
+        dir.path(),
+        &["--budget-tokens", "100", "--no-budget", "chat", "hi"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
     // --scope is live since Phase 2: a missing scope file errors before any
     // model call.
     let out = run(
@@ -89,6 +107,43 @@ fn reserved_flags_error_with_guidance() {
 }
 
 #[test]
+fn benchmark_requires_acknowledgement_and_mock_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    // Refused without --mock/--live acknowledgement.
+    let out = run(dir.path(), &["benchmark"], &[]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("--mock"), "{}", stderr(&out));
+    // Live refused without a fresh key in the environment.
+    let out = run(dir.path(), &["benchmark", "--live"], &[]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("refused"), "{}", stderr(&out));
+    // Mock runs offline with no key; fixtures resolve from the repo.
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../benchmarks/fixtures");
+    let out = run(
+        dir.path(),
+        &["benchmark", "--mock", "--runs", "2"],
+        &[("RUSTYSEC_BENCHMARK_FIXTURES", fixtures.to_str().unwrap())],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("MOCK-MEASURED"), "{text}");
+    assert!(text.contains("baseline"), "{text}");
+    assert!(text.contains("optimized"), "{text}");
+    assert!(text.contains("Hypothesis evaluation"), "{text}");
+    // JSON form carries the same totals.
+    let out = run(
+        dir.path(),
+        &["--json", "benchmark", "--mock", "--runs", "1"],
+        &[("RUSTYSEC_BENCHMARK_FIXTURES", fixtures.to_str().unwrap())],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["kind"], "mock-measured");
+    assert_eq!(v["repeatable"], true);
+    assert_eq!(v["totals"].as_array().unwrap().len(), 3);
+}
+
+#[test]
 fn config_path_show_and_usage_work_offline_without_key() {
     let dir = tempfile::tempdir().unwrap();
     let out = run(dir.path(), &["config", "path"], &[]);
@@ -102,17 +157,33 @@ fn config_path_show_and_usage_work_offline_without_key() {
     );
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert!(stdout(&out).contains("[set via RUSTYSEC_API_KEY]"));
+    // Budgets/cache are live in Phase 4: no inert/display-only notes.
+    assert!(!stdout(&out).contains("display only"), "{}", stdout(&out));
+    assert!(
+        !stdout(&out).contains("inert in Phase 3"),
+        "{}",
+        stdout(&out)
+    );
     assert!(!stdout(&out).contains("synthetic-secret-value-9999"));
     assert!(!stderr(&out).contains("synthetic-secret-value-9999"));
 
     let out = run(dir.path(), &["usage"], &[]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert!(stdout(&out).contains("no usage recorded yet"));
+    assert!(stdout(&out).contains("cache: hits=0"), "{}", stdout(&out));
+    assert!(stdout(&out).contains("budgets:"), "{}", stdout(&out));
+    assert!(stdout(&out).contains("estimator:"), "{}", stdout(&out));
 
     let out = run(dir.path(), &["usage", "--json"], &[]);
     assert_eq!(out.status.code(), Some(0));
     let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(v["totals"]["calls"], 0);
+    // Additive Phase 4 fields.
+    for key in ["by_phase", "by_task", "cache", "budgets", "estimator"] {
+        assert!(v.get(key).is_some(), "missing additive field {key}: {v}");
+    }
+    assert_eq!(v["cache"]["hits"], 0);
+    assert!(v["budgets"]["session"]["limit"].as_u64().unwrap() > 0);
 }
 
 #[test]
@@ -389,6 +460,54 @@ fn mock_agent_task_end_to_end_json_events() {
     );
     let evidence_root = dir.path().join(".local/share/rustysec/evidence");
     assert!(evidence_root.exists(), "evidence store missing");
+}
+
+#[test]
+fn mock_budget_hard_stop_exits_4_without_provider_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("a.txt"), "hello\n").unwrap();
+    let (url, captured) = mock_provider(vec![sse_final("should never be requested")]);
+    let cfg = write_mock_config(dir.path(), &url);
+    for extra in [vec![], vec!["--no-tools"]] {
+        let mut args = vec![
+            "--config",
+            cfg.to_str().unwrap(),
+            "--budget-tokens",
+            "8000",
+            "chat",
+            "audit this directory",
+        ];
+        args.extend(extra.iter());
+        let out = Command::new(env!("CARGO_BIN_EXE_rustysec"))
+            .args(&args)
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path().join(".config"))
+            .env("XDG_DATA_HOME", dir.path().join(".local/share"))
+            .env("RUSTYSEC_API_KEY", "synthetic-key-0000")
+            .current_dir(&work)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(4),
+            "args {args:?} stderr: {} stdout: {}",
+            stderr(&out),
+            stdout(&out)
+        );
+        assert!(
+            stderr(&out).to_lowercase().contains("budget")
+                || stdout(&out).to_lowercase().contains("budget"),
+            "stderr: {} stdout: {}",
+            stderr(&out),
+            stdout(&out)
+        );
+    }
+    assert!(
+        captured.lock().unwrap().is_empty(),
+        "budget hard stop must happen before any provider request"
+    );
 }
 
 #[test]

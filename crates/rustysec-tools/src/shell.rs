@@ -84,7 +84,7 @@ impl Tool for ShellTemplate {
     }
 }
 
-fn git_worktree_root(start: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
+pub(crate) fn git_worktree_root(start: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
     let mut cur = if start.is_dir() {
         start.to_path_buf()
     } else {
@@ -283,12 +283,6 @@ fn run_template(args: &ShellArgs, ctx: &ToolContext, resolved: &Path) -> ToolOut
     let secret = crate::contains_secret_patterns(&text);
     let lines: Vec<&str> = text.lines().collect();
     let total = lines.len() as u64;
-    let shown_lines: Vec<String> = lines
-        .iter()
-        .take(200)
-        .map(|l| rustysec_core::redact::truncate(&rustysec_core::redact::redact(l), 300))
-        .collect();
-    let shown = shown_lines.len() as u64;
 
     let mut raw = stdout.clone();
     if !stderr.is_empty() {
@@ -317,34 +311,139 @@ fn run_template(args: &ShellArgs, ctx: &ToolContext, resolved: &Path) -> ToolOut
         return outcome;
     }
 
-    let summary = match args.template.as_str() {
+    // Filtering depth (plan §8): per-template deterministic shaping;
+    // full output stays in evidence raw.
+    let clean = |l: &str, cap: usize| {
+        rustysec_core::redact::truncate(&rustysec_core::redact::redact(l), cap)
+    };
+    let (summary, data, counts) = match args.template.as_str() {
         "git_status" => {
-            let changed = lines.iter().filter(|l| !l.starts_with("##")).count();
-            if changed == 0 {
-                "git status: clean tree".to_string()
-            } else {
-                format!("git status: {changed} changed path(s)")
+            let mut branch: Option<String> = None;
+            let mut by_state: std::collections::BTreeMap<&str, u64> = Default::default();
+            let mut paths: Vec<Value> = Vec::new();
+            let mut changed: u64 = 0;
+            for line in &lines {
+                if let Some(rest) = line.strip_prefix("## ") {
+                    branch = Some(clean(rest, 120));
+                    continue;
+                }
+                if line.len() < 3 {
+                    continue;
+                }
+                changed += 1;
+                let (x, y) = (line.as_bytes()[0] as char, line.as_bytes()[1] as char);
+                let state = if x == '?' && y == '?' {
+                    "untracked"
+                } else if x == 'U' || y == 'U' || (x == 'A' && y == 'A') || (x == 'D' && y == 'D') {
+                    "conflicted"
+                } else if x == 'R' || y == 'R' {
+                    "renamed"
+                } else if x == 'A' || y == 'A' {
+                    "added"
+                } else if x == 'D' || y == 'D' {
+                    "deleted"
+                } else {
+                    "modified"
+                };
+                *by_state.entry(state).or_default() += 1;
+                if paths.len() < 20 {
+                    paths.push(json!({"state": state, "path": clean(&line[3..], 200)}));
+                }
             }
+            let shown = paths.len() as u64;
+            (
+                if changed == 0 {
+                    "git status: clean tree".to_string()
+                } else {
+                    format!("git status: {changed} changed path(s)")
+                },
+                json!({
+                    "template": "git_status",
+                    "branch": branch,
+                    "counts_by_state": by_state,
+                    "paths": paths,
+                }),
+                Counts::new(changed, shown),
+            )
         }
         "git_diff" => {
-            let added = lines
-                .iter()
-                .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
-                .count();
-            let removed = lines
-                .iter()
-                .filter(|l| l.starts_with('-') && !l.starts_with("---"))
-                .count();
-            format!("git diff: +{added} -{removed} lines")
+            let mut files: Vec<Value> = Vec::new();
+            let mut current: Option<(String, u64, u64)> = None;
+            let mut added_total: u64 = 0;
+            let mut removed_total: u64 = 0;
+            let mut files_total: u64 = 0;
+            let mut hunks: Vec<String> = Vec::new();
+            for line in &lines {
+                if let Some(rest) = line.strip_prefix("diff --git ") {
+                    files_total += 1;
+                    if let Some((path, a, r)) = current.take()
+                        && files.len() < 20
+                    {
+                        files.push(json!({"path": path, "added": a, "removed": r}));
+                    }
+                    // "a/<path> b/<path>": report the b-side path.
+                    let path = rest.rsplit(" b/").next().unwrap_or(rest).to_string();
+                    current = Some((clean(&path, 200), 0, 0));
+                    continue;
+                }
+                if line.starts_with('+') && !line.starts_with("+++") {
+                    added_total += 1;
+                    if let Some((_, a, _)) = &mut current {
+                        *a += 1;
+                    }
+                } else if line.starts_with('-') && !line.starts_with("---") {
+                    removed_total += 1;
+                    if let Some((_, _, r)) = &mut current {
+                        *r += 1;
+                    }
+                }
+                if (line.starts_with('+') || line.starts_with('-') || line.starts_with("@@"))
+                    && hunks.len() < 40
+                {
+                    hunks.push(clean(line, 200));
+                }
+            }
+            if let Some((path, a, r)) = current.take()
+                && files.len() < 20
+            {
+                files.push(json!({"path": path, "added": a, "removed": r}));
+            }
+            let shown = hunks.len() as u64;
+            (
+                format!("git diff: +{added_total} -{removed_total} lines in {files_total} file(s)"),
+                json!({
+                    "template": "git_diff",
+                    "added": added_total,
+                    "removed": removed_total,
+                    "files": files,
+                    "files_total": files_total,
+                    "hunks": hunks,
+                }),
+                Counts::new(added_total + removed_total, shown),
+            )
         }
-        _ => format!("git log: {total} commit(s)"),
+        _ => {
+            // git_log: subject lines only, capped (plan §8). The
+            // template already requests --oneline; split hash/subject
+            // and truncate subjects so bodies can never leak in.
+            let cap = (args.max_count as usize).min(20);
+            let commits: Vec<Value> = lines
+                .iter()
+                .take(cap)
+                .map(|line| {
+                    let (hash, subject) = line.split_once(' ').unwrap_or((line, ""));
+                    json!({"hash": hash, "subject": clean(subject, 120)})
+                })
+                .collect();
+            let shown = commits.len() as u64;
+            (
+                format!("git log: {total} commit(s)"),
+                json!({"template": "git_log", "commits": commits}),
+                Counts::new(total, shown),
+            )
+        }
     };
-    let mut outcome = ToolOutcome::ok(
-        summary,
-        json!({"template": args.template, "lines": shown_lines}),
-        Counts::new(total, shown),
-        raw,
-    );
+    let mut outcome = ToolOutcome::ok(summary, data, counts, raw);
     outcome.raw_truncated = raw_truncated;
     outcome.contains_secret_patterns = secret;
     outcome.exit_status = exit_status;
@@ -451,5 +550,90 @@ mod tests {
             );
         }
         assert!(!dir.path().join("pwned").exists());
+    }
+    #[test]
+    fn git_filtering_depth_large_outputs() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        git(&["init", "-q"], dir.path());
+        std::fs::write(dir.path().join("tracked.txt"), "seed\n").unwrap();
+        git(&["add", "tracked.txt"], dir.path());
+        git(&["commit", "-qm", "seed subject"], dir.path());
+        for i in 0..25 {
+            git(
+                &[
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "-m",
+                    &format!("subject {i}"),
+                ],
+                dir.path(),
+            );
+        }
+        for i in 0..60 {
+            std::fs::write(dir.path().join(format!("untracked{i:02}.txt")), "x").unwrap();
+        }
+        let big: String = (0..400).map(|i| format!("changed line {i}\n")).collect();
+        std::fs::write(dir.path().join("tracked.txt"), big).unwrap();
+
+        let mut gate = gate_for(dir.path(), Mode::Audit);
+        gate.set_task("task_TEST");
+        let mut approve = ApproveOnce;
+
+        let out = gate.process(
+            "shell_template",
+            r#"{"template":"git_status"}"#,
+            &mut approve,
+            0,
+        );
+        assert_eq!(
+            out.envelope.status,
+            crate::Status::Ok,
+            "{}",
+            out.envelope.summary
+        );
+        assert_eq!(out.envelope.data["counts_by_state"]["untracked"], 60);
+        assert_eq!(out.envelope.data["counts_by_state"]["modified"], 1);
+        assert!(out.envelope.data["paths"].as_array().unwrap().len() <= 20);
+        assert!(out.envelope.counts.truncated);
+        let est = rustysec_token::estimate_tokens(&out.envelope.data.to_string());
+        assert!(
+            est <= 450,
+            "git_status data estimate {est} over ~300 target"
+        );
+
+        let out = gate.process(
+            "shell_template",
+            r#"{"template":"git_diff"}"#,
+            &mut approve,
+            0,
+        );
+        assert_eq!(out.envelope.data["added"], 400);
+        assert_eq!(out.envelope.data["files"][0]["path"], "tracked.txt");
+        assert_eq!(out.envelope.data["files"][0]["added"], 400);
+        assert!(out.envelope.data["hunks"].as_array().unwrap().len() <= 40);
+        let est = rustysec_token::estimate_tokens(&out.envelope.data.to_string());
+        assert!(est <= 900, "git_diff data estimate {est} over ~600 target");
+
+        let out = gate.process(
+            "shell_template",
+            r#"{"template":"git_log","max_count":50}"#,
+            &mut approve,
+            0,
+        );
+        let commits = out.envelope.data["commits"].as_array().unwrap();
+        assert!(commits.len() <= 20, "subject-only cap");
+        assert!(
+            commits[0]["subject"]
+                .as_str()
+                .unwrap()
+                .starts_with("subject")
+        );
+        assert!(out.envelope.counts.truncated);
+        let est = rustysec_token::estimate_tokens(&out.envelope.data.to_string());
+        assert!(est <= 450, "git_log data estimate {est} over ~300 target");
     }
 }

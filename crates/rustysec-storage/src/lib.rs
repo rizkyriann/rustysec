@@ -1,12 +1,15 @@
 //! SQLite storage via rusqlite. Phase 1 tables (sessions, tasks,
 //! usage_records) + Phase 2 migration 0002 (tool_executions, approvals,
-//! audit_events, evidence). No transcript content is ever stored.
+//! audit_events, evidence) + Phase 4 migration 0003 (cache_entries,
+//! estimator columns on usage_records). No transcript content is ever
+//! stored; cache payloads are redacted envelopes only (plan §9.3).
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 2;
+pub const CURRENT_SCHEMA_VERSION: i64 = 3;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -46,10 +49,14 @@ pub struct UsageRow {
     pub api_calls: u64,
     pub latency_ms: Option<u64>,
     pub routing_reason: Option<String>,
+    /// Pre-flight estimator figures (migration 0003, plan §11); None
+    /// when no estimate was recorded (all pre-Phase-4 rows).
+    pub est_input_tokens: Option<u64>,
+    pub est_output_tokens: Option<u64>,
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Totals {
     pub calls: u64,
     pub input_tokens: u64,
@@ -58,6 +65,59 @@ pub struct Totals {
     pub estimated_cost_usd: f64,
     pub estimated_records: u64,
     pub records: u64,
+}
+
+/// One `cache_entries` row (migration 0003, plan §9.3). Exactly one of
+/// `payload_json` (compact redacted envelope) / `payload_ref`
+/// (evidence id for large payloads) is normally set; eviction deletes
+/// this row only, never the referenced evidence.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheEntry {
+    pub key: String,
+    /// tool-output | file-hash | fingerprint | analysis
+    pub kind: String,
+    pub tool: Option<String>,
+    pub target: Option<String>,
+    pub scope_hash: String,
+    pub payload_json: Option<String>,
+    pub payload_ref: Option<String>,
+    pub evidence_id: Option<String>,
+    pub size_bytes: u64,
+    pub created_at: String,
+    pub expires_at: String,
+    pub last_accessed_at: String,
+    pub hit_count: u64,
+}
+
+/// Aggregate cache state for `rustysec usage` (plan §11). Misses are
+/// not persisted (no column in the §9.3 schema); the caller tracks
+/// them per run if it wants a hit rate.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CacheStats {
+    pub entries: u64,
+    pub total_bytes: u64,
+    /// Sum of per-entry hit counts.
+    pub hits: u64,
+    pub expired_entries: u64,
+}
+
+/// Usage totals for one group key (phase or task id).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageGroup {
+    pub key: String,
+    pub totals: Totals,
+}
+
+/// Estimator-vs-reported delta over records where both are known
+/// (plan §11). Deltas are signed percent: (estimate - actual) /
+/// actual * 100, median across samples. `estimated` records (where
+/// the "actual" is itself an estimate) are excluded.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EstimatorDelta {
+    pub input_samples: u64,
+    pub median_input_delta_percent: Option<f64>,
+    pub output_samples: u64,
+    pub median_output_delta_percent: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -252,8 +312,9 @@ impl Store {
             "INSERT INTO usage_records(
                 id, session_id, task_id, provider, model, tier, phase,
                 input_tokens, output_tokens, cached_tokens, estimated_cost_usd,
-                estimated, api_calls, latency_ms, routing_reason, created_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                estimated, api_calls, latency_ms, routing_reason,
+                est_input_tokens, est_output_tokens, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
             params![
                 r.id,
                 r.session_id,
@@ -270,6 +331,8 @@ impl Store {
                 r.api_calls as i64,
                 r.latency_ms.map(|v| v as i64),
                 r.routing_reason,
+                r.est_input_tokens.map(|v| v as i64),
+                r.est_output_tokens.map(|v| v as i64),
                 r.created_at,
             ],
         )?;
@@ -279,11 +342,13 @@ impl Store {
     pub fn usage_rows(&self, session_id: Option<&str>) -> Result<Vec<UsageRow>, StorageError> {
         let sql_all = "SELECT id, session_id, task_id, provider, model, tier, phase,
                               input_tokens, output_tokens, cached_tokens, estimated_cost_usd,
-                              estimated, api_calls, latency_ms, routing_reason, created_at
+                              estimated, api_calls, latency_ms, routing_reason,
+                              est_input_tokens, est_output_tokens, created_at
                        FROM usage_records ORDER BY created_at, id";
         let sql_session = "SELECT id, session_id, task_id, provider, model, tier, phase,
                               input_tokens, output_tokens, cached_tokens, estimated_cost_usd,
-                              estimated, api_calls, latency_ms, routing_reason, created_at
+                              estimated, api_calls, latency_ms, routing_reason,
+                              est_input_tokens, est_output_tokens, created_at
                        FROM usage_records WHERE session_id = ?1 ORDER BY created_at, id";
         let mut stmt = self.conn.prepare(if session_id.is_some() {
             sql_session
@@ -307,7 +372,9 @@ impl Store {
                 api_calls: row.get::<_, i64>(12)? as u64,
                 latency_ms: row.get::<_, Option<i64>>(13)?.map(|v| v as u64),
                 routing_reason: row.get(14)?,
-                created_at: row.get(15)?,
+                est_input_tokens: row.get::<_, Option<i64>>(15)?.map(|v| v as u64),
+                est_output_tokens: row.get::<_, Option<i64>>(16)?.map(|v| v as u64),
+                created_at: row.get(17)?,
             })
         };
         let rows = match session_id {
@@ -481,6 +548,267 @@ impl Store {
         Ok(out)
     }
 
+    // ------------------------------------------------------------ cache
+
+    /// Insert or replace a cache entry. Replacement resets the row to
+    /// the supplied values (callers pass `hit_count: 0` for a fresh
+    /// payload). Eviction is the caller's job (`cache_evict_lru`)
+    /// after putting, so the size cap is enforced in one place.
+    pub fn cache_put(&self, e: &CacheEntry) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO cache_entries(key, kind, tool, target, scope_hash,
+                payload_json, payload_ref, evidence_id, size_bytes,
+                created_at, expires_at, last_accessed_at, hit_count)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+             ON CONFLICT(key) DO UPDATE SET
+                kind=excluded.kind, tool=excluded.tool, target=excluded.target,
+                scope_hash=excluded.scope_hash, payload_json=excluded.payload_json,
+                payload_ref=excluded.payload_ref, evidence_id=excluded.evidence_id,
+                size_bytes=excluded.size_bytes, created_at=excluded.created_at,
+                expires_at=excluded.expires_at,
+                last_accessed_at=excluded.last_accessed_at,
+                hit_count=excluded.hit_count",
+            params![
+                e.key,
+                e.kind,
+                e.tool,
+                e.target,
+                e.scope_hash,
+                e.payload_json,
+                e.payload_ref,
+                e.evidence_id,
+                e.size_bytes as i64,
+                e.created_at,
+                e.expires_at,
+                e.last_accessed_at,
+                e.hit_count as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Fetch a live entry. Expiry is checked here against `now`
+    /// (RFC 3339 UTC, injectable for tests): an expired row is
+    /// deleted and reported as a miss, never served. Does not touch
+    /// `last_accessed_at`/`hit_count` — the caller records the hit
+    /// with `cache_touch` only once it actually serves the payload
+    /// (after revalidation), so poisoned rows do not gain hits.
+    pub fn cache_get(&self, key: &str, now: &str) -> Result<Option<CacheEntry>, StorageError> {
+        let entry = self
+            .conn
+            .query_row(
+                "SELECT key, kind, tool, target, scope_hash, payload_json,
+                        payload_ref, evidence_id, size_bytes, created_at,
+                        expires_at, last_accessed_at, hit_count
+                 FROM cache_entries WHERE key = ?1",
+                params![key],
+                |row| {
+                    Ok(CacheEntry {
+                        key: row.get(0)?,
+                        kind: row.get(1)?,
+                        tool: row.get(2)?,
+                        target: row.get(3)?,
+                        scope_hash: row.get(4)?,
+                        payload_json: row.get(5)?,
+                        payload_ref: row.get(6)?,
+                        evidence_id: row.get(7)?,
+                        size_bytes: row.get::<_, i64>(8)? as u64,
+                        created_at: row.get(9)?,
+                        expires_at: row.get(10)?,
+                        last_accessed_at: row.get(11)?,
+                        hit_count: row.get::<_, i64>(12)? as u64,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(entry) = entry else {
+            return Ok(None);
+        };
+        // datetime() normalizes fractional seconds; second precision
+        // is ample for hour-scale TTLs.
+        let live: i64 = self.conn.query_row(
+            "SELECT datetime(?1) > datetime(?2)",
+            params![entry.expires_at, now],
+            |r| r.get(0),
+        )?;
+        if live == 0 {
+            self.cache_delete(key)?;
+            return Ok(None);
+        }
+        Ok(Some(entry))
+    }
+
+    /// Record a served hit: bump `hit_count`, refresh recency.
+    /// Returns false when the key no longer exists.
+    pub fn cache_touch(&self, key: &str, now: &str) -> Result<bool, StorageError> {
+        let n = self.conn.execute(
+            "UPDATE cache_entries
+             SET hit_count = hit_count + 1, last_accessed_at = ?2
+             WHERE key = ?1",
+            params![key, now],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn cache_delete(&self, key: &str) -> Result<bool, StorageError> {
+        let n = self
+            .conn
+            .execute("DELETE FROM cache_entries WHERE key = ?1", params![key])?;
+        Ok(n > 0)
+    }
+
+    /// Delete every expired row; returns how many were removed.
+    pub fn cache_purge_expired(&self, now: &str) -> Result<u64, StorageError> {
+        let n = self.conn.execute(
+            "DELETE FROM cache_entries WHERE datetime(expires_at) <= datetime(?1)",
+            params![now],
+        )?;
+        Ok(n as u64)
+    }
+
+    /// Evict least-recently-accessed entries until total size fits
+    /// `max_bytes`; returns the evicted count. Only cache rows are
+    /// deleted — evidence referenced via `payload_ref`/`evidence_id`
+    /// is never touched (plan §9.4).
+    pub fn cache_evict_lru(&self, max_bytes: u64) -> Result<u64, StorageError> {
+        let mut evicted = 0u64;
+        loop {
+            let total: i64 = self.conn.query_row(
+                "SELECT COALESCE(SUM(size_bytes), 0) FROM cache_entries",
+                [],
+                |r| r.get(0),
+            )?;
+            if total as u64 <= max_bytes {
+                return Ok(evicted);
+            }
+            let oldest: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT key FROM cache_entries
+                     ORDER BY datetime(last_accessed_at) ASC, key ASC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(key) = oldest else {
+                return Ok(evicted);
+            };
+            self.cache_delete(&key)?;
+            evicted += 1;
+        }
+    }
+
+    pub fn cache_stats(&self, now: &str) -> Result<CacheStats, StorageError> {
+        let (entries, total_bytes, hits, expired): (i64, i64, i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(size_bytes),0),
+                    COALESCE(SUM(hit_count),0),
+                    COALESCE(SUM(CASE WHEN datetime(expires_at) <= datetime(?1)
+                                      THEN 1 ELSE 0 END),0)
+             FROM cache_entries",
+            params![now],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        Ok(CacheStats {
+            entries: entries as u64,
+            total_bytes: total_bytes as u64,
+            hits: hits as u64,
+            expired_entries: expired as u64,
+        })
+    }
+
+    // ------------------------------------------------- usage aggregates
+
+    /// Totals grouped by budget phase, optionally within one session.
+    pub fn usage_by_phase(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<Vec<UsageGroup>, StorageError> {
+        let rows = self.usage_rows(session_id)?;
+        Ok(group_totals(&rows, |r| r.phase.clone()))
+    }
+
+    /// Totals grouped by task within one session.
+    pub fn usage_by_task(&self, session_id: &str) -> Result<Vec<UsageGroup>, StorageError> {
+        let rows = self.usage_rows(Some(session_id))?;
+        Ok(group_totals(&rows, |r| r.task_id.clone()))
+    }
+
+    /// Median estimator-vs-reported delta (plan §11), optionally
+    /// within one session.
+    pub fn estimator_delta(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<EstimatorDelta, StorageError> {
+        let rows = self.usage_rows(session_id)?;
+        let mut input: Vec<f64> = Vec::new();
+        let mut output: Vec<f64> = Vec::new();
+        for r in &rows {
+            if r.estimated {
+                continue; // "actual" is itself an estimate
+            }
+            if let (Some(est), actual) = (r.est_input_tokens, r.input_tokens)
+                && actual > 0
+            {
+                input.push((est as f64 - actual as f64) / actual as f64 * 100.0);
+            }
+            if let (Some(est), actual) = (r.est_output_tokens, r.output_tokens)
+                && actual > 0
+            {
+                output.push((est as f64 - actual as f64) / actual as f64 * 100.0);
+            }
+        }
+        Ok(EstimatorDelta {
+            input_samples: input.len() as u64,
+            median_input_delta_percent: median(&mut input),
+            output_samples: output.len() as u64,
+            median_output_delta_percent: median(&mut output),
+        })
+    }
+
+    // --------------------------------------------------------- evidence
+
+    pub fn evidence_by_id(&self, id: &str) -> Result<Option<EvidenceRow>, StorageError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, session_id, tool_execution_id, kind, path, sha256,
+                        size_bytes, truncated, contains_secret_patterns, created_at
+                 FROM evidence WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok(EvidenceRow {
+                        id: row.get(0)?,
+                        session_id: row.get(1)?,
+                        tool_execution_id: row.get(2)?,
+                        kind: row.get(3)?,
+                        path: row.get(4)?,
+                        sha256: row.get(5)?,
+                        size_bytes: row.get::<_, i64>(6)? as u64,
+                        truncated: row.get::<_, i64>(7)? != 0,
+                        contains_secret_patterns: row.get::<_, i64>(8)? != 0,
+                        created_at: row.get(9)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Evidence row + raw bytes, for the `evidence_slice` tool. The
+    /// caller must confine access to the owning session before
+    /// slicing (tools crate `evidence::check_session`).
+    pub fn read_evidence(&self, id: &str) -> Result<Option<(EvidenceRow, Vec<u8>)>, StorageError> {
+        let Some(row) = self.evidence_by_id(id)? else {
+            return Ok(None);
+        };
+        let abs = self.data_dir().join(&row.path);
+        let bytes = std::fs::read(&abs).map_err(|e| StorageError::Io {
+            path: abs,
+            source: e,
+        })?;
+        Ok(Some((row, bytes)))
+    }
+
     pub fn session_totals(&self, session_id: &str) -> Result<Totals, StorageError> {
         let rows = self.usage_rows(Some(session_id))?;
         Ok(totals_of(&rows))
@@ -501,6 +829,48 @@ pub fn totals_of(rows: &[UsageRow]) -> Totals {
         }
     }
     t
+}
+
+fn group_totals(rows: &[UsageRow], key: impl Fn(&UsageRow) -> String) -> Vec<UsageGroup> {
+    let mut groups: Vec<UsageGroup> = Vec::new();
+    for row in rows {
+        let k = key(row);
+        let group = match groups.iter_mut().find(|g| g.key == k) {
+            Some(g) => g,
+            None => {
+                groups.push(UsageGroup {
+                    key: k,
+                    totals: Totals::default(),
+                });
+                groups.last_mut().expect("just pushed")
+            }
+        };
+        let t = &mut group.totals;
+        t.records += 1;
+        t.calls += row.api_calls;
+        t.input_tokens += row.input_tokens;
+        t.output_tokens += row.output_tokens;
+        t.cached_tokens += row.cached_tokens;
+        t.estimated_cost_usd += row.estimated_cost_usd;
+        if row.estimated {
+            t.estimated_records += 1;
+        }
+    }
+    groups.sort_by(|a, b| a.key.cmp(&b.key));
+    groups
+}
+
+fn median(values: &mut [f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mid = values.len() / 2;
+    if values.len() % 2 == 1 {
+        Some(values[mid])
+    } else {
+        Some((values[mid - 1] + values[mid]) / 2.0)
+    }
 }
 
 fn current_version(conn: &Connection) -> Result<i64, StorageError> {
@@ -599,6 +969,36 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), StorageError> {
         )?;
         tx.commit()?;
     }
+
+    if from < 3 {
+        // Phase 4 (plan §9.3): persistent cache + estimator columns.
+        // Forward-only like 0002; Store::open already took the
+        // pre-migration backup for existing databases.
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE cache_entries(
+                 key TEXT PRIMARY KEY,
+                 kind TEXT NOT NULL,
+                 tool TEXT, target TEXT,
+                 scope_hash TEXT NOT NULL,
+                 payload_json TEXT,
+                 payload_ref TEXT,
+                 evidence_id TEXT,
+                 size_bytes INTEGER NOT NULL,
+                 created_at TEXT NOT NULL, expires_at TEXT NOT NULL,
+                 last_accessed_at TEXT NOT NULL,
+                 hit_count INTEGER NOT NULL DEFAULT 0);
+             CREATE INDEX idx_cache_expires ON cache_entries(expires_at);
+             CREATE INDEX idx_cache_last_accessed ON cache_entries(last_accessed_at);
+             ALTER TABLE usage_records ADD COLUMN est_input_tokens INTEGER;
+             ALTER TABLE usage_records ADD COLUMN est_output_tokens INTEGER;",
+        )?;
+        tx.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES (3, ?1)",
+            params![rustysec_core::now_rfc3339()],
+        )?;
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -623,6 +1023,8 @@ mod tests {
             api_calls: 1,
             latency_ms: Some(10),
             routing_reason: Some("default-tier".into()),
+            est_input_tokens: Some(2000),
+            est_output_tokens: Some(400),
             created_at: rustysec_core::now_rfc3339(),
         }
     }
@@ -716,7 +1118,10 @@ mod tests {
             path.with_extension("db.bak-1").exists(),
             "pre-migration backup"
         );
-        assert_eq!(current_version(&store.conn).unwrap(), 2);
+        assert_eq!(
+            current_version(&store.conn).unwrap(),
+            CURRENT_SCHEMA_VERSION
+        );
         store
             .create_session("sess_P2", "audit", "assisted")
             .unwrap();
@@ -768,7 +1173,10 @@ mod tests {
         // Reopen idempotent.
         drop(store);
         let store = Store::open(&path).unwrap();
-        assert_eq!(current_version(&store.conn).unwrap(), 2);
+        assert_eq!(
+            current_version(&store.conn).unwrap(),
+            CURRENT_SCHEMA_VERSION
+        );
     }
 
     #[test]
@@ -790,5 +1198,244 @@ mod tests {
             Err(e) => panic!("wrong error: {e}"),
             Ok(_) => panic!("newer db opened"),
         }
+    }
+    fn cache_entry(
+        key: &str,
+        size: u64,
+        created: &str,
+        expires: &str,
+        accessed: &str,
+    ) -> CacheEntry {
+        CacheEntry {
+            key: key.into(),
+            kind: "tool-output".into(),
+            tool: Some("fs_list".into()),
+            target: Some(".".into()),
+            scope_hash: "scopehash".into(),
+            payload_json: Some("{\"ok\":true}".into()),
+            payload_ref: None,
+            evidence_id: Some("ev_TEST".into()),
+            size_bytes: size,
+            created_at: created.into(),
+            expires_at: expires.into(),
+            last_accessed_at: accessed.into(),
+            hit_count: 0,
+        }
+    }
+
+    #[test]
+    fn cache_crud_ttl_touch_stats_and_lru_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("rustysec.db")).unwrap();
+        assert_eq!(
+            current_version(&store.conn).unwrap(),
+            3,
+            "fresh DB reaches 3"
+        );
+        let now = "2026-12-10T12:00:00Z";
+        store
+            .cache_put(&cache_entry(
+                "k1",
+                100,
+                now,
+                "2026-12-11T12:00:00Z",
+                "2026-12-10T10:00:00Z",
+            ))
+            .unwrap();
+        store
+            .cache_put(&cache_entry(
+                "k2",
+                200,
+                now,
+                "2026-12-11T12:00:00Z",
+                "2026-12-10T11:00:00Z",
+            ))
+            .unwrap();
+        store
+            .cache_put(&cache_entry(
+                "k3",
+                300,
+                now,
+                "2026-12-10T11:00:00Z",
+                "2026-12-10T09:00:00Z",
+            ))
+            .unwrap();
+        // Live hit; get alone does not count as a hit.
+        let got = store.cache_get("k1", now).unwrap().expect("live entry");
+        assert_eq!(got.hit_count, 0);
+        assert!(store.cache_touch("k1", now).unwrap());
+        assert!(store.cache_touch("k1", now).unwrap());
+        assert!(!store.cache_touch("missing", now).unwrap());
+        assert_eq!(store.cache_get("k1", now).unwrap().unwrap().hit_count, 2);
+        // Expired: miss + row deleted.
+        assert!(store.cache_get("k3", now).unwrap().is_none());
+        let stats = store.cache_stats(now).unwrap();
+        assert_eq!((stats.entries, stats.total_bytes, stats.hits), (2, 300, 2));
+        // LRU: k1 was touched at `now`, k2 last accessed 11:00 -> k2 goes first.
+        assert_eq!(store.cache_evict_lru(150).unwrap(), 1);
+        assert!(store.cache_get("k2", now).unwrap().is_none());
+        assert!(store.cache_get("k1", now).unwrap().is_some());
+        assert_eq!(store.cache_evict_lru(0).unwrap(), 1);
+        assert_eq!(store.cache_stats(now).unwrap().entries, 0);
+        // Purge + delete.
+        store
+            .cache_put(&cache_entry("old", 1, now, "2026-12-10T11:59:59Z", now))
+            .unwrap();
+        assert_eq!(store.cache_stats(now).unwrap().expired_entries, 1);
+        assert_eq!(store.cache_purge_expired(now).unwrap(), 1);
+        assert!(!store.cache_delete("old").unwrap());
+        // payload_ref rows: eviction removes the row, not evidence.
+        store.create_session("sess_C", "audit", "assisted").unwrap();
+        store.create_task("task_C", "sess_C").unwrap();
+        let ev = store
+            .write_evidence("sess_C", None, "ev_KEEPME", b"raw", "h", false, false)
+            .unwrap();
+        let mut big = cache_entry("big", 10_000, now, "2026-12-11T12:00:00Z", now);
+        big.payload_json = None;
+        big.payload_ref = Some(ev.id.clone());
+        big.evidence_id = Some(ev.id.clone());
+        store.cache_put(&big).unwrap();
+        assert_eq!(store.cache_evict_lru(0).unwrap(), 1);
+        let (row, bytes) = store.read_evidence(&ev.id).unwrap().expect("evidence kept");
+        assert_eq!(row.session_id, "sess_C");
+        assert_eq!(bytes, b"raw");
+    }
+
+    #[test]
+    fn migration_0002_to_0003_preserves_data_with_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rustysec.db");
+        // Schema-2 fixture: migrate a fresh DB, then rewind the
+        // version marker and drop 0003 artifacts to simulate Phase 3.
+        {
+            let store = Store::open(&path).unwrap();
+            store
+                .create_session("sess_P3", "audit", "assisted")
+                .unwrap();
+            store.create_task("task_P3", "sess_P3").unwrap();
+            let mut r = row("sess_P3", "task_P3");
+            r.est_input_tokens = None;
+            r.est_output_tokens = None;
+            // Insert through raw SQL without the 0003 columns, as a
+            // Phase 3 binary would have.
+            store
+                .conn
+                .execute(
+                    "INSERT INTO usage_records(id, session_id, task_id, provider, model,
+                        tier, phase, input_tokens, output_tokens, cached_tokens,
+                        estimated_cost_usd, estimated, api_calls, latency_ms,
+                        routing_reason, created_at)
+                     VALUES (?1,'sess_P3','task_P3','p','m','standard','analysis',
+                             100,50,0,0.0,0,1,NULL,NULL,'2026-12-10T00:00:00Z')",
+                    params![r.id],
+                )
+                .unwrap();
+            store
+                .conn
+                .execute_batch(
+                    "DROP TABLE cache_entries;
+                     ALTER TABLE usage_records DROP COLUMN est_input_tokens;
+                     ALTER TABLE usage_records DROP COLUMN est_output_tokens;
+                     DELETE FROM schema_migrations WHERE version = 3;",
+                )
+                .unwrap();
+            assert_eq!(current_version(&store.conn).unwrap(), 2);
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(current_version(&store.conn).unwrap(), 3);
+        assert!(
+            path.with_extension("db.bak-2").exists(),
+            "pre-migration backup"
+        );
+        let rows = store.usage_rows(None).unwrap();
+        assert_eq!(rows.len(), 1, "Phase 3 data preserved");
+        assert_eq!(rows[0].input_tokens, 100);
+        assert_eq!(rows[0].est_input_tokens, None, "old rows have no estimate");
+        // New columns + cache table usable after upgrade.
+        store.insert_usage(&row("sess_P3", "task_P3")).unwrap();
+        assert_eq!(
+            store.usage_rows(None).unwrap()[1].est_input_tokens,
+            Some(2000)
+        );
+        store
+            .cache_put(&cache_entry(
+                "k",
+                1,
+                "2026-12-10T00:00:00Z",
+                "2027-01-01T00:00:00Z",
+                "2026-12-10T00:00:00Z",
+            ))
+            .unwrap();
+        // Indexes from plan §9.3 exist.
+        let mut stmt = store
+            .conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='cache_entries'",
+            )
+            .unwrap();
+        let idx: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(idx.iter().any(|i| i == "idx_cache_expires"), "{idx:?}");
+        assert!(
+            idx.iter().any(|i| i == "idx_cache_last_accessed"),
+            "{idx:?}"
+        );
+    }
+
+    #[test]
+    fn usage_aggregates_by_phase_task_and_estimator_delta() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("rustysec.db")).unwrap();
+        store.create_session("sess_A", "audit", "assisted").unwrap();
+        store.create_task("task_1", "sess_A").unwrap();
+        store.create_task("task_2", "sess_A").unwrap();
+        let mut a = row("sess_A", "task_1"); // analysis, in 1834 est 2000, out 412 est 400
+        a.phase = "analysis".into();
+        store.insert_usage(&a).unwrap();
+        let mut b = row("sess_A", "task_2");
+        b.phase = "planning".into();
+        b.input_tokens = 100;
+        b.est_input_tokens = Some(90); // -10%
+        b.output_tokens = 50;
+        b.est_output_tokens = Some(50); // 0%
+        store.insert_usage(&b).unwrap();
+        let mut c = row("sess_A", "task_2");
+        c.phase = "planning".into();
+        c.estimated = true; // excluded from delta
+        c.est_input_tokens = Some(999_999);
+        store.insert_usage(&c).unwrap();
+
+        let by_phase = store.usage_by_phase(Some("sess_A")).unwrap();
+        assert_eq!(by_phase.len(), 2);
+        let planning = by_phase.iter().find(|g| g.key == "planning").unwrap();
+        assert_eq!(planning.totals.records, 2);
+        assert_eq!(store.usage_by_phase(None).unwrap().len(), 2);
+        let by_task = store.usage_by_task("sess_A").unwrap();
+        assert_eq!(by_task.len(), 2);
+        assert_eq!(
+            by_task
+                .iter()
+                .find(|g| g.key == "task_1")
+                .unwrap()
+                .totals
+                .input_tokens,
+            1834
+        );
+        let delta = store.estimator_delta(Some("sess_A")).unwrap();
+        assert_eq!(delta.input_samples, 2);
+        // median of (+9.05%, -10%) = -0.47%
+        let m = delta.median_input_delta_percent.unwrap();
+        assert!((m - -0.475).abs() < 0.01, "{m}");
+        assert_eq!(delta.output_samples, 2);
+        assert!(
+            store
+                .estimator_delta(Some("sess_none"))
+                .unwrap()
+                .median_input_delta_percent
+                .is_none()
+        );
     }
 }

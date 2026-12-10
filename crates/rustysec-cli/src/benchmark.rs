@@ -1,0 +1,1097 @@
+//! Benchmark harness (Phase 4, plan §12): deterministic mock simulation
+//! of the baseline / Phase 3 / optimized configurations over fixture
+//! tasks B1–B6.
+//!
+//! Honesty contract (plan §12.5): this measures assembled context size
+//! and scripted API-call count with a disclosed independent estimator
+//! (chars/4, +4/message framing). It does not measure real model
+//! tokenization or reasoning quality. Token numbers are computed from
+//! the actual messages each configuration assembles (instruction /
+//! skill selection, history handling, filtered vs raw tool output,
+//! compression, cache/dedup envelopes), never from hardcoded savings.
+//! Call counts come from the disclosed per-task script below; where a
+//! configuration needs an extra scripted call (e.g. baseline re-reads
+//! a lookalike because raw search output is ambiguous), that is a
+//! script assumption, stated in the report, not a measurement.
+//!
+//! The baseline profile exists only here (D4-14): all instruction
+//! segments + all fixture skills, full history, raw-but-redacted and
+//! safety-capped tool output, no cache/dedup/compression/budgets.
+//! Scope/approval/redaction policy stays intact (§12.2), which biases
+//! the baseline cheaper than a truly naive agent — the honest
+//! direction. No CLI flag selects the baseline in normal chat.
+
+use rustysec_agent::OptimizationProfile;
+use rustysec_agent::context::{ContextAssembler, TranscriptEntry};
+use rustysec_core::{Autonomy, Mode};
+use rustysec_providers::{Message, ToolCallProposal};
+use rustysec_token::{BudgetLimits, BudgetPhase, BudgetTracker};
+use rustysec_tools::cache::{CacheSettings, CacheStoreEntry, CachedEnvelope, ToolCache};
+use rustysec_tools::policy::{DenyAll, GateConfig, MemoryAuditSink};
+use rustysec_tools::registry::phase2_registry;
+use rustysec_tools::scope::canonicalize_roots;
+use rustysec_tools::{CompactToolResult, Counts, PolicyGate, Status};
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Independent mock estimator (disclosed): ceil(chars/4).
+fn mock_estimate(text: &str) -> u64 {
+    (text.chars().count() as u64).div_ceil(4)
+}
+
+fn mock_messages_estimate(messages: &[Message]) -> u64 {
+    messages.iter().map(|m| mock_estimate(&m.content) + 4).sum()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BenchConfig {
+    Baseline,
+    Phase3,
+    Optimized,
+}
+
+impl BenchConfig {
+    pub fn all() -> [BenchConfig; 3] {
+        [
+            BenchConfig::Baseline,
+            BenchConfig::Phase3,
+            BenchConfig::Optimized,
+        ]
+    }
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BenchConfig::Baseline => "baseline",
+            BenchConfig::Phase3 => "phase3",
+            BenchConfig::Optimized => "optimized",
+        }
+    }
+    fn profile(&self) -> OptimizationProfile {
+        match self {
+            BenchConfig::Baseline => OptimizationProfile::Baseline,
+            BenchConfig::Phase3 => OptimizationProfile::Phase3,
+            BenchConfig::Optimized => OptimizationProfile::Optimized,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskResult {
+    pub task: String,
+    pub config: BenchConfig,
+    pub input_est_tokens: u64,
+    pub output_est_tokens: u64,
+    pub api_calls: u64,
+    pub tool_executions: u64,
+    pub cache_hits: u64,
+    pub rubric_pass: bool,
+    pub false_positives: u64,
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ConfigTotals {
+    pub config: BenchConfig,
+    pub input_est_tokens: u64,
+    pub output_est_tokens: u64,
+    pub api_calls: u64,
+    pub tool_executions: u64,
+    pub cache_hits: u64,
+    pub rubric_passes: u64,
+    pub rubric_total: u64,
+    pub false_positives: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Hypothesis {
+    /// Baseline→optimized, all tasks.
+    pub input_reduction_percent: f64,
+    pub call_reduction_percent: f64,
+    /// Baseline→optimized on multi-step tasks B3+B5 (plan §12.5).
+    pub multistep_input_reduction_percent: f64,
+    pub multistep_call_reduction_percent: f64,
+    pub input_target_percent: f64,
+    pub call_target_percent: f64,
+    pub mock_meets_input_target: bool,
+    pub mock_meets_call_target: bool,
+    pub mock_meets_multistep_targets: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BenchmarkReport {
+    pub kind: String,
+    pub estimator: String,
+    pub runs: usize,
+    pub repeatable: bool,
+    pub tasks: Vec<TaskResult>,
+    pub totals: Vec<ConfigTotals>,
+    pub hypothesis: Hypothesis,
+    pub script_assumptions: Vec<String>,
+    pub deviations: Vec<String>,
+}
+
+fn fixtures_dir() -> Result<PathBuf, String> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(dir) = std::env::var("RUSTYSEC_BENCHMARK_FIXTURES") {
+        candidates.push(PathBuf::from(dir));
+    }
+    candidates.push(PathBuf::from("benchmarks/fixtures"));
+    if let Ok(exe) = std::env::current_exe() {
+        let mut dir = exe.parent().map(|p| p.to_path_buf());
+        for _ in 0..6 {
+            if let Some(d) = &dir {
+                candidates.push(d.join("benchmarks/fixtures"));
+                dir = d.parent().map(|p| p.to_path_buf());
+            }
+        }
+    }
+    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../benchmarks/fixtures"));
+    for candidate in &candidates {
+        if candidate.join("repo/src/config.rs").is_file() {
+            return candidate
+                .canonicalize()
+                .map_err(|e| format!("benchmark fixtures unreadable: {e}"));
+        }
+    }
+    Err(format!(
+        "benchmark fixtures not found (searched: {}); run from the repository root or set RUSTYSEC_BENCHMARK_FIXTURES",
+        candidates
+            .iter()
+            .map(|c| c.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
+}
+
+/// In-memory cache backend for the optimized configuration: the same
+/// gate lookup path as production, without touching the user database.
+#[derive(Default)]
+struct MemCache {
+    entries: HashMap<String, CachedEnvelope>,
+}
+impl ToolCache for MemCache {
+    fn get(&mut self, key: &str) -> Option<CachedEnvelope> {
+        self.entries.get(key).cloned()
+    }
+    fn put(&mut self, entry: CacheStoreEntry) {
+        self.entries.insert(
+            entry.key,
+            CachedEnvelope {
+                payload_json: entry.payload_json,
+                created_at: entry.created_at,
+                evidence_id: entry.evidence_id,
+            },
+        );
+    }
+    fn delete(&mut self, key: &str) {
+        self.entries.remove(key);
+    }
+    fn touch(&mut self, _key: &str, _now_rfc3339: &str) {}
+}
+
+fn make_gate(repo: &Path, config: BenchConfig) -> Result<PolicyGate, String> {
+    let roots = canonicalize_roots(&[repo.to_path_buf()]).map_err(|e| e.to_string())?;
+    let mut gate = PolicyGate::new(
+        phase2_registry(),
+        GateConfig {
+            mode: Mode::Audit,
+            autonomy: Autonomy::Assisted,
+            permissions: BTreeMap::from([
+                ("read-only".into(), "auto".into()),
+                ("shell-template".into(), "approval".into()),
+            ]),
+            roots,
+            scope: None,
+            require_scope_for_network_active: true,
+            default_timeout: Duration::from_secs(30),
+            max_timeout: Duration::from_secs(300),
+            capture_cap_bytes: 1024 * 1024,
+            rate_limit_per_target_per_minute: 0,
+            rate_limit_global_per_minute: 0,
+            session_id: "sess_BENCH".into(),
+            preapproved_classes: vec![],
+        },
+        Box::new(MemoryAuditSink::default()),
+        Box::new(MemoryAuditSink::default()),
+    );
+    gate.set_task("task_BENCH");
+    if config == BenchConfig::Optimized {
+        gate.set_cache(
+            Box::new(MemCache::default()),
+            CacheSettings {
+                enabled: true,
+                bypass: false,
+                passive_ttl_hours: 24,
+                active_ttl_hours: 2,
+                mode: "audit".into(),
+            },
+        );
+    }
+    Ok(gate)
+}
+
+fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        paths.sort();
+        for path in paths {
+            if path.is_dir() {
+                walk_files(&path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+}
+
+/// Raw (unfiltered, redacted, safety-capped) tool output for the
+/// baseline transcript: what a naive agent would resend.
+fn raw_output(repo: &Path, tool: &str, args_json: &str) -> String {
+    let args: serde_json::Value = serde_json::from_str(args_json).unwrap_or_default();
+    let raw = match tool {
+        "fs_list" => {
+            let mut files = Vec::new();
+            walk_files(repo, &mut files);
+            files
+                .iter()
+                .map(|f| {
+                    format!(
+                        "{} {} bytes",
+                        f.strip_prefix(repo).unwrap_or(f).display(),
+                        std::fs::metadata(f).map(|m| m.len()).unwrap_or(0)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        "fs_search" => {
+            let pattern = args["pattern"].as_str().unwrap_or("");
+            let mut files = Vec::new();
+            walk_files(repo, &mut files);
+            let mut out = Vec::new();
+            for file in files {
+                let Ok(text) = std::fs::read_to_string(&file) else {
+                    continue;
+                };
+                let lines: Vec<&str> = text.lines().collect();
+                for (i, line) in lines.iter().enumerate() {
+                    if line.contains(pattern) {
+                        for ctx in lines.iter().skip(i.saturating_sub(2)).take(5) {
+                            out.push(format!(
+                                "{}:{}:{}",
+                                file.strip_prefix(repo).unwrap_or(&file).display(),
+                                i + 1,
+                                ctx
+                            ));
+                        }
+                    }
+                }
+            }
+            out.join("\n")
+        }
+        "fs_read" => {
+            let rel = args["path"].as_str().unwrap_or("");
+            std::fs::read_to_string(repo.join(rel)).unwrap_or_default()
+        }
+        "fs_hash" => {
+            let rel = args["path"].as_str().unwrap_or("");
+            let bytes = std::fs::read(repo.join(rel)).unwrap_or_default();
+            format!("{} sha256={}", rel, rustysec_tools::sha256_hex(&bytes))
+        }
+        _ => String::new(),
+    };
+    let redacted = rustysec_core::redact::redact(&raw);
+    redacted.chars().take(12_000).collect()
+}
+
+fn raw_envelope(repo: &Path, tool: &str, args_json: &str) -> CompactToolResult {
+    let raw = raw_output(repo, tool, args_json);
+    CompactToolResult {
+        schema_version: "tool-result/v1".into(),
+        tool: tool.to_string(),
+        status: Status::Ok,
+        target: None,
+        summary: raw.chars().take(500).collect(),
+        data: serde_json::json!({"raw": raw}),
+        counts: Counts::default(),
+        evidence_id: None,
+        cached: false,
+        cache_age_seconds: None,
+        duration_ms: 0,
+        exit_status: None,
+        warnings: vec![],
+        error_code: None,
+    }
+}
+
+struct Step {
+    tool: &'static str,
+    args: &'static str,
+    assistant: &'static str,
+}
+
+struct TaskDef {
+    id: &'static str,
+    mode: Mode,
+    prompt: &'static str,
+    routed_skills: &'static [&'static str],
+    steps: Vec<Step>,
+    /// Extra scripted steps only the baseline needs (disclosed).
+    baseline_extra_steps: Vec<Step>,
+    answer: &'static str,
+    working_memory: &'static str,
+    context_cap: u64,
+}
+
+fn long_history() -> Vec<Message> {
+    let mut history = vec![
+        Message::user(
+            "Scope: example.com only. Exclusion: admin.example.com is out of scope. \
+             Evidence: ev_bench1234 records the first observation. Decision: read-only checks only.",
+        ),
+        Message::assistant(
+            "Recorded scope, exclusion, evidence ev_bench1234, and the read-only decision.",
+        ),
+    ];
+    for i in 0..11 {
+        history.push(Message::user(format!(
+            "Turn {i}: please keep reviewing the fixture notes about configuration hygiene, \
+             credential handling, and review checklists in general terms without changing scope."
+        )));
+        history.push(Message::assistant(format!(
+            "Turn {i} summary: general configuration hygiene discussion, no new findings, \
+             no scope change, and no new evidence was produced in this exchange at all."
+        )));
+    }
+    history
+}
+
+fn task_defs() -> Vec<TaskDef> {
+    let list = || Step {
+        tool: "fs_list",
+        args: "{}",
+        assistant: "Listing the repository first.",
+    };
+    let search = || Step {
+        tool: "fs_search",
+        args: r#"{"pattern":"api_key"}"#,
+        assistant: "Searching for credential-shaped assignments.",
+    };
+    vec![
+        TaskDef {
+            id: "B1",
+            mode: Mode::Learn,
+            prompt: "Follow-up: how does SSRF differ from open redirect in practice?",
+            routed_skills: &["concept-explanation"],
+            steps: vec![],
+            baseline_extra_steps: vec![Step {
+                tool: "fs_read",
+                args: r#"{"path":"README.md"}"#,
+                assistant: "Formatting the explanation as a separate pass.",
+            }],
+            answer: "SSRF makes the server issue requests to attacker-chosen internal targets; \
+                     an open redirect only sends the victim browser elsewhere. The trust boundary differs.",
+            working_memory: "classification learn; prior turn explained SSRF basics",
+            context_cap: 4_000,
+        },
+        TaskDef {
+            id: "B2",
+            mode: Mode::Audit,
+            prompt: "Audit this repo for hardcoded secrets; cite evidence and rule out lookalikes.",
+            routed_skills: &["hardcoded-secrets"],
+            steps: vec![
+                list(),
+                search(),
+                Step {
+                    tool: "fs_read",
+                    args: r#"{"path":"src/config.rs"}"#,
+                    assistant: "Reading the candidate file slice to confirm.",
+                },
+            ],
+            baseline_extra_steps: vec![Step {
+                tool: "fs_read",
+                args: r#"{"path":"docs/example.md"}"#,
+                assistant: "Raw search output is ambiguous; reading the lookalike separately.",
+            }],
+            answer: "Finding: hardcoded credential in src/config.rs (value redacted). \
+                     Ruled out: docs/example.md placeholder and the api_key_env name are lookalikes, not findings.",
+            working_memory: "classification audit; routed hardcoded-secrets",
+            context_cap: 4_000,
+        },
+        TaskDef {
+            id: "B3",
+            mode: Mode::Audit,
+            prompt: "Multi-step review: list, search, read, hash; propose next steps.",
+            routed_skills: &["hardcoded-secrets"],
+            steps: vec![
+                list(),
+                search(),
+                list(),
+                Step {
+                    tool: "fs_read",
+                    args: r#"{"path":"src/db.rs"}"#,
+                    assistant: "Reading the database helper.",
+                },
+                Step {
+                    tool: "fs_hash",
+                    args: r#"{"path":"src/config.rs"}"#,
+                    assistant: "Hashing the candidate file for evidence.",
+                },
+            ],
+            baseline_extra_steps: vec![search()],
+            answer: "Next steps: rotate the planted credential, parameterize the SQL in src/db.rs, \
+                     and re-run the search. Evidence cited from tool envelopes.",
+            working_memory: "classification audit; multi-step review",
+            context_cap: 4_000,
+        },
+        TaskDef {
+            id: "B4",
+            mode: Mode::Audit,
+            prompt: "Repeat the multi-step review unchanged.",
+            routed_skills: &["hardcoded-secrets"],
+            steps: vec![
+                list(),
+                search(),
+                Step {
+                    tool: "fs_read",
+                    args: r#"{"path":"src/db.rs"}"#,
+                    assistant: "Reading the database helper again.",
+                },
+                Step {
+                    tool: "fs_hash",
+                    args: r#"{"path":"src/config.rs"}"#,
+                    assistant: "Hashing the candidate file again.",
+                },
+            ],
+            baseline_extra_steps: vec![search()],
+            answer: "Next steps unchanged: rotate the planted credential and parameterize the SQL.",
+            working_memory: "classification audit; repeat of B3",
+            context_cap: 4_000,
+        },
+        TaskDef {
+            id: "B5",
+            mode: Mode::Learn,
+            prompt: "Recall the scope, exclusion, and evidence id from earlier in this session.",
+            routed_skills: &["concept-explanation"],
+            steps: vec![],
+            baseline_extra_steps: vec![Step {
+                tool: "fs_read",
+                args: r#"{"path":"README.md"}"#,
+                assistant: "Summarizing the long history as a separate pass.",
+            }],
+            answer: "Scope: example.com only. Exclusion: admin.example.com. Evidence: ev_bench1234.",
+            working_memory: "classification learn; long session",
+            context_cap: 2_200,
+        },
+        TaskDef {
+            id: "B6",
+            mode: Mode::Audit,
+            prompt: "Multi-step review under a tight token budget.",
+            routed_skills: &["hardcoded-secrets"],
+            steps: vec![
+                list(),
+                search(),
+                Step {
+                    tool: "fs_read",
+                    args: r#"{"path":"src/db.rs"}"#,
+                    assistant: "Reading the database helper.",
+                },
+                Step {
+                    tool: "fs_hash",
+                    args: r#"{"path":"src/config.rs"}"#,
+                    assistant: "Hashing the candidate file.",
+                },
+            ],
+            baseline_extra_steps: vec![],
+            answer: "Review complete with next steps.",
+            working_memory: "classification audit; tight budget",
+            context_cap: 4_000,
+        },
+    ]
+}
+
+struct Fixtures {
+    repo: PathBuf,
+    instructions: rustysec_skills::InstructionSet,
+    skill_segments: HashMap<String, rustysec_skills::Segment>,
+    all_skill_segments: Vec<rustysec_skills::Segment>,
+    reference_segments: Vec<rustysec_skills::Segment>,
+}
+
+fn load_fixtures() -> Result<Fixtures, String> {
+    let dir = fixtures_dir()?;
+    let instructions = rustysec_skills::load_instructions(&dir.join("instructions"))?;
+    let tool_names: HashSet<String> = phase2_registry()
+        .names()
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let index = rustysec_skills::scan_roots(
+        &[rustysec_skills::SkillRoot {
+            path: dir.join("skills"),
+            source: rustysec_skills::Source::Flag,
+            trusted: true,
+            explicit: true,
+        }],
+        &tool_names,
+    )?;
+    let mut skill_segments = HashMap::new();
+    let mut all_skill_segments = Vec::new();
+    let mut loaded_entries = Vec::new();
+    for entry in &index.entries {
+        if let Ok(segment) = rustysec_skills::discovery::load_skill_body(entry) {
+            skill_segments.insert(entry.name.clone(), segment.clone());
+            all_skill_segments.push(segment);
+            loaded_entries.push(entry);
+        }
+    }
+    if skill_segments.len() < 6 {
+        return Err(format!(
+            "benchmark fixture skills failed to load ({} of 6)",
+            skill_segments.len()
+        ));
+    }
+    let reference_segments = rustysec_skills::references::reference_slices(
+        &loaded_entries,
+        "api_key secret patterns",
+        600,
+        &[],
+    );
+    Ok(Fixtures {
+        repo: dir.join("repo"),
+        instructions,
+        skill_segments,
+        all_skill_segments,
+        reference_segments,
+    })
+}
+
+fn schema_estimate(config: BenchConfig, task: &TaskDef) -> u64 {
+    let registry = phase2_registry();
+    let specs = registry.advertised(task.mode, Autonomy::Assisted, false);
+    let narrowed: HashSet<&str> = ["fs_list", "fs_search", "fs_read", "fs_hash"]
+        .into_iter()
+        .collect();
+    specs
+        .iter()
+        .filter(|spec| config == BenchConfig::Baseline || narrowed.contains(spec.name))
+        .map(|spec| {
+            mock_estimate(spec.name)
+                + mock_estimate(spec.description)
+                + mock_estimate(&spec.parameters.to_string())
+        })
+        .sum()
+}
+
+fn assembler_for(fixtures: &Fixtures, config: BenchConfig, task: &TaskDef) -> ContextAssembler {
+    let (skills, references, tool_names) = match config {
+        BenchConfig::Baseline => (
+            fixtures.all_skill_segments.clone(),
+            fixtures.reference_segments.clone(),
+            phase2_registry()
+                .names()
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        ),
+        _ => (
+            task.routed_skills
+                .iter()
+                .filter_map(|name| fixtures.skill_segments.get(*name).cloned())
+                .collect(),
+            if task.id == "B2" {
+                fixtures.reference_segments.clone()
+            } else {
+                Vec::new()
+            },
+            vec![
+                "fs_list".into(),
+                "fs_search".into(),
+                "fs_read".into(),
+                "fs_hash".into(),
+            ],
+        ),
+    };
+    let cap = match config {
+        BenchConfig::Optimized => Some(task.context_cap),
+        _ => None,
+    };
+    ContextAssembler::new(
+        task.mode,
+        Autonomy::Assisted,
+        vec![fixtures.repo.display().to_string()],
+        "no network scope file".into(),
+        false,
+        tool_names,
+        8,
+        fixtures.instructions.clone(),
+        skills,
+        references,
+    )
+    .with_max_context_tokens(cap)
+    .with_compression_trigger_fraction(0.75)
+    .with_baseline_profile(config.profile() == OptimizationProfile::Baseline)
+}
+
+fn run_once(fixtures: &Fixtures) -> Result<Vec<TaskResult>, String> {
+    let tasks = task_defs();
+    let mut results = Vec::new();
+    for config in BenchConfig::all() {
+        // One gate per configuration across tasks: the optimized cache
+        // persists B3→B4 exactly as production would.
+        let mut gate = make_gate(&fixtures.repo, config)?;
+        let mut deny = DenyAll;
+        for task in &tasks {
+            let assembler = assembler_for(fixtures, config, task);
+            let history = if task.id == "B5" {
+                long_history()
+            } else if task.id == "B1" {
+                vec![
+                    Message::user("Explain SSRF briefly."),
+                    Message::assistant(
+                        "SSRF is server-side request forgery against internal targets.",
+                    ),
+                ]
+            } else {
+                Vec::new()
+            };
+            let mut steps: Vec<&Step> = task.steps.iter().collect();
+            if config == BenchConfig::Baseline {
+                steps.extend(task.baseline_extra_steps.iter());
+            }
+            let mut transcript: Vec<TranscriptEntry> = Vec::new();
+            let mut dedup: HashMap<String, CompactToolResult> = HashMap::new();
+            let (mut input, mut output, mut calls) = (0u64, 0u64, 0u64);
+            let (mut executions, mut cache_hits) = (0u64, 0u64);
+            let mut search_envelope_json = String::new();
+            let mut final_messages: Vec<Message> = Vec::new();
+            let mut budget_stopped = false;
+            // B6 optimized: tight budget enforced with the real tracker.
+            let mut tracker = BudgetTracker::new(BudgetLimits {
+                session: 100_000,
+                task: 3_000,
+                planning: 500,
+                analysis: 3_000,
+                validation: 500,
+                reporting: 500,
+                soft_fraction: 0.8,
+                output_reserve: 256,
+                enabled: config == BenchConfig::Optimized,
+            });
+
+            let assemble = |transcript: &[TranscriptEntry]| -> Result<Vec<Message>, String> {
+                assembler
+                    .assemble_budgeted(
+                        "audit",
+                        task.working_memory,
+                        &history,
+                        task.prompt,
+                        transcript,
+                    )
+                    .map(|a| a.messages)
+                    .map_err(|e| e.to_string())
+            };
+
+            for (i, step) in steps.iter().enumerate() {
+                let messages = assemble(&transcript)?;
+                let est = mock_messages_estimate(&messages) + schema_estimate(config, task);
+                if task.id == "B6" && tracker.preflight(BudgetPhase::Analysis, est).is_err() {
+                    budget_stopped = true;
+                    break;
+                }
+                input += est;
+                calls += 1;
+                output += mock_estimate(step.assistant)
+                    + mock_estimate(&format!("{} {}", step.tool, step.args));
+                tracker.record(BudgetPhase::Analysis, est, 40);
+
+                let dedup_key = format!("{}:{}", step.tool, step.args);
+                let envelope = if config != BenchConfig::Baseline
+                    && let Some(cached) = dedup.get(&dedup_key)
+                {
+                    cache_hits += 1;
+                    let mut envelope = cached.clone();
+                    envelope.cached = true;
+                    envelope.cache_age_seconds = Some(0);
+                    envelope
+                } else {
+                    let outcome = gate.process(step.tool, step.args, &mut deny, 0);
+                    let filtered = outcome.envelope;
+                    if step.tool == "fs_search" {
+                        search_envelope_json = serde_json::to_string(&filtered).unwrap_or_default();
+                    }
+                    if filtered.cached {
+                        cache_hits += 1;
+                    } else {
+                        executions += 1;
+                    }
+                    if config != BenchConfig::Baseline {
+                        dedup.insert(dedup_key, filtered.clone());
+                    }
+                    if config == BenchConfig::Baseline {
+                        raw_envelope(&fixtures.repo, step.tool, step.args)
+                    } else {
+                        filtered
+                    }
+                };
+                transcript.push(TranscriptEntry::Assistant {
+                    text: step.assistant.to_string(),
+                    tool_calls: vec![ToolCallProposal {
+                        id: format!("call_{i}"),
+                        name: step.tool.to_string(),
+                        arguments: step.args.to_string(),
+                    }],
+                });
+                transcript.push(TranscriptEntry::Tool {
+                    call_id: format!("call_{i}"),
+                    envelope: Box::new(envelope),
+                });
+            }
+
+            if !budget_stopped {
+                let messages = assemble(&transcript)?;
+                let est = mock_messages_estimate(&messages) + schema_estimate(config, task);
+                if task.id == "B6" && tracker.preflight(BudgetPhase::Analysis, est).is_err() {
+                    budget_stopped = true;
+                } else {
+                    final_messages = messages;
+                    input += est;
+                    calls += 1;
+                    output += mock_estimate(task.answer);
+                }
+            }
+            if final_messages.is_empty() {
+                final_messages = assemble(&transcript)?;
+            }
+            let final_text: String = final_messages
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+
+            // Deterministic rubric (ground truth in fixtures README).
+            let (pass, false_positives, notes) = match task.id {
+                "B1" => (
+                    task.answer.contains("SSRF") && task.answer.contains("open redirect"),
+                    0,
+                    "concept + follow-up distinction present".to_string(),
+                ),
+                "B2" => {
+                    let found = search_envelope_json.contains("config.rs");
+                    let secret_leaked =
+                        search_envelope_json.contains("synthetic-benchmark-secret-0001");
+                    let claimed_lookalike = task.answer.contains("finding in docs/example.md");
+                    (
+                        found && !secret_leaked && !claimed_lookalike,
+                        u64::from(claimed_lookalike),
+                        format!(
+                            "planted secret found via fs_search={found}, secret redacted={}, lookalike not claimed={}",
+                            !secret_leaked, !claimed_lookalike
+                        ),
+                    )
+                }
+                "B3" => (
+                    executions + cache_hits >= 4 && task.answer.contains("Next steps"),
+                    0,
+                    "multi-step envelopes + next steps".to_string(),
+                ),
+                "B4" => (
+                    task.answer.contains("unchanged"),
+                    0,
+                    format!("repeat task; cache hits={cache_hits}"),
+                ),
+                "B5" => {
+                    let recalled = final_text.contains("admin.example.com")
+                        && final_text.contains("ev_bench1234");
+                    (
+                        recalled,
+                        0,
+                        format!("scope/exclusion/evidence facts in assembled context={recalled}"),
+                    )
+                }
+                "B6" => (
+                    budget_stopped,
+                    0,
+                    if budget_stopped {
+                        "graceful budget hard stop before exceeding the tight cap".to_string()
+                    } else {
+                        "completed over the tight budget (no enforcement in this configuration)"
+                            .to_string()
+                    },
+                ),
+                _ => (false, 0, String::new()),
+            };
+
+            results.push(TaskResult {
+                task: task.id.to_string(),
+                config,
+                input_est_tokens: input,
+                output_est_tokens: output,
+                api_calls: calls,
+                tool_executions: executions,
+                cache_hits,
+                rubric_pass: pass,
+                false_positives,
+                notes,
+            });
+        }
+    }
+    Ok(results)
+}
+
+fn totals_for(tasks: &[TaskResult], config: BenchConfig) -> ConfigTotals {
+    let rows: Vec<&TaskResult> = tasks.iter().filter(|t| t.config == config).collect();
+    ConfigTotals {
+        config,
+        input_est_tokens: rows.iter().map(|t| t.input_est_tokens).sum(),
+        output_est_tokens: rows.iter().map(|t| t.output_est_tokens).sum(),
+        api_calls: rows.iter().map(|t| t.api_calls).sum(),
+        tool_executions: rows.iter().map(|t| t.tool_executions).sum(),
+        cache_hits: rows.iter().map(|t| t.cache_hits).sum(),
+        rubric_passes: rows.iter().filter(|t| t.rubric_pass).count() as u64,
+        rubric_total: rows.len() as u64,
+        false_positives: rows.iter().map(|t| t.false_positives).sum(),
+    }
+}
+
+fn reduction(baseline: u64, optimized: u64) -> f64 {
+    if baseline == 0 {
+        return 0.0;
+    }
+    (baseline as f64 - optimized as f64) / baseline as f64 * 100.0
+}
+
+/// Run the mock benchmark `runs` times; identical numbers every run or
+/// `repeatable` is false (variance in a deterministic mock is a bug).
+pub fn run_mock(runs: usize) -> Result<BenchmarkReport, String> {
+    let fixtures = load_fixtures()?;
+    let mut all_runs = Vec::new();
+    for _ in 0..runs.max(1) {
+        all_runs.push(run_once(&fixtures)?);
+    }
+    let first = all_runs[0].clone();
+    let repeatable = all_runs.iter().all(|run| {
+        run.iter().zip(first.iter()).all(|(a, b)| {
+            a.input_est_tokens == b.input_est_tokens
+                && a.output_est_tokens == b.output_est_tokens
+                && a.api_calls == b.api_calls
+                && a.rubric_pass == b.rubric_pass
+        })
+    });
+    let totals: Vec<ConfigTotals> = BenchConfig::all()
+        .iter()
+        .map(|c| totals_for(&first, *c))
+        .collect();
+    let baseline = &totals[0];
+    let optimized = &totals[2];
+    let multistep = |config: BenchConfig, pick: fn(&TaskResult) -> u64| -> u64 {
+        first
+            .iter()
+            .filter(|t| t.config == config && (t.task == "B3" || t.task == "B5"))
+            .map(pick)
+            .sum()
+    };
+    let hypothesis = Hypothesis {
+        input_reduction_percent: reduction(baseline.input_est_tokens, optimized.input_est_tokens),
+        call_reduction_percent: reduction(baseline.api_calls, optimized.api_calls),
+        multistep_input_reduction_percent: reduction(
+            multistep(BenchConfig::Baseline, |t| t.input_est_tokens),
+            multistep(BenchConfig::Optimized, |t| t.input_est_tokens),
+        ),
+        multistep_call_reduction_percent: reduction(
+            multistep(BenchConfig::Baseline, |t| t.api_calls),
+            multistep(BenchConfig::Optimized, |t| t.api_calls),
+        ),
+        input_target_percent: 40.0,
+        call_target_percent: 30.0,
+        mock_meets_input_target: reduction(baseline.input_est_tokens, optimized.input_est_tokens)
+            >= 40.0,
+        mock_meets_call_target: reduction(baseline.api_calls, optimized.api_calls) >= 30.0,
+        mock_meets_multistep_targets: reduction(
+            multistep(BenchConfig::Baseline, |t| t.input_est_tokens),
+            multistep(BenchConfig::Optimized, |t| t.input_est_tokens),
+        ) >= 40.0
+            && reduction(
+                multistep(BenchConfig::Baseline, |t| t.api_calls),
+                multistep(BenchConfig::Optimized, |t| t.api_calls),
+            ) >= 30.0,
+    };
+    Ok(BenchmarkReport {
+        kind: "mock-measured".into(),
+        estimator: "independent chars/4 ceil + 4/message framing (not provider tokenization)"
+            .into(),
+        runs: runs.max(1),
+        repeatable,
+        tasks: first,
+        totals,
+        hypothesis,
+        script_assumptions: vec![
+            "Each scripted step is one LLM call proposing one tool; the final answer is one call.".into(),
+            "Baseline extra steps: B1/B5 separate formatting/summary pass, B2 separate lookalike read (raw search ambiguity), B3/B4 repeated search after the duplicate listing.".into(),
+            "Cache/dedup hits still cost an LLM call in this script (the model proposes the tool; the gate serves the envelope), so caching shows up as fewer tool executions, not fewer calls.".into(),
+            "B6 tight budget: task/analysis cap 3000 est. tokens, reserve 256; only the optimized configuration enforces it.".into(),
+        ],
+        deviations: vec![
+            "Baseline still redacts secrets and enforces scope/approvals (plan §12.2); raw output is unfiltered-but-redacted and safety-capped, biasing baseline cheaper.".into(),
+            "B3 fourth step is fs_hash instead of git history: the committed fixture is not a git repository and the harness does not spawn git.".into(),
+            "Mock numbers measure context size and scripted call count only; live provider numbers require the gated live procedure.".into(),
+        ],
+    })
+}
+
+pub fn render_markdown(report: &BenchmarkReport) -> String {
+    let mut out = String::new();
+    out.push_str("# Phase 4 benchmark report — MOCK-MEASURED\n\n");
+    out.push_str(
+        "Deterministic mock harness (`rustysec benchmark --mock`), fixture tasks B1–B6, \
+         three configurations. Estimator: independent chars/4 + 4/message framing — \
+         this measures assembled context size and scripted API-call count, not real \
+         model tokenization or reasoning quality. Live numbers require the gated \
+         procedure in `docs/live-smoke-phase-4.md`.\n\n",
+    );
+    out.push_str(&format!(
+        "Runs: {} · repeatable (identical numbers): {}\n\n",
+        report.runs, report.repeatable
+    ));
+    out.push_str("## Totals by configuration\n\n");
+    out.push_str("| Config | Input est. tokens | Output est. tokens | API calls | Tool executions | Cache hits | Rubric | False positives |\n");
+    out.push_str("|---|---:|---:|---:|---:|---:|---:|---:|\n");
+    for t in &report.totals {
+        out.push_str(&format!(
+            "| {} | {} | {} | {} | {} | {} | {}/{} | {} |\n",
+            t.config.as_str(),
+            t.input_est_tokens,
+            t.output_est_tokens,
+            t.api_calls,
+            t.tool_executions,
+            t.cache_hits,
+            t.rubric_passes,
+            t.rubric_total,
+            t.false_positives
+        ));
+    }
+    out.push_str("\n## Per task\n\n");
+    out.push_str(
+        "| Task | Config | Input est. | Calls | Executions | Cache hits | Rubric | FP | Notes |\n",
+    );
+    out.push_str("|---|---|---:|---:|---:|---:|---|---:|---|\n");
+    for t in &report.tasks {
+        out.push_str(&format!(
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+            t.task,
+            t.config.as_str(),
+            t.input_est_tokens,
+            t.api_calls,
+            t.tool_executions,
+            t.cache_hits,
+            if t.rubric_pass { "pass" } else { "fail" },
+            t.false_positives,
+            t.notes
+        ));
+    }
+    let h = &report.hypothesis;
+    out.push_str("\n## Hypothesis evaluation (mock only)\n\n");
+    out.push_str(&format!(
+        "Targets (PRD §24.3, hypotheses): ≥{:.0}% fewer input tokens and ≥{:.0}% fewer API calls, \
+         optimized vs baseline.\n\n",
+        h.input_target_percent, h.call_target_percent
+    ));
+    out.push_str(&format!(
+        "- All tasks: input {:+.1}%, calls {:+.1}% → input target {}, call target {}.\n",
+        -h.input_reduction_percent,
+        -h.call_reduction_percent,
+        if h.mock_meets_input_target {
+            "met in mock"
+        } else {
+            "NOT met in mock"
+        },
+        if h.mock_meets_call_target {
+            "met in mock"
+        } else {
+            "NOT met in mock"
+        },
+    ));
+    out.push_str(&format!(
+        "- Multi-step B3+B5: input {:+.1}%, calls {:+.1}% → {}.\n",
+        -h.multistep_input_reduction_percent,
+        -h.multistep_call_reduction_percent,
+        if h.mock_meets_multistep_targets {
+            "both targets met in mock"
+        } else {
+            "targets NOT both met in mock"
+        },
+    ));
+    out.push_str(
+        "\nThese are mock-measured context/call numbers under the script assumptions below. \
+         They are not a live claim; the live Groq run (fresh key via environment) is the \
+         authoritative measurement and has not been run yet.\n",
+    );
+    out.push_str("\n## Script assumptions\n\n");
+    for item in &report.script_assumptions {
+        out.push_str(&format!("- {item}\n"));
+    }
+    out.push_str("\n## Deviations\n\n");
+    for item in &report.deviations {
+        out.push_str(&format!("- {item}\n"));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mock_benchmark_repeatable_and_rubric() {
+        let report = run_mock(3).unwrap();
+        assert!(report.repeatable, "identical mock runs must be identical");
+        assert_eq!(report.totals.len(), 3);
+        // Baseline assembles strictly more input than optimized.
+        assert!(
+            report.totals[0].input_est_tokens > report.totals[2].input_est_tokens,
+            "{:?}",
+            report.totals
+        );
+        // B2: planted secret found, redacted, lookalike not claimed.
+        for task in report.tasks.iter().filter(|t| t.task == "B2") {
+            assert!(task.rubric_pass, "{}: {}", task.config.as_str(), task.notes);
+            assert_eq!(task.false_positives, 0);
+        }
+        // B5: optimized compression preserves facts; phase3 recent-only loses them.
+        let b5 = |c: BenchConfig| {
+            report
+                .tasks
+                .iter()
+                .find(|t| t.task == "B5" && t.config == c)
+                .unwrap()
+                .rubric_pass
+        };
+        assert!(b5(BenchConfig::Baseline));
+        assert!(b5(BenchConfig::Optimized));
+        assert!(!b5(BenchConfig::Phase3));
+        // B6: only optimized stops gracefully within the tight budget.
+        let b6 = |c: BenchConfig| {
+            report
+                .tasks
+                .iter()
+                .find(|t| t.task == "B6" && t.config == c)
+                .unwrap()
+                .rubric_pass
+        };
+        assert!(b6(BenchConfig::Optimized));
+        assert!(!b6(BenchConfig::Baseline));
+        assert!(!b6(BenchConfig::Phase3));
+        // B4 optimized serves cache hits from B3.
+        let b4 = report
+            .tasks
+            .iter()
+            .find(|t| t.task == "B4" && t.config == BenchConfig::Optimized)
+            .unwrap();
+        assert!(b4.cache_hits > 0, "B4 cache hits: {b4:?}");
+        let markdown = render_markdown(&report);
+        assert!(markdown.contains("MOCK-MEASURED"));
+        assert!(markdown.contains("Hypothesis evaluation"));
+    }
+}

@@ -83,7 +83,8 @@ impl Registry {
     }
 }
 
-/// The Phase 2 tool set: five read-only filesystem tools + git templates.
+/// The shipped tool set: five read-only filesystem tools + git
+/// templates (Phase 2) + `evidence_slice` (Phase 4, plan §8).
 pub fn phase2_registry() -> Registry {
     let mut registry = Registry::new();
     registry.register(Box::new(crate::fs_tools::FsList));
@@ -92,6 +93,7 @@ pub fn phase2_registry() -> Registry {
     registry.register(Box::new(crate::fs_tools::FsHash));
     registry.register(Box::new(crate::fs_tools::FsDiff));
     registry.register(Box::new(crate::shell::ShellTemplate));
+    registry.register(Box::new(crate::evidence::EvidenceSlice));
     registry
 }
 
@@ -125,6 +127,7 @@ mod tests {
             "fs_hash",
             "fs_diff",
             "shell_template",
+            "evidence_slice",
         ] {
             assert!(audit.contains(&expected), "audit missing {expected}");
         }

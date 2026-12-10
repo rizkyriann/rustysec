@@ -6,6 +6,7 @@ members = [
     "crates/rustysec-providers",
     "crates/rustysec-storage",
     "crates/rustysec-tools",
+    "crates/rustysec-context",
     "crates/rustysec-agent",
     "crates/rustysec-skills",
     "crates/rustysec-cli",

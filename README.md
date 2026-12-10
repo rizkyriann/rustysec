@@ -6,17 +6,18 @@ deterministic Rust code does everything it can locally, and the LLM is invoked
 only for judgment, with compact structured context. See
 [`docs/PRD.md`](docs/PRD.md) for the full product requirements.
 
-> **Status: Phase 3 (Markdown Instruction + Skills Engine) implemented.**
-> Phase 3 loads `instructions/*.md` as prioritized context segments and
-> adds a skills engine that discovers, validates, and routes **your
-> existing** `SKILL.md` skills — no skill catalog is authored or shipped.
-> Only routed skill bodies (max 2/task) enter context; project skills are
-> untrusted until explicitly trusted; skills whose `required_tools` are
-> not implemented yet are *unavailable*, not invalid. On top of the
-> Phase 2 bounded agent loop with policy-gated typed tools. There are
-> **no external security tools and no budget enforcement yet** (Phases
-> 4–5, PRD §22); `scan` and `session` are stubs that exit 2.
-> Token budgets are displayed only — loop/segment caps bound cost.
+> **Status: Phase 4 (Token Optimization Engine + Benchmark) implemented.**
+> Budgets are enforced (soft warnings, hard stops, exit 4), context is
+> assembled under a token cap with deterministic compression, tool
+> output is filtered per tool with evidence-slice retrieval, a
+> persistent tool-output cache discloses hit age, model routing is
+> formalized (no automatic strong escalation), and `rustysec usage`
+> reports by phase/task with cache and estimator statistics. A
+> deterministic mock benchmark compares baseline / Phase 3 / optimized
+> configurations (mock-measured; live numbers pending a fresh key).
+> On top of Phase 3 instruction/skill loading and the Phase 2 bounded
+> agent loop. There are **no external security tools yet** (Phase 5);
+> `scan` and `session` are stubs that exit 2.
 
 ## Build
 
@@ -72,10 +73,9 @@ Precedence, highest first: CLI flags → environment (`RUSTYSEC_BASE_URL`,
 current directory only) → user config (`~/.config/rustysec/config.toml`) →
 defaults. `--config <path>` replaces both files. See
 [`examples/config.toml`](examples/config.toml) for every setting.
-`[agent]`, `[tools]`, `[scope]`, `[skills]`, `[paths]`, and
-`provider.tool_calling` are live; `[cache]`/`[reporting]` are parsed and
-validated but inert, and token budgets are displayed but **not
-enforced** until Phase 4.
+`[agent]`, `[tools]`, `[scope]`, `[skills]`, `[paths]`, `[budgets]`,
+`[context]`, `[cache]`, and `provider.tool_calling` are live;
+`[reporting]` is parsed and validated but inert until Phase 8.
 
 Pricing (`[models.pricing]`, USD per 1M tokens) is user-maintained; leave
 it at `0.0` to track tokens without cost estimates (displayed as
@@ -106,7 +106,7 @@ output pipes cleanly. `--json` emits NDJSON events (`task_started`,
 it keeps the Phase 1 `{response, usage, session_id}` shape plus an
 additive `context` manifest. Ctrl-C cancels the task and exits 130
 (one-shot) or returns to the REPL prompt. REPL local commands: `/help`,
-`/exit`, `/model [name]`, `/usage`, `/tools`, `/skills`,
+`/exit`, `/model [name]`, `/usage`, `/budget`, `/tools`, `/skills`,
 `/skills reload`, `/skill <name>`, `/no-skills`, `/approvals`,
 `/revoke <n>`, `/scope` — these never call the LLM. Each REPL turn is
 its own bounded task; session approvals persist across turns until
@@ -171,9 +171,8 @@ configured scope" is enforcement, not legal permission.
 
 Classification is deterministic first; ambiguous prompts may use one
 capped cheap-model call charged to the `planning` phase. Loop caps
-(24 steps, 32 tool calls, 1800 s by default) are enforced in Rust and are
-the current cost bound; `--budget-tokens` and `--no-cache` error with
-their Phase 4 guidance instead of being silently ignored.
+(24 steps, 32 tool calls, 1800 s by default) and token budgets are
+enforced in Rust. See Phase 4 below.
 
 **Provider data disclosure:** prompts and compact tool-result envelopes
 are sent to the provider endpoint you configure. Raw tool output, audit
@@ -181,11 +180,58 @@ records, approvals, and evidence stay local. Chat transcripts are not
 persisted; session/task metadata, usage, audit, approval, execution, and
 evidence records are.
 
+## Phase 4: budgets, context, cache, routing, benchmark
+
+Token budgets (`[budgets]`: session/task/planning/analysis/validation/
+reporting) are enforced on every LLM call, agent and plain chat alike.
+Counting unit is provider-reported input+output (cached input in full);
+estimates are flagged and used pre-flight with a +15% margin plus an
+output reserve. Crossing `soft_warning_fraction` warns once per budget;
+a call that would breach a hard budget is refused before any network
+traffic, and a post-call breach stops before the next call with a
+deterministic state summary — exit code **4**. Overrides are
+operator-only and audit-logged; prompt/skill/tool content cannot raise
+a budget:
+
+```sh
+rustysec --budget-tokens 12000 audit ./my-project  # task budget override (phase caps scale)
+rustysec --no-budget chat "long task"              # hard stops off, soft warnings stay
+rustysec --no-cache chat "audit ."                 # bypass tool cache read+write
+```
+
+Context assembly fills `context.max_context_tokens` (default: task
+budget) by priority: reference slices drop first, older envelopes
+collapse, older turns compress into structured working memory
+(scope/exclusions/approvals/evidence IDs preserved verbatim), and
+security/scope/system/token segments plus pinned skills are never
+dropped — mandatory overflow hard-stops (exit 4) instead of sending a
+starved prompt. Tool envelopes are filtered per tool; detail behind an
+envelope is retrieved with the typed, session-confined `evidence_slice`
+tool. Read-only tool results are cached persistently (SQLite
+`cache_entries`, content-hash + scope-hash keys, TTL outer bounds, LRU
+eviction at `cache.max_size_mb`); hits disclose `cached` + age and are
+only served after scope+approval. Routing is role→tier in code:
+classification/routing fallback on cheap, loop on standard, strong only
+via explicit `--tier strong`; every usage record carries the routing
+reason.
+
+Benchmark (hidden subcommand, mock acknowledgement required; the
+baseline profile exists only inside the harness, never in chat):
+
+```sh
+rustysec benchmark --mock --runs 3            # deterministic, no key/network
+rustysec --json benchmark --mock --out report.json
+```
+
+The mock report is labeled mock-measured with a disclosed chars/4
+estimator; see `docs/benchmark/phase-4-report.md`. Live measurement
+needs a fresh key via environment (`docs/live-smoke-phase-4.md`).
+
 ## Usage
 
 ```sh
-rustysec usage                        # totals, by model, by day (local)
-rustysec usage --session sess_...     # one session
+rustysec usage                        # totals, by model/day/phase, cache, budgets, estimator
+rustysec usage --session sess_...     # one session, incl. by-task breakdown
 rustysec usage --since 2026-12-01     # from a local date
 rustysec usage --json                 # aggregates + schema-shaped records
 ```
@@ -201,22 +247,22 @@ network and no API key.
 
 ## Exit codes
 
-`0` success · `1` general error · `2` usage/config error (including stubs
-and reserved flags) · `3` policy/scope block · `5` provider error ·
-`6` tool/no-progress/limit · `130` user interrupt. Code `4` (budget) is
-reserved for Phase 4 and is never emitted yet.
+`0` success · `1` general error · `2` usage/config error (including
+stubs) · `3` policy/scope block · `4` budget/context hard stop ·
+`5` provider error · `6` tool/no-progress/limit · `130` user interrupt.
 
-## Workspace layout (Phase 3)
+## Workspace layout (Phase 4)
 
 ```text
 crates/
   rustysec-core/       config model, IDs, redaction, shared types (no I/O)
-  rustysec-token/      pricing math, usage records, estimation fallback
+  rustysec-token/      estimator, budgets, routing, cache keys, pricing, usage records
+  rustysec-context/    budgeted context assembly, compression, working memory
   rustysec-providers/  provider trait + OpenAI-compatible adapter, retries
   rustysec-storage/    SQLite bootstrap, migrations, repositories, evidence
   rustysec-tools/      registry, policy gate, scope, fs tools, git templates
   rustysec-skills/     instruction loading, skill discovery/validation/routing
-  rustysec-agent/      classification, context assembly, bounded loop
+  rustysec-agent/      classification, bounded loop, budget/routing integration
   rustysec-cli/        binary `rustysec`: parsing, REPL, rendering, exit codes
 instructions/          runtime instruction files (loaded every task)
 skills/                skill contract: README + _template only, no catalog
@@ -227,18 +273,21 @@ docs/PRD.md            product requirements
 docs/phase-1-plan.md   Phase 1 implementation plan
 docs/phase-2-plan.md   Phase 2 implementation plan
 docs/phase-3-plan.md   Phase 3 implementation plan
+docs/phase-4-plan.md   Phase 4 implementation plan
+benchmarks/fixtures/   benchmark fixture repo/skills/instructions (fictional)
 docs/skills-compatibility.md  compatibility report guide
 docs/decisions/        decision records
 docs/benchmark/        phase measurements
 docs/live-smoke-phase-3.md  live smoke procedure Phase 2+3 (fresh key via env)
+docs/live-smoke-phase-4.md  live smoke procedure Phase 2+3+4 (fresh key via env)
 ```
 
-Dependency direction: `cli → agent → (skills, tools, providers, storage,
-token) → core`; the policy gate never depends on provider code and
-receives no skill input. Later crates (context, report, tui) do not
+Dependency direction: `cli → agent → (token, context, skills, tools,
+providers, storage) → core`; the policy gate never depends on provider
+code and receives no skill input. Later crates (report, tui) do not
 exist yet and must not be created empty. Skills are the project owner's
-own; the Phase 3 engine loads
-them — no skill content is authored in this repo.
+own; the engine loads them — no skill content is authored in this repo
+(benchmark fixture skills are test data under `benchmarks/fixtures/`).
 
 ## Security notes
 
@@ -259,10 +308,12 @@ them — no skill content is authored in this repo.
   manifests are audit events (`skill_indexed`, `skill_routed`,
   `skill_loaded`, `instruction_manifest`).
 - Markdown is not a security boundary: instruction/skill text shapes
-  model behavior only. Scope, approvals, rate limits, and tool
+  model behavior only. Scope, approvals, rate limits, budgets, and tool
   advertisement are Rust code; skill text can only *narrow* advertised
   tools. Policy-escalation text in a skill body is a validation error;
-  untrusted project skills/`AGENTS.md` are never elevated.
+  untrusted project skills/`AGENTS.md` are never elevated. Cache hits
+  never bypass scope/approval, and cached envelopes are revalidated and
+  age-disclosed on every serve.
 
 ## License
 

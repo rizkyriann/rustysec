@@ -134,9 +134,18 @@ impl Tool for FsList {
                         format!("not a directory: {}", root.display()),
                     );
                 }
-                let mut entries: Vec<Value> = Vec::new();
+                // Filtering depth (plan §8): group by kind/extension
+                // with counts, largest/recent highlights, capped
+                // entry list; the full listing goes to evidence.
+                struct Entry {
+                    rel: String,
+                    kind: &'static str,
+                    size: u64,
+                    mtime_nanos: u128,
+                }
+                let mut all: Vec<Entry> = Vec::new();
                 let mut raw = String::new();
-                let mut total: u64 = 0;
+                let mut scan_capped = false;
                 let mut stack: Vec<(PathBuf, u64)> = vec![(root.clone(), 0)];
                 while let Some((dir, depth)) = stack.pop() {
                     let Ok(read) = std::fs::read_dir(&dir) else {
@@ -153,7 +162,10 @@ impl Tool for FsList {
                         if !a.include_hidden && name.starts_with('.') {
                             continue;
                         }
-                        total += 1;
+                        if all.len() >= 5000 {
+                            scan_capped = true;
+                            break;
+                        }
                         let meta = std::fs::symlink_metadata(&path).ok();
                         let kind = match &meta {
                             Some(m) if m.file_type().is_symlink() => "symlink",
@@ -165,28 +177,88 @@ impl Tool for FsList {
                             .strip_prefix(root)
                             .map(|p| p.to_string_lossy().to_string())
                             .unwrap_or_else(|_| name.clone());
-                        if entries.len() < 200 {
-                            entries.push(json!({
-                                "path": rel,
-                                "kind": kind,
-                                "size_bytes": meta.as_ref().map(|m| m.len()),
-                            }));
-                            raw.push_str(&format!("{kind} {rel}\n"));
-                        }
-                        if kind == "dir" && depth + 1 < a.max_depth && total < 5000 {
+                        raw.push_str(&format!("{kind} {rel}\n"));
+                        all.push(Entry {
+                            rel,
+                            kind,
+                            size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
+                            mtime_nanos: meta
+                                .as_ref()
+                                .and_then(|m| m.modified().ok())
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_nanos())
+                                .unwrap_or(0),
+                        });
+                        if kind == "dir" && depth + 1 < a.max_depth {
                             stack.push((path, depth + 1));
                         }
                     }
-                    if total >= 5000 {
+                    if scan_capped {
                         break;
                     }
                 }
+                all.sort_by(|x, y| x.rel.cmp(&y.rel));
+                let total = all.len() as u64;
+                let mut by_kind: std::collections::BTreeMap<&str, u64> = Default::default();
+                let mut by_ext: std::collections::BTreeMap<String, (u64, u64)> = Default::default();
+                for e in &all {
+                    *by_kind.entry(e.kind).or_default() += 1;
+                    if e.kind == "file" {
+                        let ext = Path::new(&e.rel)
+                            .extension()
+                            .map(|x| x.to_string_lossy().to_ascii_lowercase())
+                            .unwrap_or_else(|| "(none)".to_string());
+                        let slot = by_ext.entry(ext).or_default();
+                        slot.0 += 1;
+                        slot.1 += e.size;
+                    }
+                }
+                let mut ext_groups: Vec<(String, u64, u64)> =
+                    by_ext.into_iter().map(|(k, (c, b))| (k, c, b)).collect();
+                ext_groups.sort_by(|x, y| y.1.cmp(&x.1).then(x.0.cmp(&y.0)));
+                let ext_total = ext_groups.len() as u64;
+                let by_extension: Vec<Value> = ext_groups
+                    .iter()
+                    .take(8)
+                    .map(|(ext, count, bytes)| {
+                        json!({"extension": ext, "count": count, "bytes": bytes})
+                    })
+                    .collect();
+                let mut largest: Vec<&Entry> = all.iter().filter(|e| e.kind == "file").collect();
+                largest.sort_by(|x, y| y.size.cmp(&x.size).then(x.rel.cmp(&y.rel)));
+                let largest: Vec<Value> = largest
+                    .iter()
+                    .take(3)
+                    .map(|e| json!({"path": e.rel, "size_bytes": e.size}))
+                    .collect();
+                let mut recent: Vec<&Entry> = all.iter().collect();
+                recent.sort_by(|x, y| y.mtime_nanos.cmp(&x.mtime_nanos).then(x.rel.cmp(&y.rel)));
+                let recent: Vec<&str> = recent.iter().take(3).map(|e| e.rel.as_str()).collect();
+                let entries: Vec<Value> = all
+                    .iter()
+                    .take(12)
+                    .map(|e| json!({"path": e.rel, "kind": e.kind, "size_bytes": e.size}))
+                    .collect();
                 let shown = entries.len() as u64;
+                let files = by_kind.get("file").copied().unwrap_or(0);
+                let dirs = by_kind.get("dir").copied().unwrap_or(0);
                 let (raw, truncated) = cap_raw(raw.into_bytes(), ctx.capture_cap_bytes);
                 let mut outcome = ToolOutcome::ok(
-                    format!("{total} entries under {target}"),
-                    json!({"entries": entries}),
-                    Counts::new(total, shown),
+                    format!("{total} entries under {target} ({files} files, {dirs} dirs)"),
+                    json!({
+                        "entries": entries,
+                        "by_kind": by_kind,
+                        "by_extension": by_extension,
+                        "extension_groups_total": ext_total,
+                        "largest": largest,
+                        "recent": recent,
+                        "scan_capped": scan_capped,
+                    }),
+                    Counts {
+                        total,
+                        shown,
+                        truncated: shown < total || scan_capped,
+                    },
                     raw,
                 );
                 outcome.raw_truncated = truncated;
@@ -277,6 +349,7 @@ impl Tool for FsRead {
                 let mut total: u64 = 0;
                 let mut secret = false;
                 let mut byte_cap_hit = false;
+                let mut long_line_truncated = false;
                 for line in reader.lines() {
                     total += 1;
                     let Ok(line) = line else { break };
@@ -290,9 +363,15 @@ impl Tool for FsRead {
                         }
                         raw.push_str(&line);
                         raw.push('\n');
+                        // Long-line truncation, disclosed via counts
+                        // + warning (plan §8); full line in evidence.
+                        if line.chars().count() > 300 {
+                            long_line_truncated = true;
+                        }
                         lines.push(json!({
                             "n": total,
-                            "text": rustysec_core::redact::redact(&line),
+                            "text": rustysec_core::redact::truncate(
+                                &rustysec_core::redact::redact(&line), 300),
                         }));
                     }
                 }
@@ -314,12 +393,19 @@ impl Tool for FsRead {
                     Counts {
                         total,
                         shown,
-                        truncated: byte_cap_hit || a.start_line + shown - 1 < total,
+                        truncated: byte_cap_hit
+                            || long_line_truncated
+                            || a.start_line + shown - 1 < total,
                     },
                     raw_bytes,
                 );
                 outcome.raw_truncated = truncated;
                 outcome.contains_secret_patterns = secret;
+                if long_line_truncated {
+                    outcome
+                        .warnings
+                        .push("long lines truncated at 300 chars; full text in evidence".into());
+                }
                 outcome
             }),
         ))
@@ -417,7 +503,17 @@ impl Tool for FsSearch {
                     }
                 }
                 files.sort();
-                let mut matches: Vec<Value> = Vec::new();
+                // Filtering depth (plan §8): dedup identical lines,
+                // group by file with match counts, cap files/lines
+                // shown; every match goes to evidence raw.
+                struct FileMatches {
+                    path: String,
+                    count: u64,
+                    lines: Vec<Value>,
+                }
+                let mut grouped: Vec<FileMatches> = Vec::new();
+                let mut seen_texts: std::collections::HashSet<String> = Default::default();
+                let mut duplicate_lines: u64 = 0;
                 let mut raw = String::new();
                 let mut total: u64 = 0;
                 let mut scanned: u64 = 0;
@@ -442,29 +538,65 @@ impl Tool for FsSearch {
                         .strip_prefix(root)
                         .map(|p| p.to_string_lossy().to_string())
                         .unwrap_or_else(|_| file.to_string_lossy().to_string());
+                    let mut group: Option<FileMatches> = None;
                     for (i, line) in text.lines().enumerate() {
                         if regex.is_match(line) {
                             total += 1;
                             if crate::contains_secret_patterns(line) {
                                 secret = true;
                             }
-                            if (matches.len() as u64) < a.max_matches {
-                                raw.push_str(&format!("{rel}:{}:{line}\n", i + 1));
-                                matches.push(json!({
-                                    "path": rel,
+                            raw.push_str(&format!("{rel}:{}:{line}\n", i + 1));
+                            let g = group.get_or_insert_with(|| FileMatches {
+                                path: rel.clone(),
+                                count: 0,
+                                lines: Vec::new(),
+                            });
+                            g.count += 1;
+                            let trimmed = line.trim();
+                            if !seen_texts.insert(trimmed.to_string()) {
+                                duplicate_lines += 1;
+                            } else if g.lines.len() < 2 {
+                                g.lines.push(json!({
                                     "line": i + 1,
                                     "text": rustysec_core::redact::truncate(
-                                        &rustysec_core::redact::redact(line), 300),
+                                        &rustysec_core::redact::redact(trimmed), 120),
                                 }));
                             }
                         }
                     }
+                    if let Some(g) = group {
+                        grouped.push(g);
+                    }
                 }
-                let shown = matches.len() as u64;
+                let files_with_matches = grouped.len() as u64;
+                grouped.sort_by(|x, y| y.count.cmp(&x.count).then(x.path.cmp(&y.path)));
+                let mut shown: u64 = 0;
+                let files_shown: Vec<Value> = grouped
+                    .iter()
+                    .take(6)
+                    .map(|g| {
+                        // max_matches still bounds total lines shown.
+                        let mut lines = Vec::new();
+                        for line in &g.lines {
+                            if shown < a.max_matches {
+                                lines.push(line.clone());
+                                shown += 1;
+                            }
+                        }
+                        json!({"path": g.path, "match_count": g.count, "lines": lines})
+                    })
+                    .collect();
                 let (raw_bytes, truncated) = cap_raw(raw.into_bytes(), ctx.capture_cap_bytes);
                 let mut outcome = ToolOutcome::ok(
-                    format!("{total} matches in {scanned} files under {target}"),
-                    json!({"matches": matches, "files_scanned": scanned}),
+                    format!(
+                        "{total} matches in {files_with_matches} files ({scanned} scanned) under {target}"
+                    ),
+                    json!({
+                        "files": files_shown,
+                        "files_with_matches": files_with_matches,
+                        "files_scanned": scanned,
+                        "duplicate_lines": duplicate_lines,
+                    }),
                     Counts::new(total, shown),
                     raw_bytes,
                 );
@@ -693,7 +825,10 @@ impl Tool for FsDiff {
                     if crate::contains_secret_patterns(line) {
                         secret = true;
                     }
-                    if (hunks.len() as u64) < a.max_hunk_lines {
+                    // Filtering cap (plan §8): at most 30 hunk lines
+                    // in the envelope however large the request; the
+                    // full diff is in evidence.
+                    if (hunks.len() as u64) < a.max_hunk_lines.min(30) {
                         hunks.push(format!(
                             "{sign}{}",
                             rustysec_core::redact::truncate(
@@ -707,7 +842,15 @@ impl Tool for FsDiff {
                 let (raw_bytes, truncated) = cap_raw(raw.into_bytes(), ctx.capture_cap_bytes);
                 let mut outcome = ToolOutcome::ok(
                     format!("+{added} -{removed} lines"),
-                    json!({"added": added, "removed": removed, "hunks": hunks}),
+                    json!({
+                        "added": added,
+                        "removed": removed,
+                        "files": [{
+                            "path_a": a.path_a, "path_b": a.path_b,
+                            "added": added, "removed": removed,
+                        }],
+                        "hunks": hunks,
+                    }),
                     Counts::new(added + removed, shown),
                     raw_bytes,
                 );
@@ -835,5 +978,72 @@ pub(crate) mod tests {
         learn.set_task("task_TEST");
         let out = learn.process("fs_diff", r#"{"path_a":"a","path_b":"b"}"#, &mut deny, 0);
         assert_eq!(out.envelope.status, crate::Status::Blocked);
+    }
+    #[test]
+    fn filtering_depth_large_outputs_stay_capped_with_counts() {
+        // Plan §8 envelope targets (approx): fs_list ≤300, fs_search
+        // ≤500, fs_diff ≤500 est. tokens for the data payload.
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..300 {
+            let ext = ["rs", "md", "toml", "txt"][i % 4];
+            std::fs::write(
+                dir.path().join(format!("file{i:03}.{ext}")),
+                format!("needle common line\nunique {i}\n"),
+            )
+            .unwrap();
+        }
+        let mut gate = gate_for(dir.path(), Mode::Audit);
+        gate.set_task("task_TEST");
+        let mut deny = DenyAll;
+
+        let out = gate.process("fs_list", "{}", &mut deny, 0);
+        assert_eq!(out.envelope.counts.total, 300);
+        assert!(out.envelope.counts.truncated);
+        assert!(out.envelope.data["entries"].as_array().unwrap().len() <= 12);
+        assert_eq!(out.envelope.data["by_kind"]["file"], 300);
+        let ext_sum: u64 = out.envelope.data["by_extension"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g["count"].as_u64().unwrap())
+            .sum();
+        assert_eq!(ext_sum, 300, "extension groups account for every file");
+        let est = rustysec_token::estimate_tokens(&out.envelope.data.to_string());
+        assert!(est <= 450, "fs_list data estimate {est} over ~300 target");
+        assert!(
+            out.envelope.evidence_id.is_some(),
+            "full listing to evidence"
+        );
+
+        let out = gate.process("fs_search", r#"{"pattern":"needle"}"#, &mut deny, 0);
+        assert_eq!(out.envelope.counts.total, 300);
+        assert_eq!(out.envelope.data["files_with_matches"], 300);
+        assert!(out.envelope.data["files"].as_array().unwrap().len() <= 6);
+        assert!(out.envelope.counts.shown <= 12);
+        assert!(out.envelope.counts.truncated);
+        assert_eq!(
+            out.envelope.data["duplicate_lines"], 299,
+            "identical lines deduped"
+        );
+        let est = rustysec_token::estimate_tokens(&out.envelope.data.to_string());
+        assert!(est <= 500, "fs_search data estimate {est} over target");
+
+        // fs_diff: 500 changed lines, hunks capped at 30.
+        let a: String = (0..500).map(|i| format!("old {i}\n")).collect();
+        let b: String = (0..500).map(|i| format!("new {i}\n")).collect();
+        std::fs::write(dir.path().join("a.txt"), a).unwrap();
+        std::fs::write(dir.path().join("b.txt"), b).unwrap();
+        let out = gate.process(
+            "fs_diff",
+            r#"{"path_a":"a.txt","path_b":"b.txt","max_hunk_lines":300}"#,
+            &mut deny,
+            0,
+        );
+        assert_eq!(out.envelope.data["added"], 500);
+        assert_eq!(out.envelope.data["removed"], 500);
+        assert!(out.envelope.data["hunks"].as_array().unwrap().len() <= 30);
+        assert!(out.envelope.counts.truncated);
+        let est = rustysec_token::estimate_tokens(&out.envelope.data.to_string());
+        assert!(est <= 750, "fs_diff data estimate {est} over ~500 target");
     }
 }

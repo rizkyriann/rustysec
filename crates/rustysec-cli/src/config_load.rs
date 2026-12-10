@@ -98,6 +98,7 @@ fn known_leaf_paths() -> Vec<String> {
         "security.default_scope_path",
         "scope.scope_file",
         "logging.file",
+        "context.max_context_tokens",
     ] {
         out.push(extra.to_string());
     }

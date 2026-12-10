@@ -1,7 +1,8 @@
 # RustySec Phase 4 Implementation Plan — Token Optimization Engine + Benchmark
 
-Status: **plan only — not approved for build.** Prepared 2026-12-10 for
-Rizky's review. Building starts only on explicit approval, as in Phases 1–3.
+Status: **implemented** (approved 2026-12-10; mock-verified, live smoke
+pending a fresh key). See `docs/decisions/0004-phase-4-decisions.md`
+and `docs/benchmark/phase-4-report.md` (mock-measured).
 
 Sources: PRD §11 (Token Optimization), §16 (Context/Memory), §17
 (Storage/cache), §19 (CLI), §20 (Config), §21 (MVP), §22 Phase 4,

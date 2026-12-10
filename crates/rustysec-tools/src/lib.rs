@@ -7,7 +7,9 @@
 //! redacted `tool-result/v1` envelope. This crate never imports provider
 //! code — proposals arrive as plain data.
 
+pub mod cache;
 pub mod envelope;
+pub mod evidence;
 pub mod fs_tools;
 pub mod policy;
 pub mod ratelimit;
@@ -22,7 +24,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+pub use cache::{CacheSettings, CacheStoreEntry, CachedEnvelope, ToolCache};
 pub use envelope::{CompactToolResult, Counts, ErrorCode, Status};
+pub use evidence::{EvidenceBlob, EvidenceProvider};
 pub use policy::{
     ApprovalDecision, ApprovalHandler, ApprovalRequest, AuditRecord, AuditSink, EvidenceSink,
     GateConfig, GateOutcome, MemoryAuditSink, PolicyGate, SessionApproval,
@@ -62,12 +66,18 @@ pub enum ScopeCheck {
 }
 
 /// Execution-time context handed to a prepared call after the gate passes.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ToolContext {
     pub roots: Vec<PathBuf>,
     pub timeout: Duration,
     pub capture_cap_bytes: usize,
     pub cancel: Arc<AtomicBool>,
+    /// Owning session, for session-confined tools (`evidence_slice`).
+    pub session_id: String,
+    /// Evidence store access for `evidence_slice`; `None` until the
+    /// CLI wires the storage-backed provider (Phase 4 chunk 3), in
+    /// which case the tool fails typed instead of guessing.
+    pub evidence: Option<Arc<dyn EvidenceProvider>>,
 }
 
 /// Raw outcome of executing a tool, before envelope/evidence finalization.
@@ -84,6 +94,9 @@ pub struct ToolOutcome {
     pub raw_truncated: bool,
     pub contains_secret_patterns: bool,
     pub exit_status: Option<i64>,
+    /// Pre-existing evidence this outcome references (evidence_slice);
+    /// the gate uses it when no new raw evidence is stored.
+    pub evidence_id: Option<String>,
 }
 
 impl ToolOutcome {
@@ -99,6 +112,7 @@ impl ToolOutcome {
             raw_truncated: false,
             contains_secret_patterns: false,
             exit_status: None,
+            evidence_id: None,
         }
     }
     pub fn error(code: ErrorCode, summary: impl Into<String>) -> Self {
@@ -113,6 +127,7 @@ impl ToolOutcome {
             raw_truncated: false,
             contains_secret_patterns: false,
             exit_status: None,
+            evidence_id: None,
         }
     }
 }

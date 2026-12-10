@@ -1,22 +1,32 @@
-//! RustySec CLI (Phase 3): agent chat with policy-gated typed tools,
-//! instruction-file context, skills engine (discovery/validation/routing),
-//! basic guided audit, config, usage. scan/session are planned-phase stubs.
+//! RustySec CLI (Phase 4): agent chat with policy-gated typed tools,
+//! instruction-file context, skills engine, enforced token budgets
+//! (exit 4), persistent tool cache, evidence slices, usage depth, and
+//! a hidden mock benchmark. scan/session are planned-phase stubs.
 //! No raw shell path exists here; tools run only through the policy gate.
 
+mod benchmark;
 mod config_load;
 
 use clap::{Parser, Subcommand};
 use config_load::{Loaded, Overrides, flatten, load};
 use rustysec_agent::{
-    Agent, AgentConfig, AgentEvent, EventHandler, RecordedUsage, SkillEngineConfig, UsageEvent,
-    UsageRecorder,
+    Agent, AgentConfig, AgentEvent, EventHandler, OptimizationProfile, RecordedUsage,
+    SkillEngineConfig, UsageEvent, UsageRecorder,
 };
 use rustysec_core::{Autonomy, Mode, RiskClass, Tier};
 use rustysec_providers::{
     CompletionRequest, LlmProvider, Message, OpenAiCompatibleProvider, ProviderSettings,
 };
-use rustysec_storage::{ApprovalRow, AuditEventRow, Store, ToolExecutionRow, Totals, UsageRow};
-use rustysec_token::{RecordParams, build_record, estimate_messages_tokens, estimate_tokens};
+use rustysec_storage::{
+    ApprovalRow, AuditEventRow, CacheEntry, Store, ToolExecutionRow, Totals, UsageRow,
+};
+use rustysec_token::{
+    BudgetEvent, BudgetLimits, BudgetPhase, BudgetTracker, ESTIMATOR_VERSION, ParseCache,
+    RecordParams, Role, build_record, estimate_messages_tokens, estimate_tokens, parse_cache_key,
+    route as route_role,
+};
+use rustysec_tools::cache::{CacheSettings, CacheStoreEntry, CachedEnvelope, ToolCache};
+use rustysec_tools::evidence::{EvidenceBlob, EvidenceProvider};
 use rustysec_tools::policy::{
     ApprovalDecision, ApprovalHandler, ApprovalRecord, ApprovalRequest, AuditRecord, AuditSink,
     EvidenceSink, ExecutionRecord, GateConfig,
@@ -53,16 +63,18 @@ struct ChatOptions {
 #[command(
     name = "rustysec",
     version,
-    about = "RustySec — CLI-first, token-efficient AI cybersecurity agent (Phase 3: agent chat, skills, audit, config, usage)",
-    long_about = "RustySec Phase 3 provides a bounded agent loop with policy-gated typed tools \
+    about = "RustySec — CLI-first, token-efficient AI cybersecurity agent (Phase 4: agent chat, skills, audit, budgets, cache, config, usage)",
+    long_about = "RustySec Phase 4 provides a bounded agent loop with policy-gated typed tools \
 (read-only filesystem tools and Git read-only shell templates), instruction-file context \
 (instructions/*.md), a skills engine that discovers/validates/routes your existing SKILL.md \
-skills (no catalog is shipped), approval prompts, scope enforcement, a basic guided audit \
-command, configuration management, and token/cost usage reporting. scan/session are planned \
-for later phases and currently exit 2.\n\n\
-Exit codes: 0 success · 1 general error · 2 usage/config error (incl. stubs and reserved flags) · \
-3 policy/scope block · 5 provider error · 6 tool/no-progress/limit · 130 user interrupt. \
-Code 4 (budget) is reserved for Phase 4 and is never emitted in Phase 3.\n\n\
+skills (no catalog is shipped), enforced token budgets with soft warnings and hard stops, \
+budgeted context assembly with deterministic compression, a persistent tool-output cache \
+with age disclosure, evidence-slice retrieval, approval prompts, scope enforcement, a basic \
+guided audit command, configuration management, and token/cost usage reporting by phase/task \
+with cache and estimator statistics. scan/session are planned for later phases and exit 2.\n\n\
+Exit codes: 0 success · 1 general error · 2 usage/config error (incl. stubs) · \
+3 policy/scope block · 4 budget/context hard stop · 5 provider error · \
+6 tool/no-progress/limit · 130 user interrupt.\n\n\
 Prompts and compact tool-result envelopes are sent to the provider endpoint you configure; \
 raw tool output stays in the local evidence store. API keys are read only from the \
 environment variable named by provider.api_key_env."
@@ -92,14 +104,19 @@ struct Cli {
     /// Suppress status and usage lines
     #[arg(long, global = true)]
     quiet: bool,
-    /// Reserved for Phase 4 (token budgets); errors in Phase 3
-    #[arg(long = "budget-tokens", global = true, hide = true)]
+    /// Override the task token budget for this run (phase caps scale;
+    /// operator-only, audit-logged)
+    #[arg(long = "budget-tokens", global = true, conflicts_with = "no_budget")]
     budget_tokens: Option<u64>,
+    /// Disable hard budget stops for this run (soft warnings remain;
+    /// operator-only, audit-logged; never settable by prompt/skill)
+    #[arg(long = "no-budget", global = true)]
+    no_budget: bool,
     /// Network scope file (allowlist/exclusions TOML)
     #[arg(long, global = true)]
     scope: Option<PathBuf>,
-    /// Reserved for Phase 4 (cache); errors in Phase 3
-    #[arg(long = "no-cache", global = true, hide = true)]
+    /// Bypass the tool-output cache (read and write) for this run
+    #[arg(long = "no-cache", global = true)]
     no_cache: bool,
     #[command(subcommand)]
     command: Option<Command>,
@@ -198,6 +215,23 @@ enum Command {
     Skills {
         #[command(subcommand)]
         action: SkillsAction,
+    },
+    /// Benchmark harness (hidden; mock by default acknowledgement)
+    #[command(hide = true)]
+    Benchmark {
+        /// Deterministic mock benchmark: no network, no API key
+        #[arg(long)]
+        mock: bool,
+        /// Acknowledge a live benchmark (requires a fresh API key in
+        /// the environment; see docs/live-smoke-phase-4.md)
+        #[arg(long)]
+        live: bool,
+        /// Repeat runs (mock runs must be identical)
+        #[arg(long, default_value_t = 3)]
+        runs: u64,
+        /// Write the report to this path instead of stdout
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Planned: Phase 6 session management (not implemented yet)
     Session {
@@ -372,20 +406,19 @@ fn init_logging(cli: &Cli, loaded: &Loaded) {
 }
 
 fn run(cli: &Cli) -> CliResult<u8> {
-    // Reserved flags: never silently ignored (plan §5).
-    if cli.budget_tokens.is_some() {
+    if cli.budget_tokens == Some(0) {
         return Err(CliError::new(
             2,
-            "--budget-tokens is not available in Phase 3 (budgets are enforced in Phase 4; configured budgets are displayed only, loop caps bound cost)",
-        ));
-    }
-    if cli.no_cache {
-        return Err(CliError::new(
-            2,
-            "--no-cache is not available in Phase 3 (caching arrives in Phase 4)",
+            "--budget-tokens must be at least 1 (use --no-budget to disable hard stops)",
         ));
     }
     match &cli.command {
+        Some(Command::Benchmark {
+            mock,
+            live,
+            runs,
+            out,
+        }) => benchmark_command(cli, *mock, *live, *runs, out.as_deref()),
         Some(Command::Scan { .. }) => stub("scan", "Phase 5"),
         Some(Command::Skills { action }) => skills_command(cli, action),
         Some(Command::Session { .. }) => stub("session", "Phase 6"),
@@ -466,9 +499,229 @@ fn run(cli: &Cli) -> CliResult<u8> {
 
 fn stub(name: &str, phase: &str) -> CliResult<u8> {
     eprintln!(
-        "rustysec {name}: not implemented yet (planned: {phase}). Phase 3 provides chat, skills, audit, config, and usage."
+        "rustysec {name}: not implemented yet (planned: {phase}). Phase 4 provides chat, skills, audit, config, and usage."
     );
     Ok(2)
+}
+
+/// Effective budget limits for this run (D4-4): config budgets, with
+/// `--budget-tokens` scaling phase caps and `--no-budget` disabling
+/// hard stops. Operator CLI/config only — no prompt path exists.
+fn budget_limits_for(cli: &Cli, cfg: &rustysec_core::Config) -> BudgetLimits {
+    let mut tracker = BudgetTracker::new(BudgetLimits::from_config(&cfg.budgets));
+    if let Some(n) = cli.budget_tokens {
+        tracker.override_task(n);
+    }
+    if cli.no_budget {
+        tracker.set_enabled(false);
+    }
+    *tracker.limits()
+}
+
+fn budget_override_detail(cli: &Cli, cfg: &rustysec_core::Config) -> Option<serde_json::Value> {
+    if cli.budget_tokens.is_none() && !cli.no_budget {
+        return None;
+    }
+    let limits = budget_limits_for(cli, cfg);
+    Some(serde_json::json!({
+        "budget_tokens_override": cli.budget_tokens,
+        "no_budget": cli.no_budget,
+        "old_task_tokens": cfg.budgets.task_tokens,
+        "new_task_tokens": limits.task,
+        "session_tokens": limits.session,
+        "planning_tokens": limits.planning,
+        "analysis_tokens": limits.analysis,
+        "validation_tokens": limits.validation,
+        "reporting_tokens": limits.reporting,
+        "hard_stops_enabled": limits.enabled,
+    }))
+}
+
+fn insert_audit(
+    store: &Arc<Mutex<Store>>,
+    session_id: &str,
+    task_id: &str,
+    event_type: &str,
+    detail: serde_json::Value,
+) {
+    if let Ok(store) = store.lock() {
+        let _ = store.insert_audit_event(&AuditEventRow {
+            id: rustysec_core::new_id("aud"),
+            session_id: Some(session_id.to_string()),
+            task_id: Some(task_id.to_string()),
+            event_type: event_type.to_string(),
+            detail_redacted_json: detail.to_string(),
+            created_at: rustysec_core::now_rfc3339(),
+        });
+    }
+}
+
+/// Per-run cache hit/miss counters (misses are not persisted; the
+/// persisted hit count lives in `cache_entries.hit_count`).
+#[derive(Debug, Default)]
+struct CacheRunStats {
+    hits: std::sync::atomic::AtomicU64,
+    misses: std::sync::atomic::AtomicU64,
+}
+impl CacheRunStats {
+    fn hits(&self) -> u64 {
+        self.hits.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn misses(&self) -> u64 {
+        self.misses.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// `ToolCache` over SQLite `cache_entries` (migration 0003, plan §9).
+/// The gate calls this only after scope+approval; expiry is enforced
+/// by `cache_get`, LRU eviction runs after every put.
+struct StoreToolCache {
+    store: Arc<Mutex<Store>>,
+    max_bytes: u64,
+    stats: Arc<CacheRunStats>,
+}
+impl ToolCache for StoreToolCache {
+    fn get(&mut self, key: &str) -> Option<CachedEnvelope> {
+        let now = rustysec_core::now_rfc3339();
+        let entry = self
+            .store
+            .lock()
+            .ok()
+            .and_then(|store| store.cache_get(key, &now).ok().flatten());
+        match entry {
+            Some(entry) => entry.payload_json.map(|payload_json| CachedEnvelope {
+                payload_json,
+                created_at: entry.created_at,
+                evidence_id: entry.evidence_id,
+            }),
+            None => {
+                self.stats
+                    .misses
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                None
+            }
+        }
+    }
+    fn put(&mut self, entry: CacheStoreEntry) {
+        if let Ok(store) = self.store.lock() {
+            let row = CacheEntry {
+                key: entry.key,
+                kind: entry.kind.as_str().to_string(),
+                tool: Some(entry.tool),
+                target: entry.target,
+                scope_hash: entry.scope_hash,
+                payload_json: Some(entry.payload_json),
+                payload_ref: None,
+                evidence_id: entry.evidence_id,
+                size_bytes: entry.size_bytes,
+                created_at: entry.created_at.clone(),
+                expires_at: entry.expires_at,
+                last_accessed_at: entry.created_at,
+                hit_count: 0,
+            };
+            if store.cache_put(&row).is_ok() {
+                let _ = store.cache_evict_lru(self.max_bytes);
+            }
+        }
+    }
+    fn delete(&mut self, key: &str) {
+        if let Ok(store) = self.store.lock() {
+            let _ = store.cache_delete(key);
+        }
+    }
+    fn touch(&mut self, key: &str, now_rfc3339: &str) {
+        self.stats
+            .hits
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(store) = self.store.lock() {
+            let _ = store.cache_touch(key, now_rfc3339);
+        }
+    }
+}
+
+/// `EvidenceProvider` over the local evidence store (plan §8). Session
+/// confinement is enforced by the tool against the gate session id.
+struct StoreEvidenceProvider {
+    store: Arc<Mutex<Store>>,
+}
+impl EvidenceProvider for StoreEvidenceProvider {
+    fn fetch(&self, evidence_id: &str) -> Option<EvidenceBlob> {
+        let store = self.store.lock().ok()?;
+        let (row, content) = store.read_evidence(evidence_id).ok().flatten()?;
+        Some(EvidenceBlob {
+            session_id: row.session_id,
+            content,
+        })
+    }
+}
+
+fn cache_settings_for(cli: &Cli, cfg: &rustysec_core::Config, mode: Mode) -> CacheSettings {
+    CacheSettings {
+        enabled: cfg.cache.enabled && cfg.cache.tool_output_enabled,
+        bypass: cli.no_cache,
+        passive_ttl_hours: cfg.cache.passive_ttl_hours,
+        active_ttl_hours: cfg.cache.active_ttl_hours,
+        mode: mode.as_str().to_string(),
+    }
+}
+
+/// Hidden benchmark subcommand (plan §12). Refused without an explicit
+/// `--mock` or `--live` acknowledgement; the baseline profile exists
+/// only inside this harness, never in normal chat (D4-14).
+fn benchmark_command(
+    cli: &Cli,
+    mock: bool,
+    live: bool,
+    runs: u64,
+    out: Option<&std::path::Path>,
+) -> CliResult<u8> {
+    if mock == live {
+        return Err(CliError::new(
+            2,
+            "benchmark requires exactly one acknowledgement: --mock (deterministic, no network/key) or --live (fresh API key via environment; see docs/live-smoke-phase-4.md)",
+        ));
+    }
+    if !(1..=20).contains(&runs) {
+        return Err(CliError::new(
+            2,
+            "benchmark --runs must be between 1 and 20",
+        ));
+    }
+    if live {
+        let loaded = load_config(cli)?;
+        require_valid(&loaded)?;
+        let key_env = &loaded.config.provider.api_key_env;
+        let present = std::env::var(key_env).is_ok_and(|v| !v.trim().is_empty());
+        if !present {
+            return Err(CliError::new(
+                2,
+                format!(
+                    "live benchmark refused: no API key in {key_env} (environment only, fresh key; never reuse an exposed key). Use --mock for the deterministic harness."
+                ),
+            ));
+        }
+        return Err(CliError::new(
+            2,
+            "live benchmark is not automated in this build; follow docs/live-smoke-phase-4.md / scripts/live-smoke-phase-4.sh with the fresh key so live numbers are recorded from real runs only",
+        ));
+    }
+    let report = benchmark::run_mock(runs as usize).map_err(|e| CliError::new(1, e))?;
+    let rendered = if cli.json {
+        serde_json::to_string_pretty(&report).unwrap_or_default()
+    } else {
+        benchmark::render_markdown(&report)
+    };
+    match out {
+        Some(path) => {
+            std::fs::write(path, format!("{rendered}\n"))
+                .map_err(|e| CliError::new(1, format!("cannot write {}: {e}", path.display())))?;
+            if !cli.quiet {
+                eprintln!("benchmark report written to {}", path.display());
+            }
+        }
+        None => println!("{rendered}"),
+    }
+    Ok(0)
 }
 
 // ---------------------------------------------------------------- skills ---
@@ -549,7 +802,57 @@ fn scan_skills(
 /// Resolve + load instructions/*.md. Explicitly configured dir must exist;
 /// the default searches cwd, executable-relative repo locations, and the
 /// user config dir. No silent built-in fallback (plan §5.4).
-fn resolve_instructions(loaded: &Loaded) -> CliResult<rustysec_skills::InstructionSet> {
+/// Instruction parse cache (D4-9): keyed by directory path + each
+/// file's mtime + content hash, process-local. `--no-cache` bypasses.
+/// Skill discovery parsing is not cached (documented deviation in
+/// decisions 0004); instruction loading is the wired path.
+fn load_instructions_cached(
+    dir: &std::path::Path,
+    bypass: bool,
+) -> CliResult<rustysec_skills::InstructionSet> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Mutex<ParseCache<rustysec_skills::InstructionSet>>> = OnceLock::new();
+    if bypass {
+        return rustysec_skills::load_instructions(dir).map_err(|e| CliError::new(2, e));
+    }
+    let mut key_parts: Vec<String> = Vec::new();
+    for (stem, _, _) in rustysec_skills::instructions::INSTRUCTION_FILES {
+        let path = dir.join(format!("{stem}.md"));
+        let Ok(bytes) = std::fs::read(&path) else {
+            // Missing/unreadable: let the loader produce the error.
+            return rustysec_skills::load_instructions(dir).map_err(|e| CliError::new(2, e));
+        };
+        let mtime_nanos = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        key_parts.push(parse_cache_key(
+            &path.display().to_string(),
+            mtime_nanos,
+            &sha256_hex(&bytes),
+        ));
+    }
+    let key = parse_cache_key(
+        &dir.display().to_string(),
+        0,
+        &sha256_hex(key_parts.join("\u{1f}").as_bytes()),
+    );
+    let cache = CACHE.get_or_init(|| Mutex::new(ParseCache::new(8)));
+    if let Ok(mut cache) = cache.lock()
+        && let Some(hit) = cache.get(&key)
+    {
+        return Ok(hit.clone());
+    }
+    let loaded = rustysec_skills::load_instructions(dir).map_err(|e| CliError::new(2, e))?;
+    if let Ok(mut cache) = cache.lock() {
+        cache.insert(key, loaded.clone());
+    }
+    Ok(loaded)
+}
+
+fn resolve_instructions(cli: &Cli, loaded: &Loaded) -> CliResult<rustysec_skills::InstructionSet> {
     let configured = &loaded.config.paths.instructions_dir;
     let explicit = loaded
         .sources
@@ -558,7 +861,7 @@ fn resolve_instructions(loaded: &Loaded) -> CliResult<rustysec_skills::Instructi
         .unwrap_or(false);
     if explicit {
         let dir = config_load::expand_home(configured);
-        return rustysec_skills::load_instructions(&dir).map_err(|e| CliError::new(2, e));
+        return load_instructions_cached(&dir, cli.no_cache);
     }
     let mut candidates: Vec<PathBuf> = vec![PathBuf::from(configured)];
     if let Ok(exe) = std::env::current_exe() {
@@ -575,7 +878,7 @@ fn resolve_instructions(loaded: &Loaded) -> CliResult<rustysec_skills::Instructi
     for candidate in &candidates {
         searched.push(candidate.display().to_string());
         if candidate.join("system.md").is_file() {
-            return rustysec_skills::load_instructions(candidate).map_err(|e| CliError::new(2, e));
+            return load_instructions_cached(candidate, cli.no_cache);
         }
     }
     Err(CliError::new(
@@ -1027,12 +1330,10 @@ fn config_command(cli: &Cli, action: &ConfigAction) -> CliResult<u8> {
                     .get(&path)
                     .map(|s| s.as_str())
                     .unwrap_or("default");
-                let inert = if path.starts_with("cache.") {
-                    " (inert in Phase 3; cache arrives in Phase 4)"
-                } else if path.starts_with("reporting.") {
-                    " (inert in Phase 3; reporting arrives in a later phase)"
-                } else if path.starts_with("budgets.") {
-                    " (display only in Phase 3; enforced in Phase 4)"
+                // Budgets/cache/context are live in Phase 4; only the
+                // reporting section remains inert (Phase 8).
+                let inert = if path.starts_with("reporting.") {
+                    " (inert; reporting arrives in Phase 8)"
                 } else {
                     ""
                 };
@@ -1144,6 +1445,16 @@ fn totals_json(t: &Totals) -> serde_json::Value {
     })
 }
 
+fn group_rows(rows: &[UsageRow], key: impl Fn(&UsageRow) -> String) -> Vec<(String, Totals)> {
+    let mut map: BTreeMap<String, Vec<UsageRow>> = BTreeMap::new();
+    for r in rows {
+        map.entry(key(r)).or_default().push(r.clone());
+    }
+    map.into_iter()
+        .map(|(k, v)| (k, rustysec_storage::totals_of(&v)))
+        .collect()
+}
+
 fn usage_command(cli: &Cli, session: &Option<String>, since: &Option<String>) -> CliResult<u8> {
     let loaded = load_config(cli)?;
     require_valid(&loaded)?;
@@ -1151,33 +1462,145 @@ fn usage_command(cli: &Cli, session: &Option<String>, since: &Option<String>) ->
         rustysec_core::validate_date(s).map_err(|e| CliError::new(2, e))?;
     }
     let priced = any_pricing(&loaded);
-    let rows: Vec<UsageRow> = if loaded.paths.db_path.exists() {
-        let store =
-            Store::open(&loaded.paths.db_path).map_err(|e| CliError::new(1, e.to_string()))?;
-        let mut rows = store
-            .usage_rows(session.as_deref())
-            .map_err(|e| CliError::new(1, e.to_string()))?;
-        if let Some(s) = since {
-            rows.retain(|r| rustysec_core::local_date_of(&r.created_at) >= *s);
-        }
-        rows
+    let limits = budget_limits_for(cli, &loaded.config);
+    // Open the store once: rows + Phase 4 aggregates (by phase/task,
+    // cache stats, estimator delta) all read from it, offline.
+    let store = if loaded.paths.db_path.exists() {
+        Some(Store::open(&loaded.paths.db_path).map_err(|e| CliError::new(1, e.to_string()))?)
     } else {
-        Vec::new()
+        None
     };
+    let mut rows: Vec<UsageRow> = match &store {
+        Some(store) => store
+            .usage_rows(session.as_deref())
+            .map_err(|e| CliError::new(1, e.to_string()))?,
+        None => Vec::new(),
+    };
+    if let Some(s) = since {
+        rows.retain(|r| rustysec_core::local_date_of(&r.created_at) >= *s);
+    }
     let totals = rustysec_storage::totals_of(&rows);
-    if cli.json {
-        let mut by_model: BTreeMap<String, Vec<UsageRow>> = BTreeMap::new();
-        let mut by_day: BTreeMap<String, Vec<UsageRow>> = BTreeMap::new();
-        for r in &rows {
-            by_model
-                .entry(format!("{} ({})", r.model, r.tier))
-                .or_default()
-                .push(r.clone());
-            by_day
-                .entry(rustysec_core::local_date_of(&r.created_at))
-                .or_default()
-                .push(r.clone());
+    // Aggregates respect --since by grouping the filtered rows; without
+    // --since they come from the storage aggregation queries.
+    let by_phase: Vec<(String, Totals)> = match (&store, since) {
+        (Some(store), None) => store
+            .usage_by_phase(session.as_deref())
+            .map_err(|e| CliError::new(1, e.to_string()))?
+            .into_iter()
+            .map(|g| (g.key, g.totals))
+            .collect(),
+        _ => group_rows(&rows, |r| r.phase.clone()),
+    };
+    let by_task: Vec<(String, Totals)> = match (&store, session, since) {
+        (Some(store), Some(session_id), None) => store
+            .usage_by_task(session_id)
+            .map_err(|e| CliError::new(1, e.to_string()))?
+            .into_iter()
+            .map(|g| (g.key, g.totals))
+            .collect(),
+        (_, Some(_), _) => group_rows(&rows, |r| r.task_id.clone()),
+        _ => Vec::new(),
+    };
+    let cache_stats = match &store {
+        Some(store) => store
+            .cache_stats(&rustysec_core::now_rfc3339())
+            .unwrap_or_default(),
+        None => Default::default(),
+    };
+    let estimator = match (&store, since) {
+        (Some(store), None) => store
+            .estimator_delta(session.as_deref())
+            .unwrap_or_default(),
+        _ => {
+            // Same computation over the filtered rows.
+            let mut input: Vec<f64> = Vec::new();
+            let mut output: Vec<f64> = Vec::new();
+            for r in &rows {
+                if r.estimated {
+                    continue;
+                }
+                if let Some(est) = r.est_input_tokens
+                    && r.input_tokens > 0
+                {
+                    input
+                        .push((est as f64 - r.input_tokens as f64) / r.input_tokens as f64 * 100.0);
+                }
+                if let Some(est) = r.est_output_tokens
+                    && r.output_tokens > 0
+                {
+                    output.push(
+                        (est as f64 - r.output_tokens as f64) / r.output_tokens as f64 * 100.0,
+                    );
+                }
+            }
+            let median = |v: &mut Vec<f64>| -> Option<f64> {
+                if v.is_empty() {
+                    return None;
+                }
+                v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                Some(v[v.len() / 2])
+            };
+            rustysec_storage::EstimatorDelta {
+                input_samples: input.len() as u64,
+                median_input_delta_percent: median(&mut input),
+                output_samples: output.len() as u64,
+                median_output_delta_percent: median(&mut output),
+            }
         }
+    };
+    let phase_used = |phase: &str| -> u64 {
+        by_phase
+            .iter()
+            .find(|(k, _)| k == phase)
+            .map(|(_, t)| t.input_tokens + t.output_tokens)
+            .unwrap_or(0)
+    };
+    let budgets_json = serde_json::json!({
+        "enabled": limits.enabled,
+        "override": budget_override_detail(cli, &loaded.config),
+        "session": {
+            "used": totals.input_tokens + totals.output_tokens,
+            "limit": limits.session,
+            "remaining": limits.session.saturating_sub(totals.input_tokens + totals.output_tokens),
+            "scope": if session.is_some() { "selected session" } else { "all recorded usage" },
+        },
+        "task_limit": limits.task,
+        "phases": BudgetPhase::all().iter().map(|phase| {
+            let used = phase_used(phase.as_str());
+            let limit = limits.phase_limit(*phase);
+            serde_json::json!({
+                "phase": phase.as_str(),
+                "used": used,
+                "limit": limit,
+                "remaining": limit.saturating_sub(used),
+            })
+        }).collect::<Vec<_>>(),
+        "soft_warning_fraction": limits.soft_fraction,
+        "output_reserve_tokens": limits.output_reserve,
+    });
+    // Misses are tracked per run only and are not persisted, so a
+    // standalone `usage` invocation reports persisted hits and labels
+    // the hit rate as unavailable rather than inventing it.
+    let cache_json = serde_json::json!({
+        "entries": cache_stats.entries,
+        "total_bytes": cache_stats.total_bytes,
+        "hits": cache_stats.hits,
+        "expired_entries": cache_stats.expired_entries,
+        "misses": serde_json::Value::Null,
+        "hit_rate": serde_json::Value::Null,
+        "note": "hits are persisted cache_entries hit counts; misses are tracked per run only, so no hit rate is reported here",
+    });
+    let estimator_json = serde_json::json!({
+        "version": ESTIMATOR_VERSION,
+        "input_samples": estimator.input_samples,
+        "median_input_delta_percent": estimator.median_input_delta_percent,
+        "output_samples": estimator.output_samples,
+        "median_output_delta_percent": estimator.median_output_delta_percent,
+    });
+
+    if cli.json {
+        let by_model = group_rows(&rows, |r| format!("{} ({})", r.model, r.tier));
+        let by_day = group_rows(&rows, |r| rustysec_core::local_date_of(&r.created_at));
         let records: Vec<serde_json::Value> = rows
             .iter()
             .map(|r| {
@@ -1199,24 +1622,33 @@ fn usage_command(cli: &Cli, session: &Option<String>, since: &Option<String>) ->
                     "api_calls": r.api_calls,
                     "latency_ms": r.latency_ms,
                     "routing_reason": r.routing_reason,
+                    "est_input_tokens": r.est_input_tokens,
+                    "est_output_tokens": r.est_output_tokens,
                     "created_at": r.created_at,
                 })
             })
             .collect();
+        let group_json = |groups: &[(String, Totals)], key_name: &str| -> Vec<serde_json::Value> {
+            groups
+                .iter()
+                .map(|(k, t)| {
+                    let mut v = totals_json(t);
+                    v[key_name] = serde_json::json!(k);
+                    v
+                })
+                .collect()
+        };
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "totals": totals_json(&totals),
-                "by_model": by_model.iter().map(|(k, v)| {
-                    let mut t = totals_json(&rustysec_storage::totals_of(v));
-                    t["model_tier"] = serde_json::json!(k);
-                    t
-                }).collect::<Vec<_>>(),
-                "by_day": by_day.iter().map(|(k, v)| {
-                    let mut t = totals_json(&rustysec_storage::totals_of(v));
-                    t["day"] = serde_json::json!(k);
-                    t
-                }).collect::<Vec<_>>(),
+                "by_model": group_json(&by_model, "model_tier"),
+                "by_day": group_json(&by_day, "day"),
+                "by_phase": group_json(&by_phase, "phase"),
+                "by_task": group_json(&by_task, "task_id"),
+                "cache": cache_json,
+                "budgets": budgets_json,
+                "estimator": estimator_json,
                 "records": records,
             }))
             .unwrap()
@@ -1225,66 +1657,116 @@ fn usage_command(cli: &Cli, session: &Option<String>, since: &Option<String>) ->
     }
     if rows.is_empty() {
         println!("no usage recorded yet");
-        return Ok(0);
+    } else {
+        println!(
+            "calls={} records={} in={} out={} cached={} {}",
+            totals.calls,
+            totals.records,
+            totals.input_tokens,
+            totals.output_tokens,
+            totals.cached_tokens,
+            fmt_cost(totals.estimated_cost_usd, priced)
+        );
+        let by_model = group_rows(&rows, |r| format!("{} ({})", r.model, r.tier));
+        let by_day = group_rows(&rows, |r| rustysec_core::local_date_of(&r.created_at));
+        println!("\nby model:");
+        for (k, t) in &by_model {
+            println!(
+                "  {k}: calls={} in={} out={} cached={} {}",
+                t.calls,
+                t.input_tokens,
+                t.output_tokens,
+                t.cached_tokens,
+                fmt_cost(t.estimated_cost_usd, priced)
+            );
+        }
+        println!("\nby day (local):");
+        for (k, t) in &by_day {
+            println!(
+                "  {k}: calls={} in={} out={} cached={} {}",
+                t.calls,
+                t.input_tokens,
+                t.output_tokens,
+                t.cached_tokens,
+                fmt_cost(t.estimated_cost_usd, priced)
+            );
+        }
+        println!("\nby phase:");
+        for (k, t) in &by_phase {
+            println!(
+                "  {k}: calls={} in={} out={} cached={} {}",
+                t.calls,
+                t.input_tokens,
+                t.output_tokens,
+                t.cached_tokens,
+                fmt_cost(t.estimated_cost_usd, priced)
+            );
+        }
+        if session.is_some() {
+            println!("\nby task:");
+            for (k, t) in &by_task {
+                println!(
+                    "  {k}: calls={} in={} out={} cached={} {}",
+                    t.calls,
+                    t.input_tokens,
+                    t.output_tokens,
+                    t.cached_tokens,
+                    fmt_cost(t.estimated_cost_usd, priced)
+                );
+            }
+        }
+        if totals.estimated_records > 0 {
+            println!(
+                "\nincludes {} estimated record(s) (provider did not report usage)",
+                totals.estimated_records
+            );
+        }
     }
     println!(
-        "calls={} records={} in={} out={} cached={} {}",
-        totals.calls,
-        totals.records,
-        totals.input_tokens,
-        totals.output_tokens,
-        totals.cached_tokens,
-        fmt_cost(totals.estimated_cost_usd, priced)
+        "cache: hits={} entries={} bytes={} expired={} (persisted hits only; misses tracked per run, hit rate not reported here)",
+        cache_stats.hits, cache_stats.entries, cache_stats.total_bytes, cache_stats.expired_entries
     );
-    let mut by_model: BTreeMap<String, Vec<UsageRow>> = BTreeMap::new();
-    let mut by_day: BTreeMap<String, Vec<UsageRow>> = BTreeMap::new();
-    for r in &rows {
-        by_model
-            .entry(format!("{} ({})", r.model, r.tier))
-            .or_default()
-            .push(r.clone());
-        by_day
-            .entry(rustysec_core::local_date_of(&r.created_at))
-            .or_default()
-            .push(r.clone());
-    }
-    println!("\nby model:");
-    for (k, v) in &by_model {
-        let t = rustysec_storage::totals_of(v);
-        println!(
-            "  {k}: calls={} in={} out={} cached={} {}",
-            t.calls,
-            t.input_tokens,
-            t.output_tokens,
-            t.cached_tokens,
-            fmt_cost(t.estimated_cost_usd, priced)
-        );
-    }
-    println!("\nby day (local):");
-    for (k, v) in &by_day {
-        let t = rustysec_storage::totals_of(v);
-        println!(
-            "  {k}: calls={} in={} out={} cached={} {}",
-            t.calls,
-            t.input_tokens,
-            t.output_tokens,
-            t.cached_tokens,
-            fmt_cost(t.estimated_cost_usd, priced)
-        );
-    }
-    if totals.estimated_records > 0 {
-        println!(
-            "\nincludes {} estimated record(s) (provider did not report usage)",
-            totals.estimated_records
-        );
-    }
+    let session_used = totals.input_tokens + totals.output_tokens;
     println!(
-        "configured session budget: {} tokens (display only in Phase 3; enforced in Phase 4)",
-        loaded.config.budgets.session_tokens
+        "budgets{}: session {}/{} tokens (remaining {}), task limit {} tokens{}",
+        if limits.enabled {
+            ""
+        } else {
+            " (hard stops disabled: --no-budget)"
+        },
+        session_used,
+        limits.session,
+        limits.session.saturating_sub(session_used),
+        limits.task,
+        if cli.budget_tokens.is_some() {
+            " (override)"
+        } else {
+            ""
+        }
     );
+    for phase in BudgetPhase::all() {
+        let used = phase_used(phase.as_str());
+        let limit = limits.phase_limit(phase);
+        println!(
+            "  phase {}: {}/{} tokens (remaining {})",
+            phase.as_str(),
+            used,
+            limit,
+            limit.saturating_sub(used)
+        );
+    }
+    match estimator.median_input_delta_percent {
+        Some(delta) => println!(
+            "estimator: median input delta {:+.1}% vs provider-reported ({}, n={})",
+            delta, ESTIMATOR_VERSION, estimator.input_samples
+        ),
+        None => println!(
+            "estimator: no samples with both estimate and provider-reported usage yet ({})",
+            ESTIMATOR_VERSION
+        ),
+    }
     Ok(0)
 }
-
 // ------------------------------------------------------------------ chat ---
 
 struct ChatContext {
@@ -1308,6 +1790,14 @@ struct ChatContext {
     skill_index: Option<rustysec_skills::SkillIndex>,
     options: ChatOptions,
     has_scope: bool,
+    /// Effective Phase 4 budget limits for this run (D4-4).
+    budget_limits: BudgetLimits,
+    user_tier_override: Option<Tier>,
+    /// Per-run cache hit/miss counters shared with the adapter.
+    cache_stats: Arc<CacheRunStats>,
+    /// Budget tracker for plain chat (agent tasks build their own,
+    /// seeded from persisted session totals).
+    plain_tracker: BudgetTracker,
 }
 
 /// Storage-backed audit sink: approvals, executions, audit events (SEC-8).
@@ -1429,6 +1919,8 @@ impl UsageRecorder for CliUsageRecorder {
             estimated: event.estimated,
             latency_ms: event.latency_ms,
             routing_reason: Some(event.routing_reason.clone()),
+            est_input_tokens: event.est_input_tokens,
+            est_output_tokens: event.est_output_tokens,
             pricing: &self.pricing,
         });
         self.store
@@ -1450,6 +1942,8 @@ impl UsageRecorder for CliUsageRecorder {
                 api_calls: record.api_calls,
                 latency_ms: record.latency_ms,
                 routing_reason: record.routing_reason.clone(),
+                est_input_tokens: record.est_input_tokens,
+                est_output_tokens: record.est_output_tokens,
                 created_at: record.created_at.clone(),
             })
             .map_err(|e| e.to_string())?;
@@ -1731,7 +2225,7 @@ fn chat_command(cli: &Cli, prompt_words: &[String], options: &ChatOptions) -> Cl
 
     // Instructions + skills (Phase 3): resolved and pin-validated before
     // any model call; missing instructions are a clear config error.
-    let instructions = resolve_instructions(&loaded)?;
+    let instructions = resolve_instructions(cli, &loaded)?;
     let skills_enabled = cfg.skills.enabled && !options.no_skills;
     if !options.pinned_skills.is_empty() && !skills_enabled {
         return Err(CliError::new(
@@ -1868,6 +2362,16 @@ fn chat_command(cli: &Cli, prompt_words: &[String], options: &ChatOptions) -> Cl
         }
     }
 
+    let budget_limits = budget_limits_for(cli, cfg);
+    if let Some(detail) = budget_override_detail(cli, cfg) {
+        insert_audit(&store, &session_id, &task_id, "budget_override", detail);
+    }
+    let user_tier_override = if cli.tier.is_some() || cfg.models.default_tier != "standard" {
+        Some(tier)
+    } else {
+        None
+    };
+
     let gate = if tools_enabled {
         let mut gate = PolicyGate::new(
             phase2_registry(),
@@ -1930,6 +2434,23 @@ fn chat_command(cli: &Cli, prompt_words: &[String], options: &ChatOptions) -> Cl
             None => eprintln!("rustysec: skills disabled (--no-skills or skills.enabled = false)"),
         }
         eprintln!(
+            "rustysec: budget task={} session={} tokens{} · cache {}",
+            budget_limits.task,
+            budget_limits.session,
+            if budget_limits.enabled {
+                ""
+            } else {
+                " (hard stops disabled: --no-budget)"
+            },
+            if cli.no_cache {
+                "bypassed (--no-cache)"
+            } else if cfg.cache.enabled && cfg.cache.tool_output_enabled {
+                "on"
+            } else {
+                "off (config)"
+            }
+        );
+        eprintln!(
             "rustysec: prompts and compact tool envelopes go to the configured provider; raw tool output stays in the local evidence store."
         );
     }
@@ -1955,6 +2476,10 @@ fn chat_command(cli: &Cli, prompt_words: &[String], options: &ChatOptions) -> Cl
         skill_index,
         options: options.clone(),
         has_scope: scope_path.is_some(),
+        budget_limits,
+        user_tier_override,
+        cache_stats: Arc::new(CacheRunStats::default()),
+        plain_tracker: BudgetTracker::new(budget_limits),
     };
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1982,7 +2507,7 @@ fn chat_command(cli: &Cli, prompt_words: &[String], options: &ChatOptions) -> Cl
                                 .unwrap()
                             );
                         }
-                        Ok(0)
+                        Ok(if outcome.budget_exceeded { 4 } else { 0 })
                     }
                     Err(e) => Err(e),
                 }
@@ -2059,6 +2584,11 @@ fn run_agent_task(
         tools_enabled: ctx.tools_enabled,
         classification_fallback: !cheap_model.ends_with("-model-name"),
         instructions: ctx.instructions.clone(),
+        budget_limits: ctx.budget_limits,
+        user_tier_override: ctx.user_tier_override,
+        max_context_tokens: cfg.context.max_context_tokens,
+        compression_trigger_fraction: cfg.context.compression_trigger_fraction,
+        optimization: OptimizationProfile::Optimized,
         skills: ctx.skill_index.as_ref().map(|index| SkillEngineConfig {
             index: index.clone(),
             pinned: ctx.options.pinned_skills.clone(),
@@ -2262,6 +2792,59 @@ fn run_agent_task(
                 );
             }
         }
+        AgentEvent::Budget(budget_event) => {
+            let (event_type, detail) = match budget_event {
+                BudgetEvent::SoftWarning {
+                    which,
+                    limit,
+                    used,
+                    fraction,
+                } => (
+                    "budget_warning",
+                    serde_json::json!({
+                        "which": which.as_str(), "limit": limit, "used": used,
+                        "fraction": fraction,
+                    }),
+                ),
+                BudgetEvent::HardExceeded { which, limit, used } => (
+                    "budget_exhausted",
+                    serde_json::json!({
+                        "which": which.as_str(), "limit": limit, "used": used,
+                    }),
+                ),
+            };
+            insert_audit(
+                &audit_store,
+                &audit_session,
+                &audit_task,
+                event_type,
+                detail.clone(),
+            );
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"event": event_type, "detail": detail})
+                );
+                let _ = std::io::stdout().flush();
+            } else if !quiet {
+                match budget_event {
+                    BudgetEvent::SoftWarning {
+                        which,
+                        limit,
+                        used,
+                        fraction,
+                    } => eprintln!(
+                        "[budget warning: {} {used}/{limit} tokens ({:.0}%)]",
+                        which.as_str(),
+                        fraction * 100.0
+                    ),
+                    BudgetEvent::HardExceeded { which, limit, used } => eprintln!(
+                        "[budget exhausted: {} {used}/{limit} tokens]",
+                        which.as_str()
+                    ),
+                }
+            }
+        }
     }));
     let mut recorder = CliUsageRecorder {
         store: ctx.store.clone(),
@@ -2285,7 +2868,23 @@ fn run_agent_task(
         .gate
         .as_mut()
         .expect("agent task requires a policy gate");
-    let mut agent = Agent::new(agent_config, gate);
+    let mut agent = Agent::new(agent_config, gate)
+        .with_cache(
+            Box::new(StoreToolCache {
+                store: ctx.store.clone(),
+                max_bytes: ctx
+                    .loaded
+                    .config
+                    .cache
+                    .max_size_mb
+                    .saturating_mul(1024 * 1024),
+                stats: ctx.cache_stats.clone(),
+            }),
+            cache_settings_for(cli, &ctx.loaded.config, ctx.mode),
+        )
+        .with_evidence_provider(Arc::new(StoreEvidenceProvider {
+            store: ctx.store.clone(),
+        }));
     let outcome = runtime.block_on(agent.run_task(
         &ctx.provider,
         prompt,
@@ -2316,6 +2915,8 @@ fn run_agent_task(
                 "blocked_calls": outcome.blocked_calls,
                 "input_tokens": outcome.input_tokens,
                 "output_tokens": outcome.output_tokens,
+                "budget": outcome.budget,
+                "cache_hits": outcome.cache_hits,
                 "session_id": ctx.session_id,
                 "task_id": task_id,
             })
@@ -2329,6 +2930,13 @@ fn run_agent_task(
         }
         if !cli.quiet {
             eprintln!("[{}]", outcome.summary);
+            eprintln!(
+                "[budget remaining: task {} · session {} tokens · cache hits={} misses={} (this run)]",
+                outcome.budget.task_remaining,
+                outcome.budget.session_remaining,
+                ctx.cache_stats.hits(),
+                ctx.cache_stats.misses()
+            );
         }
     }
     ctx.agent_history
@@ -2352,14 +2960,18 @@ struct SendOutcome {
     response: String,
     usage_json: serde_json::Value,
     context_json: serde_json::Value,
+    budget_exceeded: bool,
 }
 
-/// Plain-chat context (Phase 3): instruction segments + deterministic
-/// skill routing (no tools advertised, no cheap-model fallback here).
+/// Plain-chat context: instruction segments + deterministic skill
+/// routing (no tools advertised, no cheap-model fallback here),
+/// assembled budgeted in Phase 4 like the agent loop.
 fn plain_context(
     ctx: &ChatContext,
     prompt: &str,
 ) -> (
+    rustysec_agent::context::ContextAssembler,
+    String,
     Vec<rustysec_skills::Segment>,
     Option<rustysec_skills::RoutingDecision>,
 ) {
@@ -2402,24 +3014,81 @@ fn plain_context(
         );
         routing = Some(decision);
     }
-    let assembler = rustysec_agent::context::ContextAssembler {
-        mode: ctx.mode,
-        autonomy: ctx.autonomy,
-        roots: ctx.roots_display.clone(),
-        scope_summary: ctx.scope_summary.clone(),
-        has_scope: ctx.has_scope,
-        tool_names: Vec::new(),
-        recent_turns: ctx.loaded.config.context.recent_turns as usize,
-        instructions: ctx.instructions.clone(),
+    let assembler = rustysec_agent::context::ContextAssembler::new(
+        ctx.mode,
+        ctx.autonomy,
+        ctx.roots_display.clone(),
+        ctx.scope_summary.clone(),
+        ctx.has_scope,
+        Vec::new(),
+        ctx.loaded.config.context.recent_turns as usize,
+        ctx.instructions.clone(),
         skill_segments,
         reference_segments,
-    };
+    )
+    .with_max_context_tokens(Some(
+        ctx.loaded
+            .config
+            .context
+            .max_context_tokens
+            .unwrap_or(ctx.budget_limits.task),
+    ))
+    .with_compression_trigger_fraction(ctx.loaded.config.context.compression_trigger_fraction)
+    .with_pinned_skill_names(ctx.options.pinned_skills.clone());
     let segments = assembler.segments(
         &classification.category,
         "(plain chat; no tools)",
         rustysec_skills::instructions::reporting_intent(prompt),
     );
-    (segments, routing)
+    (assembler, classification.category, segments, routing)
+}
+
+/// Render + audit plain-chat budget events (agent tasks use events).
+fn surface_budget_events(cli: &Cli, ctx: &ChatContext, events: &[BudgetEvent]) {
+    for event in events {
+        let (event_type, detail) = match event {
+            BudgetEvent::SoftWarning {
+                which,
+                limit,
+                used,
+                fraction,
+            } => (
+                "budget_warning",
+                serde_json::json!({"which": which.as_str(), "limit": limit, "used": used, "fraction": fraction}),
+            ),
+            BudgetEvent::HardExceeded { which, limit, used } => (
+                "budget_exhausted",
+                serde_json::json!({"which": which.as_str(), "limit": limit, "used": used}),
+            ),
+        };
+        insert_audit(
+            &ctx.store,
+            &ctx.session_id,
+            &ctx.task_id,
+            event_type,
+            detail,
+        );
+        if !cli.quiet {
+            match event {
+                BudgetEvent::SoftWarning {
+                    which,
+                    limit,
+                    used,
+                    fraction,
+                } => eprintln!(
+                    "[budget warning: {} {used}/{limit} tokens ({:.0}%)]",
+                    which.as_str(),
+                    fraction * 100.0
+                ),
+                BudgetEvent::HardExceeded { which, limit, used } => {
+                    eprintln!(
+                        "[budget exhausted: {} {used}/{limit} tokens]",
+                        which.as_str()
+                    )
+                }
+            }
+        }
+    }
 }
 
 fn record_usage(
@@ -2429,7 +3098,17 @@ fn record_usage(
     cached: u64,
     estimated: bool,
     latency_ms: Option<u64>,
+    est_input_tokens: Option<u64>,
 ) -> CliResult<(serde_json::Value, bool, bool)> {
+    let routed = route_role(Role::AgentLoop, ctx.user_tier_override, None);
+    let routing_reason = if matches!(
+        ctx.routing_reason.as_str(),
+        "default-tier" | "loop:standard"
+    ) {
+        routed.reason
+    } else {
+        format!("{};{}", routed.reason, ctx.routing_reason)
+    };
     let (record, outcome) = build_record(RecordParams {
         session_id: &ctx.session_id,
         task_id: &ctx.task_id,
@@ -2442,7 +3121,9 @@ fn record_usage(
         cached_tokens: cached,
         estimated,
         latency_ms,
-        routing_reason: Some(ctx.routing_reason.clone()),
+        routing_reason: Some(routing_reason),
+        est_input_tokens,
+        est_output_tokens: None,
         pricing: &ctx.loaded.config.models.pricing,
     });
     if outcome.clamped {
@@ -2471,6 +3152,8 @@ fn record_usage(
             api_calls: record.api_calls,
             latency_ms: record.latency_ms,
             routing_reason: record.routing_reason.clone(),
+            est_input_tokens: record.est_input_tokens,
+            est_output_tokens: record.est_output_tokens,
             created_at: record.created_at.clone(),
         })
         .map_err(|e| CliError::new(1, e.to_string()))?;
@@ -2521,16 +3204,18 @@ fn usage_line(cli: &Cli, ctx: &ChatContext, line: UsageLine) {
     } else {
         ""
     };
+    let budget = ctx.plain_tracker.summary();
     eprintln!(
-        "[tokens in={est}{input} out={est}{output} cached={cached}{est_word} · {} · model={} tier={}{retry_part}{fallback_part} · session total in={} out={} {} · session budget {}/{} tokens (display only)]",
+        "[tokens in={est}{input} out={est}{output} cached={cached}{est_word} · {} · model={} tier={}{retry_part}{fallback_part} · session total in={} out={} {} · budget remaining task {} session {} tokens · cache hits={}]",
         fmt_cost(cost, priced),
         ctx.model,
         ctx.tier,
         totals.input_tokens,
         totals.output_tokens,
         fmt_cost(totals.estimated_cost_usd, priced),
-        totals.input_tokens + totals.output_tokens,
-        ctx.loaded.config.budgets.session_tokens,
+        budget.task_remaining,
+        budget.session_remaining,
+        ctx.cache_stats.hits(),
     );
 }
 
@@ -2540,7 +3225,7 @@ async fn send_message(
     history: &mut Vec<Message>,
     prompt: &str,
 ) -> CliResult<SendOutcome> {
-    let (segments, routing) = plain_context(ctx, prompt);
+    let (assembler, classification, segments, routing) = plain_context(ctx, prompt);
     let context_json = serde_json::json!({
         "segments": segments.iter().map(|s| s.manifest_json()).collect::<Vec<_>>(),
         "routing": routing,
@@ -2572,15 +3257,52 @@ async fn send_message(
             }
         }
     }
-    let system = segments
-        .iter()
-        .map(|s| s.render())
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    history.push(Message::user(prompt));
-    let mut request_messages = vec![Message::system(system)];
-    request_messages.extend(history.iter().cloned());
-    let request = CompletionRequest::new(ctx.model.clone(), request_messages);
+    // Budgeted assembly + pre-flight hard stop (plan §6-7): plain chat
+    // is budget-enforced exactly like the agent loop.
+    let assembled = assembler
+        .assemble_budgeted(
+            &classification,
+            "(plain chat; no tools)",
+            history,
+            prompt,
+            &[],
+        )
+        .map_err(|overflow| {
+            insert_audit(
+                &ctx.store,
+                &ctx.session_id,
+                &ctx.task_id,
+                "budget_exhausted",
+                serde_json::json!({"reason": "context-overflow", "detail": overflow.to_string()}),
+            );
+            CliError::new(4, format!("budget/context hard stop: {overflow}"))
+        })?;
+    let est_input = estimate_messages_tokens(assembled.messages.iter().map(|m| m.content.as_str()));
+    let reserve = ctx.plain_tracker.limits().output_reserve;
+    match ctx
+        .plain_tracker
+        .preflight_with_reserve(BudgetPhase::Analysis, est_input, reserve)
+    {
+        Ok(events) => surface_budget_events(cli, ctx, &events),
+        Err(exceeded) => {
+            surface_budget_events(
+                cli,
+                ctx,
+                &[BudgetEvent::HardExceeded {
+                    which: exceeded.which,
+                    limit: exceeded.limit,
+                    used: exceeded.used.saturating_add(exceeded.needed),
+                }],
+            );
+            return Err(CliError::new(
+                4,
+                format!(
+                    "budget hard stop before model call: {exceeded}. Raise --budget-tokens or use --no-budget (operator-only) to continue."
+                ),
+            ));
+        }
+    }
+    let request = CompletionRequest::new(ctx.model.clone(), assembled.messages);
     let partial = Arc::new(Mutex::new(String::new()));
     let partial_cb = partial.clone();
     let print_deltas = !cli.json;
@@ -2607,22 +3329,26 @@ async fn send_message(
                 println!();
             }
             eprintln!("rustysec: interrupted; partial response preserved");
-            let input_est = estimate_messages_tokens(history.iter().map(|m| m.content.as_str()));
             let output_est = estimate_tokens(&partial_text);
             let (usage_json, priced, _) = record_usage(
                 ctx,
-                input_est,
+                est_input,
                 output_est,
                 0,
                 true,
                 Some(start.elapsed().as_millis() as u64),
+                Some(est_input),
             )?;
+            let recorded = ctx
+                .plain_tracker
+                .record(BudgetPhase::Analysis, est_input, output_est);
+            surface_budget_events(cli, ctx, &recorded.events);
             let cost = usage_json["estimated_cost_usd"].as_f64().unwrap_or(0.0);
             usage_line(
                 cli,
                 ctx,
                 UsageLine {
-                    input: input_est,
+                    input: est_input,
                     output: output_est,
                     cached: 0,
                     estimated: true,
@@ -2632,6 +3358,7 @@ async fn send_message(
                     fallback: false,
                 },
             );
+            history.push(Message::user(prompt));
             history.push(Message::assistant(format!("{partial_text} [interrupted]")));
             Err(CliError::new(130, "interrupted by user"))
         }
@@ -2652,12 +3379,7 @@ async fn send_message(
                     u.cached_tokens.unwrap_or(0),
                     false,
                 ),
-                None => (
-                    estimate_messages_tokens(history.iter().map(|m| m.content.as_str())),
-                    estimate_tokens(&outcome.content),
-                    0,
-                    true,
-                ),
+                None => (est_input, estimate_tokens(&outcome.content), 0, true),
             };
             let (usage_json, priced, _) = record_usage(
                 ctx,
@@ -2666,7 +3388,12 @@ async fn send_message(
                 cached,
                 estimated,
                 Some(outcome.latency_ms),
+                Some(est_input),
             )?;
+            let recorded = ctx
+                .plain_tracker
+                .record(BudgetPhase::Analysis, input, output);
+            surface_budget_events(cli, ctx, &recorded.events);
             let cost = usage_json["estimated_cost_usd"].as_f64().unwrap_or(0.0);
             usage_line(
                 cli,
@@ -2682,11 +3409,13 @@ async fn send_message(
                     fallback: outcome.streaming_fallback,
                 },
             );
+            history.push(Message::user(prompt));
             history.push(Message::assistant(outcome.content.clone()));
             Ok(SendOutcome {
                 response: outcome.content,
                 usage_json,
                 context_json,
+                budget_exceeded: recorded.hard_exceeded,
             })
         }
         Some(Err(failure)) => {
@@ -2698,14 +3427,20 @@ async fn send_message(
                     u.cached_tokens.unwrap_or(0),
                     false,
                     Some(start.elapsed().as_millis() as u64),
+                    Some(est_input),
                 );
+                let recorded = ctx.plain_tracker.record(
+                    BudgetPhase::Analysis,
+                    u.input_tokens,
+                    u.output_tokens,
+                );
+                surface_budget_events(cli, ctx, &recorded.events);
             }
-            history.pop(); // failed turn does not enter history
+            // Failed turn does not enter history.
             Err(CliError::new(5, failure.error.to_string()))
         }
     }
 }
-
 fn repl(cli: &Cli, ctx: &mut ChatContext, runtime: &tokio::runtime::Runtime) -> CliResult<u8> {
     if !cli.quiet {
         eprintln!(
@@ -2733,7 +3468,7 @@ fn repl(cli: &Cli, ctx: &mut ChatContext, runtime: &tokio::runtime::Runtime) -> 
             "/exit" | "/quit" => return Ok(0),
             "/help" => {
                 eprintln!(
-                    "/help  show this help\n/exit  quit\n/model [name]  show or switch model for subsequent messages\n/usage  session token/cost totals so far\n/tools  list advertised tools\n/skills  list indexed skills and verdicts\n/skills reload  rescan skill directories\n/skill <name>  pin a skill for subsequent messages\n/no-skills  disable skill routing for this session\n/approvals  list session approvals\n/revoke <n>  revoke session approval n\n/scope  show filesystem roots and network scope"
+                    "/help  show this help\n/exit  quit\n/model [name]  show or switch model for subsequent messages\n/usage  session token/cost totals so far\n/budget  budget caps, consumption, remaining, cache hits/misses\n/tools  list advertised tools\n/skills  list indexed skills and verdicts\n/skills reload  rescan skill directories\n/skill <name>  pin a skill for subsequent messages\n/no-skills  disable skill routing for this session\n/approvals  list session approvals\n/revoke <n>  revoke session approval n\n/scope  show filesystem roots and network scope"
                 );
                 continue;
             }
@@ -2744,14 +3479,81 @@ fn repl(cli: &Cli, ctx: &mut ChatContext, runtime: &tokio::runtime::Runtime) -> 
                     .unwrap()
                     .session_totals(&ctx.session_id)
                     .unwrap_or_default();
+                let used = totals.input_tokens + totals.output_tokens;
                 eprintln!(
-                    "session {}: calls={} in={} out={} cached={} {}",
+                    "session {}: calls={} in={} out={} cached={} {} · budget session {}/{} (remaining {}) · cache hits={} misses={} (this run)",
                     ctx.session_id,
                     totals.calls,
                     totals.input_tokens,
                     totals.output_tokens,
                     totals.cached_tokens,
-                    fmt_cost(totals.estimated_cost_usd, any_pricing(&ctx.loaded))
+                    fmt_cost(totals.estimated_cost_usd, any_pricing(&ctx.loaded)),
+                    used,
+                    ctx.budget_limits.session,
+                    ctx.budget_limits.session.saturating_sub(used),
+                    ctx.cache_stats.hits(),
+                    ctx.cache_stats.misses()
+                );
+                continue;
+            }
+            "/budget" => {
+                let (totals, by_phase, cache) = {
+                    let store = ctx.store.lock().unwrap();
+                    (
+                        store.session_totals(&ctx.session_id).unwrap_or_default(),
+                        store
+                            .usage_by_phase(Some(&ctx.session_id))
+                            .unwrap_or_default(),
+                        store
+                            .cache_stats(&rustysec_core::now_rfc3339())
+                            .unwrap_or_default(),
+                    )
+                };
+                let used = totals.input_tokens + totals.output_tokens;
+                eprintln!(
+                    "budget{}: session {}/{} tokens (remaining {}) · task limit {} tokens · soft warning at {:.0}% · output reserve {}",
+                    if ctx.budget_limits.enabled {
+                        ""
+                    } else {
+                        " (hard stops disabled: --no-budget)"
+                    },
+                    used,
+                    ctx.budget_limits.session,
+                    ctx.budget_limits.session.saturating_sub(used),
+                    ctx.budget_limits.task,
+                    ctx.budget_limits.soft_fraction * 100.0,
+                    ctx.budget_limits.output_reserve
+                );
+                for phase in BudgetPhase::all() {
+                    let phase_used = by_phase
+                        .iter()
+                        .find(|g| g.key == phase.as_str())
+                        .map(|g| g.totals.input_tokens + g.totals.output_tokens)
+                        .unwrap_or(0);
+                    let limit = ctx.budget_limits.phase_limit(phase);
+                    eprintln!(
+                        "  phase {}: {}/{} tokens (remaining {})",
+                        phase.as_str(),
+                        phase_used,
+                        limit,
+                        limit.saturating_sub(phase_used)
+                    );
+                }
+                let hits = ctx.cache_stats.hits();
+                let misses = ctx.cache_stats.misses();
+                eprintln!(
+                    "cache: hits={hits} misses={misses} (this run{}) · persisted entries={} bytes={} total hits={}",
+                    if hits + misses > 0 {
+                        format!(
+                            ", hit rate {:.0}%",
+                            hits as f64 / (hits + misses) as f64 * 100.0
+                        )
+                    } else {
+                        String::new()
+                    },
+                    cache.entries,
+                    cache.total_bytes,
+                    cache.hits
                 );
                 continue;
             }

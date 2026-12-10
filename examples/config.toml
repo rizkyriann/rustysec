@@ -79,10 +79,13 @@ max_retries_per_failure = 1 # model-assisted recovery attempts per failure class
 task_timeout_seconds = 1800
 
 # ---------------------------------------------------------------------------
-# Token budgets (display only in Phase 2; enforced in Phase 4. PRD §11.7,
-# FR-TOK-2). Soft threshold warns; hard threshold
-# stops LLM calls and summarizes state for resume. Classification calls are
-# charged to planning; compression calls to analysis.
+# Token budgets (enforced in Phase 4. PRD §11.7, FR-TOK-2). Counting unit
+# is provider-reported input + output (cached input in full). Soft
+# threshold warns once per budget; hard threshold refuses/stops LLM calls
+# (exit 4) and summarizes state for resume. Classification calls are
+# charged to planning; agent-loop calls to analysis. --budget-tokens
+# overrides the task budget for one run; --no-budget disables hard stops
+# (soft warnings remain) and is audit-logged.
 # ---------------------------------------------------------------------------
 [budgets]
 session_tokens = 200000
@@ -91,7 +94,8 @@ planning_tokens = 4000
 analysis_tokens = 20000
 validation_tokens = 8000
 reporting_tokens = 8000
-soft_warning_fraction = 0.8 # warn at 80% of any budget
+soft_warning_fraction = 0.8 # warn once at 80% of any budget (1.0 = no early warning)
+output_reserve_tokens = 1024 # pre-flight reserve: est. input (+15% margin) + reserve must fit
 
 # ---------------------------------------------------------------------------
 # Context assembly (PRD §11.1-11.2, §16). Only relevant instruction
@@ -101,8 +105,9 @@ soft_warning_fraction = 0.8 # warn at 80% of any budget
 # ---------------------------------------------------------------------------
 [context]
 max_skills_per_task = 2
-compression_trigger_fraction = 0.75 # compress when estimate exceeds this share of the limit
+compression_trigger_fraction = 0.75 # compress older turns when estimate exceeds this share of the cap; must be in (0, 1]
 recent_turns = 8 # verbatim recent turns kept alongside compressed state
+# max_context_tokens = 40000 # optional assembly cap (est. tokens); unset = derived from the task budget
 
 # Instruction and skill locations. Built-in paths are relative to the
 # installation/repo; user skills are distinguished from built-ins and are
@@ -164,13 +169,14 @@ roots = [] # additional filesystem roots, e.g. ["~/projects/my-app"]
 # scope_file = ".rustysec/scope.toml" # optional network scope file
 
 # ---------------------------------------------------------------------------
-# Cache (Phase 4; inert in Phase 2. PRD §11.5, FR-TOK-3). Hits are disclosed with age; scope change,
+# Cache (live in Phase 4. PRD §11.5, FR-TOK-3). Hits are disclosed with age; scope change,
 # tool version change, skill/model version change, and evidence change
 # invalidate as applicable. Security-sensitive revalidation bypasses cache
 # by default; --no-cache bypasses per run.
 # ---------------------------------------------------------------------------
 [cache]
-enabled = true
+enabled = true # master switch for every cache kind
+tool_output_enabled = true # tool-output cache (read-only fs + Git templates); enabled above still governs
 max_size_mb = 512
 passive_ttl_hours = 24 # passive recon/fingerprint results
 active_ttl_hours = 2 # active probe results

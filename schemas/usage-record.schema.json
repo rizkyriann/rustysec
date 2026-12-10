@@ -93,6 +93,16 @@
       ],
       "type": "string"
     },
+    "est_input_tokens": {
+      "description": "Pre-flight estimator figure for input tokens (Phase 4, plan §11); present only when an estimate was made before the call, for estimator-vs-reported delta. Additive within usage-record/v1.",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "est_output_tokens": {
+      "description": "Pre-flight estimator figure for output tokens (Phase 4, plan §11); present only when an estimate was made before the call.",
+      "minimum": 0,
+      "type": "integer"
+    },
     "routing_reason": {
       "description": "Why this tier/model was selected (task class, escalation trigger, user override) for routing auditability (PRD §11.6). Short, no prompt content.",
       "maxLength": 300,

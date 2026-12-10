@@ -1,9 +1,29 @@
-//! Pricing math, usage-record construction, estimation fallback.
-//! The Token Optimization Engine is Phase 4; Phase 2 adds phase attribution.
+//! Token Optimization Engine core (Phase 4): calibrated estimator,
+//! budget tracker, role routing, cache keys — plus pricing math and
+//! usage-record construction. Pure decisions only: no provider or
+//! storage I/O (plan §4.1).
 
 use rustysec_core::Tier;
 use rustysec_core::config::Pricing;
 use serde::{Deserialize, Serialize};
+
+pub mod budget;
+pub mod cache_key;
+pub mod estimator;
+pub mod parse_cache;
+pub mod routing;
+
+pub use budget::{
+    BudgetEvent, BudgetExceeded, BudgetKind, BudgetLimits, BudgetPhase, BudgetRemaining,
+    BudgetSummary, BudgetTracker, PhaseBudgetSummary, RecordOutcome,
+};
+pub use cache_key::{CacheKind, args_contain_secret, cache_key, canonical_json};
+pub use estimator::{
+    ContentClass, ESTIMATOR_VERSION, PREFLIGHT_MARGIN_PERCENT, classify, estimate_tokens,
+    estimate_tokens_class, preflight_estimate,
+};
+pub use parse_cache::{ParseCache, ParseCacheStats, parse_cache_key};
+pub use routing::{EscalationTrigger, Role, RoutingDecision, route};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CostOutcome {
@@ -38,13 +58,6 @@ pub fn compute_cost(
     }
 }
 
-/// Documented estimation heuristic: ~4 chars/token (plan §9.3). Always
-/// flagged estimated=true by callers; calibrated later, not before.
-pub fn estimate_tokens(text: &str) -> u64 {
-    let chars = text.chars().count() as u64;
-    chars.div_ceil(4)
-}
-
 pub fn estimate_messages_tokens<'a>(contents: impl Iterator<Item = &'a str>) -> u64 {
     // Small per-message overhead for role/framing.
     contents.map(|c| estimate_tokens(c) + 4).sum()
@@ -72,6 +85,14 @@ pub struct UsageRecord {
     pub latency_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub routing_reason: Option<String>,
+    /// Pre-flight estimator figures (Phase 4, plan §11): present only
+    /// when an estimate was made before the call, so estimator-vs-
+    /// reported delta can be measured where both are known. Additive
+    /// JSON fields; absent on pre-Phase-4 records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub est_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub est_output_tokens: Option<u64>,
     pub created_at: String,
 }
 
@@ -89,6 +110,8 @@ pub struct RecordParams<'a> {
     pub estimated: bool,
     pub latency_ms: Option<u64>,
     pub routing_reason: Option<String>,
+    pub est_input_tokens: Option<u64>,
+    pub est_output_tokens: Option<u64>,
     pub pricing: &'a Pricing,
 }
 
@@ -120,6 +143,8 @@ pub fn build_record(p: RecordParams<'_>) -> (UsageRecord, CostOutcome) {
         api_calls: 1,
         latency_ms: p.latency_ms,
         routing_reason: p.routing_reason,
+        est_input_tokens: p.est_input_tokens,
+        est_output_tokens: p.est_output_tokens,
         created_at: rustysec_core::now_rfc3339(),
     };
     (record, outcome)
@@ -182,6 +207,8 @@ mod tests {
             estimated: true,
             latency_ms: Some(42),
             routing_reason: Some("default-tier".into()),
+            est_input_tokens: Some(12),
+            est_output_tokens: None,
             pricing: &p,
         });
         let v = serde_json::to_value(&rec).unwrap();
@@ -203,6 +230,11 @@ mod tests {
         }
         assert_eq!(v["schema_version"], "usage-record/v1");
         assert_eq!(v["phase"], "planning");
+        assert_eq!(v["est_input_tokens"], 12);
+        assert!(
+            v.get("est_output_tokens").is_none(),
+            "additive field omitted when unknown"
+        );
         assert!(rec.id.starts_with("usage_"));
     }
 }

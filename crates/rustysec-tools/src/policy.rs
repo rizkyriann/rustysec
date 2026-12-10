@@ -197,6 +197,14 @@ pub struct PolicyGate {
     session_approvals: Vec<SessionApproval>,
     task_id: String,
     pub cancel: Arc<AtomicBool>,
+    /// Phase 4 tool-output cache (plan §9). `None` = no caching;
+    /// installed by the CLI over SQLite (chunk 3).
+    cache: Option<(
+        Box<dyn crate::cache::ToolCache>,
+        crate::cache::CacheSettings,
+    )>,
+    /// Phase 4 evidence fetch for `evidence_slice` (plan §8).
+    evidence_provider: Option<Arc<dyn crate::evidence::EvidenceProvider>>,
 }
 
 fn redact_value(value: &Value) -> Value {
@@ -246,6 +254,44 @@ impl PolicyGate {
             session_approvals: Vec::new(),
             task_id: String::new(),
             cancel: Arc::new(AtomicBool::new(false)),
+            cache: None,
+            evidence_provider: None,
+        }
+    }
+
+    /// Install the tool-output cache backend + settings. Lookup
+    /// happens after scope+approval inside `process` (plan §9.2);
+    /// there is no other cache read path.
+    pub fn set_cache(
+        &mut self,
+        cache: Box<dyn crate::cache::ToolCache>,
+        settings: crate::cache::CacheSettings,
+    ) {
+        self.cache = Some((cache, settings));
+    }
+
+    /// Install evidence fetching for `evidence_slice`. Without it
+    /// the tool fails typed; with it, session confinement is still
+    /// enforced in the tool against the gate's session id.
+    pub fn set_evidence_provider(&mut self, provider: Arc<dyn crate::evidence::EvidenceProvider>) {
+        self.evidence_provider = Some(provider);
+    }
+
+    /// Scope component of cache keys: the network scope hash when a
+    /// scope file is loaded, otherwise a hash of the filesystem
+    /// roots, so entries never leak across engagements/roots.
+    fn cache_scope_hash(&self) -> String {
+        match self.scope_hash() {
+            Some(hash) => hash,
+            None => {
+                let roots: Vec<String> = self
+                    .config
+                    .roots
+                    .iter()
+                    .map(|r| r.to_string_lossy().to_string())
+                    .collect();
+                crate::sha256_hex(roots.join("\u{1f}").as_bytes())
+            }
         }
     }
 
@@ -766,6 +812,103 @@ impl PolicyGate {
             }
         };
 
+        // 3b. Cache lookup (Phase 4, plan §9.2): strictly after scope
+        // validation and the approval decision above, so a hit can
+        // never bypass either and denied/out-of-scope calls (which
+        // returned earlier) are never served or populated. Note the
+        // approval prompt therefore cannot show cache status yet;
+        // disclosure is on the served envelope + audit (chunk 3 may
+        // add a post-approval notice in the CLI).
+        let cache_plan = match &self.cache {
+            Some((_, settings)) if settings.active() => crate::cache::plan_for_call(
+                settings,
+                tool_name,
+                &args,
+                prepared.target.as_deref(),
+                &self.cache_scope_hash(),
+                &resolved_paths,
+                &self.config.roots,
+            ),
+            _ => None,
+        };
+        if let (Some(plan), Some((cache, _))) = (&cache_plan, &mut self.cache)
+            && let Some(hit) = cache.get(&plan.key)
+        {
+            match validate_cached_envelope(&hit, tool_name, prepared.target.as_deref()) {
+                Some(mut envelope) => {
+                    let age = crate::cache::cache_age_seconds(
+                        &hit.created_at,
+                        crate::cache::now_epoch_seconds(),
+                    )
+                    .unwrap_or(0);
+                    envelope.cached = true;
+                    envelope.cache_age_seconds = Some(age);
+                    envelope.duration_ms = 0;
+                    if envelope.evidence_id.is_none() {
+                        envelope.evidence_id = hit.evidence_id.clone();
+                    }
+                    let now = crate::cache::format_rfc3339(crate::cache::now_epoch_seconds());
+                    cache.touch(&plan.key, &now);
+                    if self
+                        .write_audit(
+                            "executed",
+                            serde_json::json!({"tool": tool_name, "target": target_label,
+                                "cached": true, "cache_age_seconds": age,
+                                "evidence_id": envelope.evidence_id}),
+                        )
+                        .is_err()
+                    {
+                        return self.finish_blocked(
+                            &execution_id,
+                            tool_name,
+                            risk,
+                            &args_redacted,
+                            prepared.target.clone(),
+                            verdict,
+                            ErrorCode::ToolFailed,
+                            "Blocked: audit log unavailable, refusing unaudited execution".into(),
+                            Some((approval_id, approval_decision)),
+                            false,
+                        );
+                    }
+                    let _ = self.audit.execution(&ExecutionRecord {
+                        id: execution_id.clone(),
+                        session_id: self.config.session_id.clone(),
+                        task_id: self.task_id.clone(),
+                        tool: tool_name.to_string(),
+                        risk_class: risk.as_str().to_string(),
+                        args_redacted_json: args_redacted.to_string(),
+                        target: prepared.target.clone(),
+                        scope_verdict: verdict.as_str().to_string(),
+                        scope_hash: self.scope_hash(),
+                        approval_id: Some(approval_id),
+                        status: envelope.status.as_str().to_string(),
+                        error_code: None,
+                        duration_ms: 0,
+                        exit_status: envelope.exit_status,
+                        evidence_id: envelope.evidence_id.clone(),
+                        cached: true,
+                        created_at: rustysec_core::now_rfc3339(),
+                    });
+                    return GateOutcome {
+                        envelope,
+                        execution_id,
+                        approval_decision: Some(approval_decision),
+                        abort: false,
+                    };
+                }
+                None => {
+                    // Poisoned/corrupt entry (plan §9.4): evict, then
+                    // fall through to real execution.
+                    cache.delete(&plan.key);
+                    let _ = self.write_audit(
+                        "cache-poisoned-evicted",
+                        serde_json::json!({"tool": tool_name, "target": target_label}),
+                    );
+                }
+            }
+        }
+
         // 4. Rate limit.
         let rate_target = match spec.rate_limit_class {
             crate::RateLimitClass::PerTarget => target_label.clone(),
@@ -819,6 +962,8 @@ impl PolicyGate {
             timeout,
             capture_cap_bytes: self.config.capture_cap_bytes,
             cancel: self.cancel.clone(),
+            session_id: self.config.session_id.clone(),
+            evidence: self.evidence_provider.clone(),
         };
         let started = Instant::now();
         let outcome = (prepared.execute)(&ctx, &resolved_paths);
@@ -839,7 +984,7 @@ impl PolicyGate {
             );
         }
         let evidence_id = if outcome.raw.is_empty() {
-            None
+            outcome.evidence_id.clone()
         } else {
             match self.evidence.store(
                 &execution_id,
@@ -874,6 +1019,28 @@ impl PolicyGate {
             error_code: outcome.error_code,
         };
         debug_assert!(envelope.validate_shape().is_ok());
+        // Populate the cache only with policy-approved, scope-validated,
+        // redacted ok envelopes (plan §9.4). Errors/blocked never store.
+        if let (Some(plan), Some((cache, _))) = (&cache_plan, &mut self.cache)
+            && envelope.status == crate::envelope::Status::Ok
+            && let Ok(payload_json) = serde_json::to_string(&envelope)
+        {
+            let now_epoch = crate::cache::now_epoch_seconds();
+            cache.put(crate::cache::CacheStoreEntry {
+                key: plan.key.clone(),
+                kind: plan.kind,
+                tool: tool_name.to_string(),
+                target: prepared.target.clone(),
+                scope_hash: plan.scope_hash.clone(),
+                size_bytes: payload_json.len() as u64,
+                payload_json,
+                evidence_id: envelope.evidence_id.clone(),
+                created_at: crate::cache::format_rfc3339(now_epoch),
+                expires_at: crate::cache::format_rfc3339(
+                    now_epoch + plan.ttl_hours.saturating_mul(3600),
+                ),
+            });
+        }
         let _ = self.audit.execution(&ExecutionRecord {
             id: execution_id.clone(),
             session_id: self.config.session_id.clone(),
@@ -900,6 +1067,32 @@ impl PolicyGate {
             abort: false,
         }
     }
+}
+
+/// Revalidate a cached envelope before serving (plan §9.4 cache
+/// poisoning defense): must parse, match the tool-result/v1 shape,
+/// belong to this tool/target, be an ok result, carry a parseable
+/// creation time, and pass the redaction scan. Anything else is
+/// poisoned: the caller evicts it and executes for real.
+fn validate_cached_envelope(
+    hit: &crate::cache::CachedEnvelope,
+    tool_name: &str,
+    target: Option<&str>,
+) -> Option<CompactToolResult> {
+    crate::cache::parse_rfc3339(&hit.created_at)?;
+    if crate::contains_secret_patterns(&hit.payload_json) {
+        return None;
+    }
+    let envelope: CompactToolResult = serde_json::from_str(&hit.payload_json).ok()?;
+    envelope.validate_shape().ok()?;
+    if envelope.tool != tool_name
+        || envelope.target.as_deref() != target
+        || envelope.status != crate::envelope::Status::Ok
+        || envelope.cached
+    {
+        return None;
+    }
+    Some(envelope)
 }
 
 #[cfg(test)]
@@ -1210,5 +1403,268 @@ mod tests {
         assert_eq!(out.envelope.status, crate::Status::Ok);
         let out = g.process("fs_list", "{}", &mut h, 0);
         assert_eq!(out.envelope.error_code, Some(ErrorCode::RateLimited));
+    }
+    // ------------------------------------------------ Phase 4 cache
+
+    #[derive(Default)]
+    struct MemCacheState {
+        entries: std::collections::HashMap<String, crate::cache::CachedEnvelope>,
+        gets: usize,
+        puts: Vec<crate::cache::CacheStoreEntry>,
+        deletes: usize,
+        touches: usize,
+    }
+    struct MemCache(std::sync::Arc<std::sync::Mutex<MemCacheState>>);
+    impl crate::cache::ToolCache for MemCache {
+        fn get(&mut self, key: &str) -> Option<crate::cache::CachedEnvelope> {
+            let mut st = self.0.lock().unwrap();
+            st.gets += 1;
+            st.entries.get(key).cloned()
+        }
+        fn put(&mut self, entry: crate::cache::CacheStoreEntry) {
+            let mut st = self.0.lock().unwrap();
+            st.entries.insert(
+                entry.key.clone(),
+                crate::cache::CachedEnvelope {
+                    payload_json: entry.payload_json.clone(),
+                    created_at: entry.created_at.clone(),
+                    evidence_id: entry.evidence_id.clone(),
+                },
+            );
+            st.puts.push(entry);
+        }
+        fn delete(&mut self, key: &str) {
+            let mut st = self.0.lock().unwrap();
+            st.deletes += 1;
+            st.entries.remove(key);
+        }
+        fn touch(&mut self, _key: &str, _now: &str) {
+            self.0.lock().unwrap().touches += 1;
+        }
+    }
+
+    fn cached_gate(
+        root: &Path,
+        autonomy: Autonomy,
+        settings: crate::cache::CacheSettings,
+    ) -> (PolicyGate, std::sync::Arc<std::sync::Mutex<MemCacheState>>) {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(MemCacheState::default()));
+        let mut g = gate(root, autonomy, perms(), None, None);
+        g.set_cache(Box::new(MemCache(state.clone())), settings);
+        (g, state)
+    }
+
+    #[test]
+    fn cache_lookup_after_approval_hit_age_and_invalidation() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "fn main() {}\n").unwrap();
+        // Manual: read-only prompts, so approval order is observable.
+        let (mut g, state) = cached_gate(dir.path(), Autonomy::Manual, Default::default());
+        let mut approve = CountingHandler {
+            decision: ApprovalDecision::Once,
+            calls: 0,
+        };
+        let mut deny = CountingHandler {
+            decision: ApprovalDecision::Deny,
+            calls: 0,
+        };
+
+        // Denied first: no lookup, no populate.
+        let out = g.process("fs_read", r#"{"path":"a.rs"}"#, &mut deny, 0);
+        assert_eq!(out.envelope.status, crate::Status::Blocked);
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(
+                (st.gets, st.puts.len()),
+                (0, 0),
+                "denied call must not touch cache"
+            );
+        }
+        // Approved: miss -> execute -> populate.
+        let out = g.process("fs_read", r#"{"path":"a.rs"}"#, &mut approve, 0);
+        assert_eq!(out.envelope.status, crate::Status::Ok);
+        assert!(!out.envelope.cached);
+        // Age the entry by an hour, then denied again: still no serve.
+        {
+            let mut st = state.lock().unwrap();
+            for entry in st.entries.values_mut() {
+                entry.created_at =
+                    crate::cache::format_rfc3339(crate::cache::now_epoch_seconds() - 3600);
+            }
+        }
+        let gets_before = state.lock().unwrap().gets;
+        let out = g.process("fs_read", r#"{"path":"a.rs"}"#, &mut deny, 0);
+        assert_eq!(out.envelope.status, crate::Status::Blocked);
+        assert!(!out.envelope.cached);
+        assert_eq!(
+            state.lock().unwrap().gets,
+            gets_before,
+            "no lookup before approval"
+        );
+        // Approved: hit with age disclosure, no re-execution evidence.
+        let out = g.process("fs_read", r#"{"path":"a.rs"}"#, &mut approve, 0);
+        assert!(out.envelope.cached);
+        let age = out.envelope.cache_age_seconds.expect("age disclosed");
+        assert!((3600..=3660).contains(&age), "age {age}");
+        out.envelope.validate_shape().unwrap();
+        assert_eq!(state.lock().unwrap().touches, 1);
+        // Out-of-scope: blocked before any cache access.
+        let gets_before = state.lock().unwrap().gets;
+        let out = g.process("fs_read", r#"{"path":"../outside.rs"}"#, &mut approve, 0);
+        assert_eq!(out.envelope.error_code, Some(ErrorCode::Scope));
+        assert_eq!(state.lock().unwrap().gets, gets_before);
+        // Content change: different key -> miss -> fresh result.
+        std::fs::write(dir.path().join("a.rs"), "fn main() { changed(); }\n").unwrap();
+        let out = g.process("fs_read", r#"{"path":"a.rs"}"#, &mut approve, 0);
+        assert!(!out.envelope.cached, "content change must miss");
+        assert!(out.envelope.data.to_string().contains("changed"));
+    }
+
+    #[test]
+    fn cache_poison_evicted_no_cache_bypass_and_fs_hash_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "fn main() {}\n").unwrap();
+        let (mut g, state) = cached_gate(dir.path(), Autonomy::Assisted, Default::default());
+        let mut deny = CountingHandler {
+            decision: ApprovalDecision::Deny,
+            calls: 0,
+        };
+        let out = g.process("fs_read", r#"{"path":"a.rs"}"#, &mut deny, 0);
+        assert!(!out.envelope.cached);
+        // Poison the stored payload with a secret-bearing envelope.
+        {
+            let mut st = state.lock().unwrap();
+            for entry in st.entries.values_mut() {
+                entry.payload_json = entry
+                    .payload_json
+                    .replace("fn main", "api_key = \"supersecretvalue123\"");
+            }
+        }
+        let out = g.process("fs_read", r#"{"path":"a.rs"}"#, &mut deny, 0);
+        assert_eq!(out.envelope.status, crate::Status::Ok);
+        assert!(!out.envelope.cached, "poisoned entry must not be served");
+        assert!(
+            !out.envelope
+                .data
+                .to_string()
+                .contains("supersecretvalue123")
+        );
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.deletes, 1, "poisoned entry evicted");
+            assert!(
+                st.entries
+                    .values()
+                    .all(|e| !e.payload_json.contains("supersecretvalue123")),
+                "repopulated with the clean envelope"
+            );
+        }
+        // --no-cache: bypass read and write entirely.
+        let settings = crate::cache::CacheSettings {
+            bypass: true,
+            ..Default::default()
+        };
+        let (mut g, state) = cached_gate(dir.path(), Autonomy::Assisted, settings);
+        for _ in 0..2 {
+            let out = g.process("fs_read", r#"{"path":"a.rs"}"#, &mut deny, 0);
+            assert!(!out.envelope.cached);
+        }
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(
+                (st.gets, st.puts.len()),
+                (0, 0),
+                "no-cache bypasses both ways"
+            );
+        }
+        // fs_hash stores under the file-hash kind; second call hits.
+        let (mut g, state) = cached_gate(dir.path(), Autonomy::Assisted, Default::default());
+        let out = g.process("fs_hash", r#"{"path":"a.rs"}"#, &mut deny, 0);
+        assert!(!out.envelope.cached);
+        let out = g.process("fs_hash", r#"{"path":"a.rs"}"#, &mut deny, 0);
+        assert!(out.envelope.cached);
+        assert_eq!(
+            state.lock().unwrap().puts[0].kind,
+            rustysec_token::CacheKind::FileHash
+        );
+    }
+
+    #[test]
+    fn evidence_slice_gate_wiring_and_session_confinement() {
+        struct Provider;
+        impl crate::evidence::EvidenceProvider for Provider {
+            fn fetch(&self, id: &str) -> Option<crate::evidence::EvidenceBlob> {
+                match id {
+                    "ev_MINE" => Some(crate::evidence::EvidenceBlob {
+                        session_id: "sess_TEST".into(),
+                        content: b"alpha\nlet api_key = \"supersecretvalue123\";\nomega\n".to_vec(),
+                    }),
+                    "ev_THEIRS" => Some(crate::evidence::EvidenceBlob {
+                        session_id: "sess_OTHER".into(),
+                        content: b"other session raw\n".to_vec(),
+                    }),
+                    _ => None,
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut g = gate(dir.path(), Autonomy::Assisted, perms(), None, None);
+        let mut deny = CountingHandler {
+            decision: ApprovalDecision::Deny,
+            calls: 0,
+        };
+        // Unwired (pre-chunk-3): typed failure, no guessing.
+        let out = g.process(
+            "evidence_slice",
+            r#"{"evidence_id":"ev_MINE"}"#,
+            &mut deny,
+            0,
+        );
+        assert_eq!(out.envelope.status, crate::Status::Error);
+        assert!(
+            out.envelope.summary.contains("unavailable"),
+            "{}",
+            out.envelope.summary
+        );
+        g.set_evidence_provider(std::sync::Arc::new(Provider));
+        let out = g.process(
+            "evidence_slice",
+            r#"{"evidence_id":"ev_MINE"}"#,
+            &mut deny,
+            0,
+        );
+        assert_eq!(out.envelope.status, crate::Status::Ok);
+        assert_eq!(out.envelope.evidence_id.as_deref(), Some("ev_MINE"));
+        assert!(
+            !out.envelope
+                .data
+                .to_string()
+                .contains("supersecretvalue123")
+        );
+        // Cross-session ID refused as blocked/scope, owner not leaked.
+        let out = g.process(
+            "evidence_slice",
+            r#"{"evidence_id":"ev_THEIRS"}"#,
+            &mut deny,
+            0,
+        );
+        assert_eq!(out.envelope.status, crate::Status::Blocked);
+        assert_eq!(out.envelope.error_code, Some(ErrorCode::Scope));
+        assert!(!out.envelope.data.to_string().contains("other session"));
+        // Unknown ID and malformed ID.
+        let out = g.process(
+            "evidence_slice",
+            r#"{"evidence_id":"ev_NOPE"}"#,
+            &mut deny,
+            0,
+        );
+        assert_eq!(out.envelope.status, crate::Status::Error);
+        let out = g.process(
+            "evidence_slice",
+            r#"{"evidence_id":"../etc"}"#,
+            &mut deny,
+            0,
+        );
+        assert_eq!(out.envelope.status, crate::Status::Blocked);
     }
 }

@@ -141,6 +141,10 @@ pub struct Budgets {
     pub validation_tokens: u64,
     pub reporting_tokens: u64,
     pub soft_warning_fraction: f64,
+    /// Pre-flight output reserve (Phase 4, D4-2): a call is refused when
+    /// estimated input (with safety margin) + this reserve would breach a
+    /// hard budget.
+    pub output_reserve_tokens: u64,
 }
 impl Default for Budgets {
     fn default() -> Self {
@@ -152,6 +156,7 @@ impl Default for Budgets {
             validation_tokens: 8_000,
             reporting_tokens: 8_000,
             soft_warning_fraction: 0.8,
+            output_reserve_tokens: 1024,
         }
     }
 }
@@ -162,6 +167,10 @@ pub struct Context {
     pub max_skills_per_task: u64,
     pub compression_trigger_fraction: f64,
     pub recent_turns: u64,
+    /// Assembly cap in estimated tokens (Phase 4). `None` = derive from
+    /// the task budget at the call site; no cap is invented here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_context_tokens: Option<u64>,
 }
 impl Default for Context {
     fn default() -> Self {
@@ -169,6 +178,7 @@ impl Default for Context {
             max_skills_per_task: 2,
             compression_trigger_fraction: 0.75,
             recent_turns: 8,
+            max_context_tokens: None,
         }
     }
 }
@@ -266,6 +276,9 @@ impl Default for Skills {
 #[serde(default)]
 pub struct Cache {
     pub enabled: bool,
+    /// Tool-output cache switch (Phase 4, D4-9); master `enabled` still
+    /// governs every cache kind.
+    pub tool_output_enabled: bool,
     pub max_size_mb: u64,
     pub passive_ttl_hours: u64,
     pub active_ttl_hours: u64,
@@ -275,6 +288,7 @@ impl Default for Cache {
     fn default() -> Self {
         Self {
             enabled: true,
+            tool_output_enabled: true,
             max_size_mb: 512,
             passive_ttl_hours: 24,
             active_ttl_hours: 2,
@@ -453,11 +467,37 @@ impl Config {
         if self.budgets.session_tokens == 0 || self.budgets.task_tokens == 0 {
             errors.push("budgets.session_tokens and budgets.task_tokens must be > 0".into());
         }
+        // Phase budgets are enforced sub-caps in Phase 4 (D4-3): zero
+        // would hard-stop every call in that phase, so it is an error,
+        // not a way to disable a phase.
+        for (name, v) in [
+            ("planning_tokens", self.budgets.planning_tokens),
+            ("analysis_tokens", self.budgets.analysis_tokens),
+            ("validation_tokens", self.budgets.validation_tokens),
+            ("reporting_tokens", self.budgets.reporting_tokens),
+        ] {
+            if v == 0 {
+                errors.push(format!("budgets.{name} must be > 0"));
+            }
+        }
         if !(0.0..=1.0).contains(&self.budgets.soft_warning_fraction) {
             errors.push("budgets.soft_warning_fraction must be in 0.0..=1.0".into());
+        } else if self.budgets.soft_warning_fraction == 1.0 {
+            warnings.push(
+                "budgets.soft_warning_fraction = 1.0 means the soft warning fires only at the hard limit; use a value < 1.0 for an early warning"
+                    .into(),
+            );
         }
-        if !(0.0..=1.0).contains(&self.context.compression_trigger_fraction) {
-            errors.push("context.compression_trigger_fraction must be in 0.0..=1.0".into());
+        if self.budgets.output_reserve_tokens == 0 || self.budgets.output_reserve_tokens > 131_072 {
+            errors.push("budgets.output_reserve_tokens must be in 1..=131072".into());
+        }
+        if !(self.context.compression_trigger_fraction > 0.0
+            && self.context.compression_trigger_fraction <= 1.0)
+        {
+            errors.push("context.compression_trigger_fraction must be in (0.0, 1.0]".into());
+        }
+        if self.context.max_context_tokens == Some(0) {
+            errors.push("context.max_context_tokens must be > 0 when set".into());
         }
         for (k, v) in &self.tools.permissions {
             if k.parse::<crate::RiskClass>().is_err() {
@@ -569,6 +609,43 @@ mod tests {
         c.scope.roots = vec!["".into()];
         let (e, _) = c.validate();
         assert!(e.len() >= 5, "{e:?}");
+    }
+
+    #[test]
+    fn phase4_config_defaults_and_validation() {
+        let c = Config::default();
+        assert_eq!(c.budgets.output_reserve_tokens, 1024);
+        assert_eq!(c.context.max_context_tokens, None);
+        assert!(c.cache.tool_output_enabled);
+
+        let mut c = Config::default();
+        c.budgets.planning_tokens = 0;
+        c.budgets.analysis_tokens = 0;
+        c.budgets.output_reserve_tokens = 0;
+        c.context.max_context_tokens = Some(0);
+        c.context.compression_trigger_fraction = 0.0;
+        let (e, _) = c.validate();
+        assert!(e.iter().any(|m| m.contains("planning_tokens")), "{e:?}");
+        assert!(e.iter().any(|m| m.contains("analysis_tokens")), "{e:?}");
+        assert!(
+            e.iter().any(|m| m.contains("output_reserve_tokens")),
+            "{e:?}"
+        );
+        assert!(e.iter().any(|m| m.contains("max_context_tokens")), "{e:?}");
+        assert!(
+            e.iter().any(|m| m.contains("compression_trigger_fraction")),
+            "{e:?}"
+        );
+
+        // soft = 1.0 is legal but warned: no early warning remains.
+        let mut c = Config::default();
+        c.budgets.soft_warning_fraction = 1.0;
+        c.context.compression_trigger_fraction = 1.0; // (0, 1] upper edge
+        c.context.max_context_tokens = Some(40_000);
+        let (e, w) = c.validate();
+        assert!(e.is_empty(), "{e:?}");
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("soft_warning_fraction"));
     }
 
     #[test]

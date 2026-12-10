@@ -1313,9 +1313,11 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 name = "rustysec-agent"
 version = "0.1.0"
 dependencies = [
+ "rustysec-context",
  "rustysec-core",
  "rustysec-providers",
  "rustysec-skills",
+ "rustysec-token",
  "rustysec-tools",
  "serde",
  "serde_json",
@@ -1343,6 +1345,20 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "rustysec-context"
+version = "0.1.0"
+dependencies = [
+ "rustysec-core",
+ "rustysec-providers",
+ "rustysec-skills",
+ "rustysec-token",
+ "rustysec-tools",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -1396,6 +1412,7 @@ dependencies = [
  "rustysec-core",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -1404,6 +1421,7 @@ version = "0.1.0"
 dependencies = [
  "regex",
  "rustysec-core",
+ "rustysec-token",
  "serde",
  "serde_json",
  "sha2",
