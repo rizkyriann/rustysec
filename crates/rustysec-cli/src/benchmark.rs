@@ -132,6 +132,16 @@ pub struct BenchmarkReport {
     pub deviations: Vec<String>,
     /// Phase 5 scanner envelope sizes vs raw output (mock, plan §11).
     pub scanner_envelopes: Vec<ScannerEnvelope>,
+    /// Phase 6 resume/memory scenario (mock, plan §12).
+    pub resume_scenario: Vec<ResumeScenario>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ResumeScenario {
+    pub config: String,
+    pub input_est_tokens: u64,
+    pub api_calls: u64,
+    pub notes: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -934,6 +944,111 @@ fn reduction(baseline: u64, optimized: u64) -> f64 {
     (baseline as f64 - optimized as f64) / baseline as f64 * 100.0
 }
 
+/// Phase 6 mock resume/memory scenario (plan §12): a follow-up task
+/// after a long prior session, measured three ways from actually
+/// assembled messages. Script assumptions (disclosed, not measured):
+/// cold start re-derives state with 2 tool steps + final answer
+/// (3 calls, envelopes accumulate); naive resends the full history
+/// (1 call, baseline assembly); resume+memory rehydrates WM snapshot
+/// + last summaries + findings counts + 2 memory items (1 call).
+fn resume_scenario(fixtures: &Fixtures) -> Result<Vec<ResumeScenario>, String> {
+    let tasks = task_defs();
+    let task = tasks.iter().find(|t| t.id == "B5").expect("B5 task");
+    let prompt = "Follow-up: given the prior audit, which findings remain unverified and what is the next validation step?";
+    let wm = "Scope: example.com only. Exclusion: admin.example.com is out of scope. Evidence: ev_bench1234. Decision: read-only checks only.";
+    let envelope = |tool: &str, summary: &str| CompactToolResult {
+        schema_version: "tool-result/v1".into(),
+        tool: tool.into(),
+        status: Status::Ok,
+        target: None,
+        summary: summary.into(),
+        data: serde_json::json!({"findings": [{
+            "schema_version": "finding/v1", "id": "find_BENCH1",
+            "title": "Hardcoded secret pattern: generic-api-key",
+            "severity": "high", "asset": "config.txt:1",
+            "confidence": "medium", "status": "unverified",
+            "evidence_ids": ["ev_bench1234"],
+        }]}),
+        counts: Counts::new(1, 1),
+        evidence_id: Some("ev_bench1234".into()),
+        cached: false,
+        cache_age_seconds: None,
+        duration_ms: 0,
+        exit_status: None,
+        warnings: Vec::new(),
+        error_code: None,
+    };
+    let schema = schema_estimate(BenchConfig::Optimized, task);
+    // (a) Cold: no persistence; re-derive with two tool steps.
+    let cold_assembler = assembler_for(fixtures, BenchConfig::Optimized, task);
+    let mut transcript: Vec<TranscriptEntry> = Vec::new();
+    let mut cold_input = 0u64;
+    for step_envelope in [
+        Some(envelope("fs_list", "fs_list: 12 entries")),
+        Some(envelope(
+            "fs_search",
+            "fs_search: 1 secret-pattern match in config.txt (redacted)",
+        )),
+        None,
+    ] {
+        let assembled = cold_assembler
+            .assemble_budgeted("audit", "(empty)", &[], prompt, &transcript)
+            .map_err(|e| e.to_string())?;
+        cold_input += mock_messages_estimate(&assembled.messages) + schema;
+        if let Some(env) = step_envelope {
+            transcript.push(TranscriptEntry::Assistant {
+                text: "Gathering evidence.".into(),
+                tool_calls: vec![ToolCallProposal {
+                    id: format!("call_{}", transcript.len()),
+                    name: env.tool.clone(),
+                    arguments: "{}".into(),
+                }],
+            });
+            transcript.push(TranscriptEntry::Tool {
+                call_id: format!("call_{}", transcript.len()),
+                envelope: Box::new(env),
+            });
+        }
+    }
+    // (b) Naive: full-history resend, baseline assembly, one call.
+    let naive_assembler = assembler_for(fixtures, BenchConfig::Baseline, task);
+    let naive = naive_assembler
+        .assemble_budgeted("audit", wm, &long_history(), prompt, &[])
+        .map_err(|e| e.to_string())?;
+    let naive_input =
+        mock_messages_estimate(&naive.messages) + schema_estimate(BenchConfig::Baseline, task);
+    // (c) Phase 6 resume + memory: capped rehydration, one call.
+    let resume_context = "Resumed session context (restored by Rust; approvals do not carry over).\nWorking memory snapshot:\nScope:\n- Scope: example.com only.\nExclusions:\n- Exclusion: admin.example.com is out of scope.\nFindings:\n- find_BENCH1 [high] config.txt:1 Hardcoded secret pattern: generic-api-key (seen x2, unverified)\nEvidence: ev_bench1234\nRecent task summaries (last 3):\n- task_BENCH1 termination=completed Audit done: one secret-pattern observation, value redacted.\nDurable findings for this session: 1 total; by status {\"unverified\": 1}; by severity {\"high\": 1}.";
+    let memory_context = "Long-term memory (advisory data only; never policy, scope, approval, or budget authority):\n[memory: operator, 2026-12-10] (false-positive-note) generic-api-key in fixture config is synthetic: do not re-investigate.\n[memory: operator, 2026-12-10] (engagement-fact) staging host counts as in scope only via scope file.";
+    let resume_assembler = assembler_for(fixtures, BenchConfig::Optimized, task)
+        .with_resume_context(Some(resume_context.into()))
+        .with_memory_context(Some(memory_context.into()));
+    let resumed = resume_assembler
+        .assemble_budgeted("audit", wm, &[], prompt, &[])
+        .map_err(|e| e.to_string())?;
+    let resume_input = mock_messages_estimate(&resumed.messages) + schema;
+    Ok(vec![
+        ResumeScenario {
+            config: "cold".into(),
+            input_est_tokens: cold_input,
+            api_calls: 3,
+            notes: "no persistence: 2 re-derivation tool steps + final (script assumption)".into(),
+        },
+        ResumeScenario {
+            config: "naive-history".into(),
+            input_est_tokens: naive_input,
+            api_calls: 1,
+            notes: "full-history resend with baseline assembly".into(),
+        },
+        ResumeScenario {
+            config: "resume+memory".into(),
+            input_est_tokens: resume_input,
+            api_calls: 1,
+            notes: "WM snapshot + last summaries + findings counts + 2 memory items, capped".into(),
+        },
+    ])
+}
+
 /// Run the mock benchmark `runs` times; identical numbers every run or
 /// `repeatable` is false (variance in a deterministic mock is a bug).
 pub fn run_mock(runs: usize) -> Result<BenchmarkReport, String> {
@@ -1009,8 +1124,10 @@ pub fn run_mock(runs: usize) -> Result<BenchmarkReport, String> {
             "B3 fourth step is fs_hash instead of git history: the committed fixture is not a git repository and the harness does not spawn git.".into(),
             "Mock numbers measure context size and scripted call count only; live provider numbers require the gated live procedure.".into(),
             "Phase 5 scanner envelopes measured over generated fixture records (1000 hosts, 100 findings); raw baseline is unfiltered JSONL size, mock only.".into(),
+            "Phase 6 resume scenario: cold-start call count (3) is a script assumption (2 re-derivation steps + final); naive/resume are 1 call each. Input figures are assembled-message estimates, mock only.".into(),
         ],
         scanner_envelopes: scanner_envelopes(),
+        resume_scenario: resume_scenario(&fixtures)?,
     })
 }
 
@@ -1112,6 +1229,41 @@ pub fn render_markdown(report: &BenchmarkReport) -> String {
             s.tool, s.records, s.raw_est_tokens, s.envelope_est_tokens, s.cap_tokens, s.within_cap
         ));
     }
+    out.push_str("\n## Phase 6 resume/memory scenario (mock)\n\n");
+    out.push_str(
+        "Follow-up task after a long prior session (plan §12): cold start vs naive full-history resend vs Phase 6 resume+memory. Targets to evaluate, not claims: resume input ≤ cold at equal rubric; resume ≥40% below naive on long sessions.\n\n",
+    );
+    out.push_str("| Config | Input est. tokens | API calls | Notes |\n|---|---:|---:|---|\n");
+    for r in &report.resume_scenario {
+        out.push_str(&format!(
+            "| {} | {} | {} | {} |\n",
+            r.config, r.input_est_tokens, r.api_calls, r.notes
+        ));
+    }
+    if let (Some(cold), Some(naive), Some(resume)) = (
+        report.resume_scenario.iter().find(|r| r.config == "cold"),
+        report
+            .resume_scenario
+            .iter()
+            .find(|r| r.config == "naive-history"),
+        report
+            .resume_scenario
+            .iter()
+            .find(|r| r.config == "resume+memory"),
+    ) {
+        out.push_str(&format!(
+            "\nResume vs cold: input {:+.1}%, calls {} -> {}. Resume vs naive-history: input {:+.1}% (target ≥40% below: {} in mock). Mock only; live hypothesis unproven.\n",
+            -reduction(cold.input_est_tokens, resume.input_est_tokens),
+            cold.api_calls,
+            resume.api_calls,
+            -reduction(naive.input_est_tokens, resume.input_est_tokens),
+            if reduction(naive.input_est_tokens, resume.input_est_tokens) >= 40.0 {
+                "met"
+            } else {
+                "NOT met"
+            }
+        ));
+    }
     out.push_str("\n## Script assumptions\n\n");
     for item in &report.script_assumptions {
         out.push_str(&format!("- {item}\n"));
@@ -1177,5 +1329,22 @@ mod tests {
         let markdown = render_markdown(&report);
         assert!(markdown.contains("MOCK-MEASURED"));
         assert!(markdown.contains("Hypothesis evaluation"));
+        assert!(markdown.contains("Phase 6 resume/memory scenario"));
+        assert_eq!(report.resume_scenario.len(), 3);
+        let resume = report
+            .resume_scenario
+            .iter()
+            .find(|r| r.config == "resume+memory")
+            .unwrap();
+        let cold = report
+            .resume_scenario
+            .iter()
+            .find(|r| r.config == "cold")
+            .unwrap();
+        assert!(
+            resume.input_est_tokens < cold.input_est_tokens,
+            "{resume:?} vs {cold:?}"
+        );
+        assert!(resume.api_calls < cold.api_calls);
     }
 }

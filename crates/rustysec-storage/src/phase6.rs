@@ -1094,6 +1094,37 @@ impl Store {
         self.get_session(&id)
     }
 
+    /// Evidence rows owned by a session (export manifest, plan §4.5).
+    pub fn session_evidence(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<crate::EvidenceRow>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, session_id, tool_execution_id, kind, path, sha256,
+                    size_bytes, truncated, contains_secret_patterns, created_at
+             FROM evidence WHERE session_id = ?1 ORDER BY created_at, id",
+        )?;
+        let rows = stmt.query_map(params![session_id], |row| {
+            Ok(crate::EvidenceRow {
+                id: row.get(0)?,
+                session_id: row.get(1)?,
+                tool_execution_id: row.get(2)?,
+                kind: row.get(3)?,
+                path: row.get(4)?,
+                sha256: row.get(5)?,
+                size_bytes: row.get::<_, i64>(6)? as u64,
+                truncated: row.get::<_, i64>(7)? != 0,
+                contains_secret_patterns: row.get::<_, i64>(8)? != 0,
+                created_at: row.get(9)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     pub fn session_tasks(&self, session_id: &str) -> Result<Vec<TaskRow>, StorageError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, session_id, created_at, status, termination_reason,

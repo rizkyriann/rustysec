@@ -202,8 +202,84 @@ impl WorkingMemory {
         }
     }
 
+    /// Per-bucket line cap for snapshot/render (Phase 6 plan §6.5).
+    /// Scope, exclusions, and evidence IDs never collapse.
+    pub const BUCKET_CAP: usize = 40;
+
+    fn capped_bucket(items: &[String]) -> Vec<String> {
+        if items.len() <= Self::BUCKET_CAP {
+            return items.to_vec();
+        }
+        let mut out: Vec<String> = items[..Self::BUCKET_CAP].to_vec();
+        out.push(format!(
+            "(+{} more line(s) collapsed by bucket cap {})",
+            items.len() - Self::BUCKET_CAP,
+            Self::BUCKET_CAP
+        ));
+        out
+    }
+
+    /// Copy with non-critical buckets capped (count disclosed).
+    /// Scope/exclusions/evidence IDs are kept verbatim, uncapped.
+    pub fn capped(&self) -> Self {
+        Self {
+            scope: self.scope.clone(),
+            exclusions: self.exclusions.clone(),
+            targets: Self::capped_bucket(&self.targets),
+            findings: Self::capped_bucket(&self.findings),
+            evidence_ids: self.evidence_ids.clone(),
+            decisions: Self::capped_bucket(&self.decisions),
+            approvals: Self::capped_bucket(&self.approvals),
+            open_questions: Self::capped_bucket(&self.open_questions),
+            unresolved_errors: Self::capped_bucket(&self.unresolved_errors),
+            budget_status: self.budget_status.clone(),
+        }
+    }
+
+    /// Versioned snapshot JSON (`working-memory/v1`, plan §6.5),
+    /// bucket-capped. Stored in `session_state` by the CLI.
+    pub fn to_snapshot_json(&self) -> String {
+        serde_json::json!({
+            "schema_version": "working-memory/v1",
+            "buckets": self.capped(),
+        })
+        .to_string()
+    }
+
+    /// Load a snapshot; unknown future versions fail loudly, never
+    /// silently drop (plan §6.5).
+    pub fn from_snapshot_json(text: &str) -> Result<Self, String> {
+        let value: serde_json::Value = serde_json::from_str(text)
+            .map_err(|e| format!("working-memory snapshot is not valid JSON: {e}"))?;
+        match value.get("schema_version").and_then(|v| v.as_str()) {
+            Some("working-memory/v1") => {}
+            Some(other) => {
+                return Err(format!(
+                    "unsupported working-memory snapshot version {other:?} (this binary reads working-memory/v1); refusing to silently drop session state"
+                ));
+            }
+            None => {
+                return Err(
+                    "working-memory snapshot has no schema_version; refusing to guess".into(),
+                );
+            }
+        }
+        let buckets = value
+            .get("buckets")
+            .ok_or_else(|| "working-memory snapshot has no buckets".to_string())?;
+        serde_json::from_value(buckets.clone())
+            .map_err(|e| format!("working-memory snapshot buckets invalid: {e}"))
+    }
+
     /// Compact structured rendering for the working-memory segment.
+    /// Non-critical buckets are capped with count disclosure;
+    /// scope/exclusions/evidence never collapse (§6.5).
     pub fn render(&self) -> String {
+        let capped = self.capped();
+        capped.render_uncapped()
+    }
+
+    fn render_uncapped(&self) -> String {
         if self.is_empty() {
             return "(empty)".to_string();
         }
@@ -290,6 +366,43 @@ Just some narrative chatter that should not survive compression at all.";
         ));
         assert_eq!(wm.scope.len(), 1);
         assert_eq!(wm.targets.len(), 1);
+    }
+
+    #[test]
+    fn bucket_caps_disclose_and_never_collapse_critical() {
+        let mut wm = WorkingMemory::default();
+        for i in 0..55 {
+            wm.findings.push(format!("find_{i} finding line"));
+            wm.scope.push(format!("scope line {i}"));
+            wm.exclusions.push(format!("exclusion {i}"));
+            wm.evidence_ids.push(format!("ev_{i:04}"));
+        }
+        let capped = wm.capped();
+        assert_eq!(capped.findings.len(), WorkingMemory::BUCKET_CAP + 1);
+        assert!(capped.findings.last().unwrap().contains("+15 more"));
+        assert_eq!(capped.scope.len(), 55);
+        assert_eq!(capped.exclusions.len(), 55);
+        assert_eq!(capped.evidence_ids.len(), 55);
+        let rendered = wm.render();
+        assert!(rendered.contains("+15 more line(s) collapsed"));
+        assert!(rendered.contains("scope line 54"));
+    }
+
+    #[test]
+    fn snapshot_roundtrip_and_version_check() {
+        let wm = WorkingMemory::extract_from_text(
+            "Scope: example.com\nFinding: find_ABC123 severity high evidence=ev_ABC12345",
+        );
+        let json = wm.to_snapshot_json();
+        assert!(json.contains("working-memory/v1"));
+        assert_eq!(
+            WorkingMemory::from_snapshot_json(&json).unwrap(),
+            wm.capped()
+        );
+        let future = json.replace("working-memory/v1", "working-memory/v9");
+        assert!(WorkingMemory::from_snapshot_json(&future).is_err());
+        assert!(WorkingMemory::from_snapshot_json("{}").is_err());
+        assert!(WorkingMemory::from_snapshot_json("not json").is_err());
     }
 
     #[test]

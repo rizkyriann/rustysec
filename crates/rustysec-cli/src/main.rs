@@ -1,11 +1,13 @@
 //! RustySec CLI (Phase 4): agent chat with policy-gated typed tools,
 //! instruction-file context, skills engine, enforced token budgets
 //! (exit 4), persistent tool cache, evidence slices, usage depth, and
-//! a hidden mock benchmark, Phase 5 external adapters + guided scan. session is a Phase 6 stub.
+//! a hidden mock benchmark, Phase 5 external adapters + guided scan,
+//! Phase 6 sessions/findings/memory/data commands.
 //! No raw shell path exists here; tools run only through the policy gate.
 
 mod benchmark;
 mod config_load;
+mod phase6_cli;
 
 use clap::{Parser, Subcommand};
 use config_load::{Loaded, Overrides, flatten, load};
@@ -46,42 +48,51 @@ const EXAMPLE_CONFIG: &str = include_str!("../../../examples/config.toml");
 const DEFAULT_AUDIT_PROMPT: &str = "Audit this local path read-only: summarize its structure, flag secret-pattern matches (never print secret values), risky configuration, and obvious security issues. Cite evidence IDs for observations. This is a basic guided review only.";
 
 #[derive(Debug, Default, Clone)]
-struct ChatOptions {
-    no_tools: bool,
-    roots: Vec<PathBuf>,
-    approve_class: Vec<String>,
-    audit_path: Option<PathBuf>,
-    mode_override: Option<Mode>,
-    pinned_skills: Vec<String>,
-    no_skills: bool,
-    skills_dirs: Vec<PathBuf>,
-    trust_project_skills: bool,
-    allow_missing_tools: bool,
-    forced_references: Vec<String>,
-    guided_tools: Vec<GuidedToolCall>,
+pub(crate) struct ChatOptions {
+    pub(crate) no_tools: bool,
+    pub(crate) roots: Vec<PathBuf>,
+    pub(crate) approve_class: Vec<String>,
+    pub(crate) audit_path: Option<PathBuf>,
+    pub(crate) mode_override: Option<Mode>,
+    pub(crate) pinned_skills: Vec<String>,
+    pub(crate) no_skills: bool,
+    pub(crate) skills_dirs: Vec<PathBuf>,
+    pub(crate) trust_project_skills: bool,
+    pub(crate) allow_missing_tools: bool,
+    pub(crate) forced_references: Vec<String>,
+    pub(crate) guided_tools: Vec<GuidedToolCall>,
+    /// Phase 6: resume this session id/prefix instead of creating one.
+    pub(crate) session: Option<String>,
+    /// Phase 6: operator session title.
+    pub(crate) title: Option<String>,
+    /// Phase 6: transcript mode override (full|off from flags).
+    pub(crate) transcript_mode: Option<String>,
+    /// Phase 6: network work requires a scope (scan); resume without
+    /// a matching scope exits 3 instead of local-only resume.
+    pub(crate) require_scope: bool,
 }
 
 #[derive(Parser, Debug)]
 #[command(
     name = "rustysec",
     version,
-    about = "RustySec — CLI-first, token-efficient AI cybersecurity agent (Phase 5: external tool adapters, scan, skills, audit, budgets, cache)",
-    long_about = "RustySec Phase 4 provides a bounded agent loop with policy-gated typed tools \
+    about = "RustySec — CLI-first, token-efficient AI cybersecurity agent (Phase 6: sessions, findings store, explicit memory, data ops; Phase 5 adapters/scan)",
+    long_about = "RustySec provides a bounded agent loop with policy-gated typed tools \
 (read-only filesystem tools and Git read-only shell templates), instruction-file context \
 (instructions/*.md), a skills engine that discovers/validates/routes your existing SKILL.md \
 skills (no catalog is shipped), enforced token budgets with soft warnings and hard stops, \
 budgeted context assembly with deterministic compression, a persistent tool-output cache \
 with age disclosure, evidence-slice retrieval, approval prompts, scope enforcement, a basic \
 guided audit command, configuration management, and token/cost usage reporting by phase/task \
-with cache and estimator statistics. session is planned for Phase 6 and exits 2. Phase 5 adds external adapters (gitleaks, semgrep, subfinder, httpx, nuclei; user-installed only), a guided scan command, and tools list|doctor.\n\n\
-Exit codes: 0 success · 1 general error · 2 usage/config error (incl. stubs) · \
+with cache and estimator statistics. Phase 6 adds session list/show/resume/delete/export/import, a durable findings store, explicit long-term memory, and data status/check/prune/backup/restore/audit-verify (offline). Phase 5 adds external adapters (gitleaks, semgrep, subfinder, httpx, nuclei; user-installed only), a guided scan command, and tools list|doctor.\n\n\
+Exit codes: 0 success · 1 general error · 2 usage/config/not-found error · \
 3 policy/scope block · 4 budget/context hard stop · 5 provider error · \
 6 tool/no-progress/limit · 130 user interrupt.\n\n\
 Prompts and compact tool-result envelopes are sent to the provider endpoint you configure; \
 raw tool output stays in the local evidence store. API keys are read only from the \
 environment variable named by provider.api_key_env."
 )]
-struct Cli {
+pub(crate) struct Cli {
     /// Use this config file instead of user/project config
     #[arg(long, global = true)]
     config: Option<PathBuf>,
@@ -99,7 +110,7 @@ struct Cli {
     autonomy: Option<String>,
     /// Machine-readable JSON output (one-shot chat, usage, config show)
     #[arg(long, global = true)]
-    json: bool,
+    pub(crate) json: bool,
     /// Verbose (debug) logging to stderr
     #[arg(long, global = true)]
     verbose: bool,
@@ -158,6 +169,18 @@ enum Command {
         /// Force a reference slice: <skill>:<file> (repeatable, debugging)
         #[arg(long = "reference")]
         references: Vec<String>,
+        /// Resume an existing session by id/prefix (Phase 6)
+        #[arg(long = "session")]
+        session: Option<String>,
+        /// Session title (display-only)
+        #[arg(long)]
+        title: Option<String>,
+        /// Store full redacted transcript for this session
+        #[arg(long = "store-transcript", conflicts_with = "no_transcript")]
+        store_transcript: bool,
+        /// Store no prompt/answer text (metadata + working memory)
+        #[arg(long = "no-transcript")]
+        no_transcript: bool,
     },
     /// Inspect and manage configuration (offline, no API key needed)
     Config {
@@ -195,6 +218,15 @@ enum Command {
         allow_missing_tools: bool,
         #[arg(long = "reference")]
         references: Vec<String>,
+        /// Resume an existing session by id/prefix (scope hash must match)
+        #[arg(long = "session")]
+        session: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long = "store-transcript", conflicts_with = "no_transcript")]
+        store_transcript: bool,
+        #[arg(long = "no-transcript")]
+        no_transcript: bool,
     },
     /// External tool adapters: list/doctor (offline, no API key needed)
     Tools {
@@ -238,6 +270,15 @@ enum Command {
         /// Pin a local scanner step (repeatable, executed deterministically by Rust before synthesis): gitleaks_scan|semgrep_scan
         #[arg(long = "tool")]
         tools: Vec<String>,
+        /// Resume an existing session by id/prefix (Phase 6)
+        #[arg(long = "session")]
+        session: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long = "store-transcript", conflicts_with = "no_transcript")]
+        store_transcript: bool,
+        #[arg(long = "no-transcript")]
+        no_transcript: bool,
     },
     /// Skills engine: list/show/validate/lint/explain (offline)
     Skills {
@@ -261,10 +302,25 @@ enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Planned: Phase 6 session management (not implemented yet)
+    /// Sessions: list/show/resume/rename/archive/delete/export/import (Phase 6)
     Session {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
+        #[command(subcommand)]
+        action: phase6_cli::SessionAction,
+    },
+    /// Durable findings store: list/show/status/merge/add/delete/export (offline)
+    Findings {
+        #[command(subcommand)]
+        action: phase6_cli::FindingsAction,
+    },
+    /// Explicit long-term memory: list/show/add/forget (offline)
+    Memory {
+        #[command(subcommand)]
+        action: phase6_cli::MemoryAction,
+    },
+    /// Storage operations: status/check/prune/backup/restore/vacuum/audit-verify/cache/wipe (offline)
+    Data {
+        #[command(subcommand)]
+        action: phase6_cli::DataAction,
     },
 }
 
@@ -349,19 +405,19 @@ enum ConfigAction {
     Init,
 }
 
-struct CliError {
+pub(crate) struct CliError {
     code: u8,
     message: String,
 }
 impl CliError {
-    fn new(code: u8, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: u8, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
         }
     }
 }
-type CliResult<T> = Result<T, CliError>;
+pub(crate) type CliResult<T> = Result<T, CliError>;
 
 fn main() {
     let cli = Cli::parse();
@@ -385,7 +441,7 @@ fn overrides(cli: &Cli) -> Overrides {
     }
 }
 
-fn load_config(cli: &Cli) -> CliResult<Loaded> {
+pub(crate) fn load_config(cli: &Cli) -> CliResult<Loaded> {
     let loaded = load(&overrides(cli)).map_err(|e| CliError::new(2, e))?;
     if !cli.quiet {
         for w in &loaded.warnings {
@@ -396,7 +452,7 @@ fn load_config(cli: &Cli) -> CliResult<Loaded> {
 }
 
 /// Fatal validation for commands that act on config (chat, usage, validate).
-fn require_valid(loaded: &Loaded) -> CliResult<()> {
+pub(crate) fn require_valid(loaded: &Loaded) -> CliResult<()> {
     let (errors, warnings) = loaded.config.validate();
     let mut all_errors = errors;
     for v in &loaded.secret_violations {
@@ -441,6 +497,16 @@ fn init_logging(cli: &Cli, loaded: &Loaded) {
     }
 }
 
+fn transcript_flag(store_transcript: bool, no_transcript: bool) -> Option<String> {
+    if store_transcript {
+        Some("full".to_string())
+    } else if no_transcript {
+        Some("off".to_string())
+    } else {
+        None
+    }
+}
+
 fn run(cli: &Cli) -> CliResult<u8> {
     if cli.budget_tokens == Some(0) {
         return Err(CliError::new(
@@ -465,6 +531,10 @@ fn run(cli: &Cli) -> CliResult<u8> {
             trust_project_skills,
             allow_missing_tools,
             references,
+            session,
+            title,
+            store_transcript,
+            no_transcript,
         }) => scan_command(
             cli,
             target,
@@ -486,11 +556,18 @@ fn run(cli: &Cli) -> CliResult<u8> {
                 allow_missing_tools: *allow_missing_tools,
                 forced_references: references.clone(),
                 guided_tools: Vec::new(),
+                session: session.clone(),
+                title: title.clone(),
+                transcript_mode: transcript_flag(*store_transcript, *no_transcript),
+                require_scope: true,
             },
         ),
         Some(Command::Tools { action }) => tools_command(cli, action),
         Some(Command::Skills { action }) => skills_command(cli, action),
-        Some(Command::Session { .. }) => stub("session", "Phase 6"),
+        Some(Command::Session { action }) => phase6_cli::session_command(cli, action),
+        Some(Command::Findings { action }) => phase6_cli::findings_command(cli, action),
+        Some(Command::Memory { action }) => phase6_cli::memory_command(cli, action),
+        Some(Command::Data { action }) => phase6_cli::data_command(cli, action),
         Some(Command::Config { action }) => config_command(cli, action),
         Some(Command::Usage { session, since }) => usage_command(cli, session, since),
         Some(Command::Chat {
@@ -504,6 +581,10 @@ fn run(cli: &Cli) -> CliResult<u8> {
             trust_project_skills,
             allow_missing_tools,
             references,
+            session,
+            title,
+            store_transcript,
+            no_transcript,
         }) => chat_command(
             cli,
             prompt,
@@ -520,6 +601,10 @@ fn run(cli: &Cli) -> CliResult<u8> {
                 allow_missing_tools: *allow_missing_tools,
                 forced_references: references.clone(),
                 guided_tools: Vec::new(),
+                session: session.clone(),
+                title: title.clone(),
+                transcript_mode: transcript_flag(*store_transcript, *no_transcript),
+                require_scope: false,
             },
         ),
         Some(Command::Audit {
@@ -535,6 +620,10 @@ fn run(cli: &Cli) -> CliResult<u8> {
             allow_missing_tools,
             references,
             tools,
+            session,
+            title,
+            store_transcript,
+            no_transcript,
         }) => {
             if *no_tools && !tools.is_empty() {
                 return Err(CliError::new(
@@ -596,18 +685,15 @@ fn run(cli: &Cli) -> CliResult<u8> {
                             targets_from_previous: false,
                         })
                         .collect(),
+                    session: session.clone(),
+                    title: title.clone(),
+                    transcript_mode: transcript_flag(*store_transcript, *no_transcript),
+                    require_scope: false,
                 },
             )
         }
         None => chat_command(cli, &[], &ChatOptions::default()),
     }
-}
-
-fn stub(name: &str, phase: &str) -> CliResult<u8> {
-    eprintln!(
-        "rustysec {name}: not implemented yet (planned: {phase}). Phase 5 provides chat, scan, tools, skills, audit, config, and usage."
-    );
-    Ok(2)
 }
 
 /// Effective budget limits for this run (D4-4): config budgets, with
@@ -2239,35 +2325,52 @@ fn usage_command(cli: &Cli, session: &Option<String>, since: &Option<String>) ->
 }
 // ------------------------------------------------------------------ chat ---
 
-struct ChatContext {
-    loaded: Loaded,
-    tier: Tier,
-    model: String,
-    routing_reason: String,
-    provider: OpenAiCompatibleProvider,
-    store: Arc<Mutex<Store>>,
-    session_id: String,
-    task_id: String,
-    mode: Mode,
-    autonomy: Autonomy,
-    tools_enabled: bool,
-    gate: Option<PolicyGate>,
-    roots_display: Vec<String>,
-    scope_summary: String,
-    agent_history: Vec<(String, String)>,
-    agent_tasks_started: u64,
-    instructions: rustysec_skills::InstructionSet,
-    skill_index: Option<rustysec_skills::SkillIndex>,
-    options: ChatOptions,
-    has_scope: bool,
+pub(crate) struct ChatContext {
+    pub(crate) loaded: Loaded,
+    pub(crate) tier: Tier,
+    pub(crate) model: String,
+    pub(crate) routing_reason: String,
+    pub(crate) provider: OpenAiCompatibleProvider,
+    pub(crate) store: Arc<Mutex<Store>>,
+    pub(crate) session_id: String,
+    pub(crate) task_id: String,
+    pub(crate) mode: Mode,
+    pub(crate) autonomy: Autonomy,
+    pub(crate) tools_enabled: bool,
+    pub(crate) gate: Option<PolicyGate>,
+    pub(crate) roots_display: Vec<String>,
+    pub(crate) scope_summary: String,
+    pub(crate) agent_history: Vec<(String, String)>,
+    pub(crate) tasks_started: u64,
+    pub(crate) instructions: rustysec_skills::InstructionSet,
+    pub(crate) skill_index: Option<rustysec_skills::SkillIndex>,
+    pub(crate) options: ChatOptions,
+    pub(crate) has_scope: bool,
     /// Effective Phase 4 budget limits for this run (D4-4).
-    budget_limits: BudgetLimits,
-    user_tier_override: Option<Tier>,
+    pub(crate) budget_limits: BudgetLimits,
+    pub(crate) user_tier_override: Option<Tier>,
     /// Per-run cache hit/miss counters shared with the adapter.
-    cache_stats: Arc<CacheRunStats>,
+    pub(crate) cache_stats: Arc<CacheRunStats>,
     /// Budget tracker for plain chat (agent tasks build their own,
     /// seeded from persisted session totals).
-    plain_tracker: BudgetTracker,
+    pub(crate) plain_tracker: BudgetTracker,
+    /// Phase 6 project link (scope/audit-root/manual hash project).
+    pub(crate) project_id: Option<String>,
+    /// Phase 6 transcript mode: summary|full|off (disclosed).
+    pub(crate) transcript_mode: String,
+    /// Phase 6 resume rehydration segment (resumed sessions only).
+    pub(crate) resume_context: Option<String>,
+    /// Phase 6 memory segment for the current task (per prompt).
+    pub(crate) memory_context: Option<String>,
+    /// Phase 6 findings-sink touched state for checkpointing.
+    pub(crate) touched: Arc<Mutex<phase6_cli::Touched>>,
+    /// Current task id cell shared with the findings sink.
+    pub(crate) task_id_cell: Arc<Mutex<String>>,
+    pub(crate) task_started_at: String,
+    /// Whether the session title is already set (auto-title once).
+    pub(crate) title_set: bool,
+    /// Last plain-chat assistant text (checkpoint on interrupt).
+    pub(crate) last_plain_text: String,
 }
 
 /// Storage-backed audit sink: approvals, executions, audit events (SEC-8).
@@ -2529,7 +2632,11 @@ fn read_approval(prompt: &str) -> ApprovalDecision {
     ApprovalDecision::Deny
 }
 
-fn chat_command(cli: &Cli, prompt_words: &[String], options: &ChatOptions) -> CliResult<u8> {
+pub(crate) fn chat_command(
+    cli: &Cli,
+    prompt_words: &[String],
+    options: &ChatOptions,
+) -> CliResult<u8> {
     let loaded = load_config(cli)?;
     require_valid(&loaded)?;
     init_logging(cli, &loaded);
@@ -2584,7 +2691,7 @@ fn chat_command(cli: &Cli, prompt_words: &[String], options: &ChatOptions) -> Cl
             "default-tier".to_string(),
         )
     };
-    let mode: Mode = match options.mode_override {
+    let mut mode: Mode = match options.mode_override {
         Some(m) => m,
         None => cfg
             .agent
@@ -2592,7 +2699,7 @@ fn chat_command(cli: &Cli, prompt_words: &[String], options: &ChatOptions) -> Cl
             .parse()
             .map_err(|e: String| CliError::new(2, e))?,
     };
-    let autonomy: Autonomy = cfg
+    let mut autonomy: Autonomy = cfg
         .agent
         .autonomy
         .parse()
@@ -2673,6 +2780,92 @@ fn chat_command(cli: &Cli, prompt_words: &[String], options: &ChatOptions) -> Cl
         ),
         _ => "no network scope file (network-active tools require one)".to_string(),
     };
+
+    // Phase 6 resume pre-checks (plan §4.4, D6-3/D6-4): resolve the
+    // session, re-validate scope hash, and check cumulative budget
+    // BEFORE the API-key check and any LLM call, so failures are
+    // offline-testable and cost zero provider calls. Approvals never
+    // carry: the gate below is built fresh from this run's flags only.
+    let mut resumed: Option<rustysec_storage::SessionRow> = None;
+    let mut resume_local_only = false;
+    let mut early_store: Option<Arc<Mutex<Store>>> = None;
+    let mut session_used_prior = 0u64;
+    if let Some(session_ref) = &options.session {
+        let store = Arc::new(Mutex::new(
+            Store::open(&loaded.paths.db_path).map_err(phase6_cli::storage_err)?,
+        ));
+        let session = store
+            .lock()
+            .unwrap()
+            .get_session(session_ref)
+            .map_err(phase6_cli::storage_err)?;
+        if let Some(stored_hash) = &session.scope_hash {
+            match &network_scope {
+                Some(scope) if scope.hash != *stored_hash => {
+                    return Err(CliError::new(
+                        3,
+                        format!(
+                            "resume blocked: supplied scope hash {}… does not match session {} stored scope hash {}… (D6-3); re-supply the original scope file or start a new session. Zero provider calls made.",
+                            &scope.hash[..12.min(scope.hash.len())],
+                            session.id,
+                            &stored_hash[..12.min(stored_hash.len())]
+                        ),
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    if options.require_scope {
+                        return Err(CliError::new(
+                            3,
+                            format!(
+                                "resume blocked: session {} was scoped; scan resume requires re-supplying the matching scope file (--scope). Zero provider calls made.",
+                                session.id
+                            ),
+                        ));
+                    }
+                    resume_local_only = true;
+                }
+            }
+        }
+        session_used_prior = store
+            .lock()
+            .unwrap()
+            .session_totals(&session.id)
+            .map(|t| t.input_tokens + t.output_tokens)
+            .unwrap_or(0);
+        let limits = budget_limits_for(cli, cfg);
+        if limits.enabled
+            && cli.budget_tokens.is_none()
+            && !cli.no_budget
+            && session_used_prior >= limits.session
+        {
+            return Err(CliError::new(
+                4,
+                format!(
+                    "session {} budget exhausted: {session_used_prior}/{} session tokens used across {} task(s), {} finding(s), title {:?}. Resume refused with zero provider calls; raise explicitly with --budget-tokens <n> or --no-budget (operator-only, audit-logged).",
+                    session.id,
+                    limits.session,
+                    session.task_count,
+                    session.findings_count,
+                    session.title.as_deref().unwrap_or("(untitled)")
+                ),
+            ));
+        }
+        // Restore mode/autonomy from the session unless the operator
+        // explicitly overrode them on this command line.
+        if cli.mode.is_none()
+            && let Ok(restored) = session.mode.parse::<Mode>()
+        {
+            mode = restored;
+        }
+        if cli.autonomy.is_none()
+            && let Ok(restored) = session.autonomy.parse::<Autonomy>()
+        {
+            autonomy = restored;
+        }
+        resumed = Some(session);
+        early_store = Some(store);
+    }
 
     // Pre-approved classes: intrusive/filesystem-write can never be.
     let mut preapproved: Vec<RiskClass> = Vec::new();
@@ -2798,21 +2991,136 @@ fn chat_command(cli: &Cli, prompt_words: &[String], options: &ChatOptions) -> Cl
     })
     .map_err(|f| CliError::new(5, f.error.to_string()))?;
 
-    let store = Arc::new(Mutex::new(
-        Store::open(&loaded.paths.db_path).map_err(|e| CliError::new(1, e.to_string()))?,
-    ));
-    let session_id = rustysec_core::new_id("sess");
+    let store = match early_store {
+        Some(store) => store,
+        None => Arc::new(Mutex::new(
+            Store::open(&loaded.paths.db_path).map_err(|e| CliError::new(1, e.to_string()))?,
+        )),
+    };
+    // Phase 6 project linking (D6-18): scope hash (network), else
+    // canonical audit-root hash, else cwd hash (manual). Only hashes
+    // are stored, never scope contents or paths in the project row.
+    let (project_key, project_kind) = if let Some(scope) = &network_scope {
+        (scope.hash.clone(), "scope")
+    } else if let Some(audit_path) = &options.audit_path {
+        let canonical = std::fs::canonicalize(audit_path).unwrap_or_else(|_| audit_path.clone());
+        let root = if canonical.is_dir() {
+            canonical
+        } else {
+            canonical
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or(canonical)
+        };
+        (
+            sha256_hex(root.display().to_string().as_bytes()),
+            "audit-root",
+        )
+    } else {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let canonical = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+        (
+            sha256_hex(canonical.display().to_string().as_bytes()),
+            "manual",
+        )
+    };
+    let computed_project_id = store
+        .lock()
+        .unwrap()
+        .ensure_project(&project_key, project_kind, None)
+        .ok()
+        .map(|p| p.id);
+    let transcript_mode = options
+        .transcript_mode
+        .clone()
+        .or_else(|| resumed.as_ref().map(|s| s.transcript_mode.clone()))
+        .unwrap_or_else(|| cfg.storage.transcript_mode.clone());
+    let session_id = resumed
+        .as_ref()
+        .map(|s| s.id.clone())
+        .unwrap_or_else(|| rustysec_core::new_id("sess"));
     let task_id = rustysec_core::new_id("task");
+    let project_id: Option<String>;
+    let mut title_set = false;
+    let mut project_mismatch = false;
     {
         let store = store.lock().unwrap();
-        store
-            .create_session(&session_id, mode.as_str(), autonomy.as_str())
-            .map_err(|e| CliError::new(1, e.to_string()))?;
+        if let Some(session) = &resumed {
+            // Reactivate (archived resumes too); approvals are fresh.
+            let _ = store.set_session_archived(&session_id, false);
+            let _ = store.finish_session(&session_id, "active");
+            title_set = session.title.is_some();
+            match (&session.project_id, &computed_project_id) {
+                (Some(existing), Some(computed)) if existing != computed => {
+                    // Deviation from plan §4.1 confirm prompt: warn +
+                    // audit, keep the session's project (memory stays
+                    // with the original engagement); only a scope-hash
+                    // mismatch blocks (exit 3 above). See decision 0008.
+                    project_mismatch = true;
+                    project_id = Some(existing.clone());
+                }
+                (Some(existing), _) => project_id = Some(existing.clone()),
+                (None, computed) => {
+                    project_id = computed.clone();
+                    if let Some(pid) = &project_id {
+                        let _ = store.set_session_project(&session_id, Some(pid));
+                    }
+                }
+            }
+            if let Some(scope) = &network_scope
+                && session.scope_hash.is_none()
+            {
+                // Explicit re-scope of a previously unscoped session.
+                let _ = store.set_session_scope_hash(&session_id, Some(&scope.hash));
+            }
+            if options.transcript_mode.is_some() {
+                let _ = store.set_session_transcript_mode(&session_id, &transcript_mode);
+            }
+            if let Some(title) = &options.title {
+                let _ = store.rename_session(&session_id, Some(title));
+                title_set = true;
+            }
+        } else {
+            store
+                .create_session(&session_id, mode.as_str(), autonomy.as_str())
+                .map_err(|e| CliError::new(1, e.to_string()))?;
+            project_id = computed_project_id.clone();
+            if let Some(pid) = &project_id {
+                let _ = store.set_session_project(&session_id, Some(pid));
+            }
+            let _ = store.set_session_transcript_mode(&session_id, &transcript_mode);
+            if let Some(title) = &options.title {
+                let _ = store.rename_session(&session_id, Some(title));
+                title_set = true;
+            } else if let Some(prompt) = &one_shot {
+                let _ = store.rename_session(&session_id, Some(&phase6_cli::auto_title(prompt)));
+                title_set = true;
+            }
+            if let Some(scope) = &network_scope {
+                let _ = store.set_session_scope_hash(&session_id, Some(&scope.hash));
+            }
+        }
         store
             .create_task(&task_id, &session_id)
             .map_err(|e| CliError::new(1, e.to_string()))?;
-        if let Some(scope) = &network_scope {
-            let _ = store.set_session_scope_hash(&session_id, Some(&scope.hash));
+        if resumed.is_some() {
+            let _ = store.insert_audit_event(&AuditEventRow {
+                id: rustysec_core::new_id("aud"),
+                session_id: Some(session_id.clone()),
+                task_id: Some(task_id.clone()),
+                event_type: "session_resumed".to_string(),
+                detail_redacted_json: serde_json::json!({
+                    "session_id": session_id,
+                    "scope_hash_supplied": network_scope.as_ref().map(|s| s.hash.clone()),
+                    "local_only": resume_local_only,
+                    "approvals_carried": false,
+                    "project_mismatch": project_mismatch,
+                    "session_tokens_prior": session_used_prior,
+                    "transcript_mode": transcript_mode,
+                })
+                .to_string(),
+                created_at: rustysec_core::now_rfc3339(),
+            });
         }
         let _ = store.insert_audit_event(&AuditEventRow {
             id: rustysec_core::new_id("aud"),
@@ -2863,7 +3171,16 @@ fn chat_command(cli: &Cli, prompt_words: &[String], options: &ChatOptions) -> Cl
         }
     }
 
-    let budget_limits = budget_limits_for(cli, cfg);
+    let mut budget_limits = budget_limits_for(cli, cfg);
+    if resumed.is_some()
+        && let Some(raise) = cli.budget_tokens
+    {
+        // Explicit raise on an exhausted session (D6-4): session cap
+        // becomes prior usage + the operator's raise for this run.
+        budget_limits.session = budget_limits
+            .session
+            .max(session_used_prior.saturating_add(raise));
+    }
     if let Some(detail) = budget_override_detail(cli, cfg) {
         insert_audit(&store, &session_id, &task_id, "budget_override", detail);
     }
@@ -2882,7 +3199,8 @@ fn chat_command(cli: &Cli, prompt_words: &[String], options: &ChatOptions) -> Cl
                 permissions: cfg.tools.permissions.clone(),
                 roots: roots.clone(),
                 scope: network_scope,
-                require_scope_for_network_active: cfg.security.require_scope_for_network_active,
+                require_scope_for_network_active: cfg.security.require_scope_for_network_active
+                    || resume_local_only,
                 default_timeout: Duration::from_secs(cfg.tools.default_timeout_seconds),
                 max_timeout: Duration::from_secs(cfg.tools.max_timeout_seconds),
                 capture_cap_bytes: (cfg.tools.max_output_capture_mb as usize) * 1024 * 1024,
@@ -2954,7 +3272,32 @@ fn chat_command(cli: &Cli, prompt_words: &[String], options: &ChatOptions) -> Cl
         eprintln!(
             "rustysec: prompts and compact tool envelopes go to the configured provider; raw tool output stays in the local evidence store."
         );
+        eprintln!(
+            "rustysec: transcript: {transcript_mode} (summary=redacted capped prompt/answer + working memory; full=redacted full; off=no prompt/answer text) · project={}",
+            project_id.as_deref().unwrap_or("(none)")
+        );
+        if resumed.is_some() {
+            eprintln!(
+                "rustysec: resumed session {session_id} · prior session tokens={session_used_prior} · approvals not carried (fresh gate){}{}",
+                if resume_local_only {
+                    " · LOCAL-ONLY resume: no scope re-supplied, network-active tools blocked"
+                } else if scope_path.is_some() {
+                    " · scope hash matches"
+                } else {
+                    ""
+                },
+                if project_mismatch {
+                    " · WARNING: computed project differs from session project; keeping session project (memory stays with original engagement)"
+                } else {
+                    ""
+                }
+            );
+        }
     }
+    let resume_context = resumed.as_ref().and_then(|session| {
+        let store = store.lock().unwrap();
+        phase6_cli::build_resume_context(&store, session, resume_local_only)
+    });
 
     let mut ctx = ChatContext {
         loaded,
@@ -2964,7 +3307,7 @@ fn chat_command(cli: &Cli, prompt_words: &[String], options: &ChatOptions) -> Cl
         provider,
         store,
         session_id,
-        task_id,
+        task_id: task_id.clone(),
         mode,
         autonomy,
         tools_enabled,
@@ -2972,7 +3315,7 @@ fn chat_command(cli: &Cli, prompt_words: &[String], options: &ChatOptions) -> Cl
         roots_display,
         scope_summary,
         agent_history: Vec::new(),
-        agent_tasks_started: 0,
+        tasks_started: 0,
         instructions,
         skill_index,
         options: options.clone(),
@@ -2980,7 +3323,16 @@ fn chat_command(cli: &Cli, prompt_words: &[String], options: &ChatOptions) -> Cl
         budget_limits,
         user_tier_override,
         cache_stats: Arc::new(CacheRunStats::default()),
-        plain_tracker: BudgetTracker::new(budget_limits),
+        plain_tracker: BudgetTracker::new(budget_limits).with_seed(session_used_prior, 0),
+        project_id,
+        transcript_mode,
+        resume_context,
+        memory_context: None,
+        touched: Arc::new(Mutex::new(phase6_cli::Touched::default())),
+        task_id_cell: Arc::new(Mutex::new(task_id.clone())),
+        task_started_at: rustysec_core::now_rfc3339(),
+        title_set,
+        last_plain_text: String::new(),
     };
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -2994,7 +3346,7 @@ fn chat_command(cli: &Cli, prompt_words: &[String], options: &ChatOptions) -> Cl
                 run_agent_task(cli, &mut ctx, &runtime, &prompt)
             } else {
                 let mut history = Vec::new();
-                match runtime.block_on(send_message(cli, &mut ctx, &mut history, &prompt)) {
+                match plain_turn(cli, &mut ctx, &runtime, &mut history, &prompt) {
                     Ok(outcome) => {
                         if cli.json {
                             println!(
@@ -3017,17 +3369,121 @@ fn chat_command(cli: &Cli, prompt_words: &[String], options: &ChatOptions) -> Cl
         None => repl(cli, &mut ctx, &runtime),
     };
 
-    let (session_status, task_status, reason) = match &result {
-        Ok(130) => ("interrupted", "interrupted", Some("interrupted")),
-        Ok(0) => ("closed", "completed", None),
-        Ok(_) => ("closed", "failed", Some("terminated")),
-        Err(e) if e.code == 130 => ("interrupted", "interrupted", Some("interrupted")),
-        Err(_) => ("closed", "failed", Some("error")),
+    // Phase 6 finish semantics (plan §4.1): process exit moves the
+    // session to idle (resumable), never closed; archived is
+    // operator-set. The last task row is finished only if still
+    // active (agent/plain turns finish their own tasks).
+    let (task_status, reason) = match &result {
+        Ok(130) => ("interrupted", Some("interrupted")),
+        Ok(0) => ("completed", None),
+        Ok(_) => ("failed", Some("terminated")),
+        Err(e) if e.code == 130 => ("interrupted", Some("interrupted")),
+        Err(_) => ("failed", Some("error")),
     };
     if let Ok(store) = ctx.store.lock() {
-        let _ = store.finish_task(&ctx.task_id, task_status, reason);
-        let _ = store.finish_session(&ctx.session_id, session_status);
+        let still_active = store
+            .session_tasks(&ctx.session_id)
+            .map(|tasks| {
+                tasks
+                    .iter()
+                    .find(|t| t.id == ctx.task_id)
+                    .is_some_and(|t| t.status == "active")
+            })
+            .unwrap_or(false);
+        if still_active {
+            let _ = store.finish_task(&ctx.task_id, task_status, reason);
+        }
+        let _ = store.finish_session(&ctx.session_id, "idle");
     }
+    result
+}
+
+/// Phase 6 per-turn task setup: each REPL/plain/agent turn is its
+/// own task row; the first reuses the setup task. Resets touched
+/// state, stamps start time, auto-titles from the first prompt.
+fn ensure_task(ctx: &mut ChatContext, prompt: &str) -> CliResult<()> {
+    if ctx.tasks_started > 0 {
+        ctx.task_id = rustysec_core::new_id("task");
+        ctx.store
+            .lock()
+            .unwrap()
+            .create_task(&ctx.task_id, &ctx.session_id)
+            .map_err(|e| CliError::new(1, e.to_string()))?;
+    }
+    ctx.tasks_started += 1;
+    *ctx.task_id_cell.lock().unwrap() = ctx.task_id.clone();
+    ctx.touched.lock().unwrap().reset();
+    ctx.task_started_at = rustysec_core::now_rfc3339();
+    if !ctx.title_set {
+        let _ = ctx
+            .store
+            .lock()
+            .unwrap()
+            .rename_session(&ctx.session_id, Some(&phase6_cli::auto_title(prompt)));
+        ctx.title_set = true;
+    }
+    Ok(())
+}
+
+/// Retrieve + disclose long-term memory for this prompt (Phase 6).
+fn refresh_memory(cli: &Cli, ctx: &mut ChatContext, prompt: &str) {
+    let (segment, count, tokens) = phase6_cli::retrieve_memory_context(ctx, prompt);
+    if count > 0 && !cli.quiet && !cli.json {
+        eprintln!("[memory: {count} item(s) injected, ~{tokens} est. tokens, advisory only]");
+    }
+    ctx.memory_context = segment;
+}
+
+/// Plain-chat turn with Phase 6 checkpointing on every termination
+/// (completed, budget hard stop, provider error, interrupt).
+fn plain_turn(
+    cli: &Cli,
+    ctx: &mut ChatContext,
+    runtime: &tokio::runtime::Runtime,
+    history: &mut Vec<Message>,
+    prompt: &str,
+) -> CliResult<SendOutcome> {
+    ensure_task(ctx, prompt)?;
+    refresh_memory(cli, ctx, prompt);
+    let result = runtime.block_on(send_message(cli, ctx, history, prompt));
+    let (final_text, termination, exit_code) = match &result {
+        Ok(outcome) => (
+            outcome.response.clone(),
+            if outcome.budget_exceeded {
+                "budget-exhausted"
+            } else {
+                "completed"
+            },
+            if outcome.budget_exceeded { 4 } else { 0 },
+        ),
+        Err(e) if e.code == 130 => (ctx.last_plain_text.clone(), "interrupted", 130),
+        Err(e) if e.code == 4 => (e.message.clone(), "budget-exhausted", 4),
+        Err(e) => (e.message.clone(), "provider-error", e.code),
+    };
+    phase6_cli::checkpoint_task(
+        ctx,
+        &phase6_cli::Checkpoint {
+            prompt,
+            final_text: &final_text,
+            termination,
+            exit_code,
+            input_tokens: 0,
+            output_tokens: 0,
+            tool_calls: 0,
+            blocked_calls: 0,
+            cache_hits: 0,
+        },
+    );
+    let (status, reason) = match exit_code {
+        0 => ("completed", None),
+        130 => ("interrupted", Some("interrupted")),
+        _ => ("failed", Some(termination)),
+    };
+    let _ = ctx
+        .store
+        .lock()
+        .unwrap()
+        .finish_task(&ctx.task_id, status, reason);
     result
 }
 
@@ -3038,16 +3494,8 @@ fn run_agent_task(
     runtime: &tokio::runtime::Runtime,
     prompt: &str,
 ) -> CliResult<u8> {
-    // Each REPL turn is its own task; the first reuses the setup task.
-    if ctx.agent_tasks_started > 0 {
-        ctx.task_id = rustysec_core::new_id("task");
-        ctx.store
-            .lock()
-            .unwrap()
-            .create_task(&ctx.task_id, &ctx.session_id)
-            .map_err(|e| CliError::new(1, e.to_string()))?;
-    }
-    ctx.agent_tasks_started += 1;
+    ensure_task(ctx, prompt)?;
+    refresh_memory(cli, ctx, prompt);
     let task_id = ctx.task_id.clone();
     if let Some(gate) = ctx.gate.as_mut() {
         gate.set_task(&task_id);
@@ -3090,7 +3538,7 @@ fn run_agent_task(
         max_context_tokens: cfg.context.max_context_tokens,
         compression_trigger_fraction: cfg.context.compression_trigger_fraction,
         optimization: OptimizationProfile::Optimized,
-        guided_tools: if ctx.agent_tasks_started <= 1 {
+        guided_tools: if ctx.tasks_started <= 1 {
             ctx.options.guided_tools.clone()
         } else {
             Vec::new()
@@ -3104,6 +3552,19 @@ fn run_agent_task(
             reference_cap_tokens: cfg.skills.reference_cap_tokens,
             forced_references: ctx.options.forced_references.clone(),
         }),
+        resume_context: if ctx.tasks_started <= 1 {
+            ctx.resume_context.clone()
+        } else {
+            None
+        },
+        memory_context: ctx.memory_context.clone(),
+        finding_sink: Some(phase6_cli::make_finding_sink(
+            ctx.store.clone(),
+            ctx.project_id.clone(),
+            ctx.session_id.clone(),
+            ctx.task_id_cell.clone(),
+            ctx.touched.clone(),
+        )),
     };
     let session_tokens = ctx
         .store
@@ -3448,6 +3909,23 @@ fn run_agent_task(
     }
     ctx.agent_history
         .push((prompt.to_string(), outcome.final_text.clone()));
+    // Phase 6 checkpoint on every termination with an outcome
+    // (completed, budget, provider, interrupt): summary + WM
+    // snapshot saved even on nonzero exit (plan §4.3).
+    phase6_cli::checkpoint_task(
+        ctx,
+        &phase6_cli::Checkpoint {
+            prompt,
+            final_text: &outcome.final_text,
+            termination: outcome.termination.as_str(),
+            exit_code: exit,
+            input_tokens: outcome.input_tokens,
+            output_tokens: outcome.output_tokens,
+            tool_calls: outcome.tool_calls,
+            blocked_calls: outcome.blocked_calls,
+            cache_hits: outcome.cache_hits,
+        },
+    );
     let (status, reason) = if exit == 0 {
         ("completed", None)
     } else if exit == 130 {
@@ -3541,7 +4019,13 @@ fn plain_context(
             .unwrap_or(ctx.budget_limits.task),
     ))
     .with_compression_trigger_fraction(ctx.loaded.config.context.compression_trigger_fraction)
-    .with_pinned_skill_names(ctx.options.pinned_skills.clone());
+    .with_pinned_skill_names(ctx.options.pinned_skills.clone())
+    .with_resume_context(if ctx.tasks_started <= 1 {
+        ctx.resume_context.clone()
+    } else {
+        None
+    })
+    .with_memory_context(ctx.memory_context.clone());
     let segments = assembler.segments(
         &classification.category,
         "(plain chat; no tools)",
@@ -3865,6 +4349,7 @@ async fn send_message(
                     fallback: false,
                 },
             );
+            ctx.last_plain_text = partial_text.clone();
             history.push(Message::user(prompt));
             history.push(Message::assistant(format!("{partial_text} [interrupted]")));
             Err(CliError::new(130, "interrupted by user"))
@@ -3916,6 +4401,7 @@ async fn send_message(
                     fallback: outcome.streaming_fallback,
                 },
             );
+            ctx.last_plain_text = outcome.content.clone();
             history.push(Message::user(prompt));
             history.push(Message::assistant(outcome.content.clone()));
             Ok(SendOutcome {
@@ -3951,7 +4437,7 @@ async fn send_message(
 fn repl(cli: &Cli, ctx: &mut ChatContext, runtime: &tokio::runtime::Runtime) -> CliResult<u8> {
     if !cli.quiet {
         eprintln!(
-            "Type a message, /help for local commands, /exit to quit. History is kept in memory only; usage, audit, approvals, and evidence records are persisted locally."
+            "Type a message, /help for local commands, /exit to quit. Session state is persisted locally per transcript mode (see status line); resume with `session resume <id>`."
         );
     }
     let stdin = std::io::stdin();
@@ -3975,7 +4461,7 @@ fn repl(cli: &Cli, ctx: &mut ChatContext, runtime: &tokio::runtime::Runtime) -> 
             "/exit" | "/quit" => return Ok(0),
             "/help" => {
                 eprintln!(
-                    "/help  show this help\n/exit  quit\n/model [name]  show or switch model for subsequent messages\n/usage  session token/cost totals so far\n/budget  budget caps, consumption, remaining, cache hits/misses\n/tools  list advertised tools\n/skills  list indexed skills and verdicts\n/skills reload  rescan skill directories\n/skill <name>  pin a skill for subsequent messages\n/no-skills  disable skill routing for this session\n/approvals  list session approvals\n/revoke <n>  revoke session approval n\n/scope  show filesystem roots and network scope"
+                    "/help  show this help\n/exit  quit\n/model [name]  show or switch model for subsequent messages\n/usage  session token/cost totals so far\n/budget  budget caps, consumption, remaining, cache hits/misses\n/tools  list advertised tools\n/skills  list indexed skills and verdicts\n/skills reload  rescan skill directories\n/skill <name>  pin a skill for subsequent messages\n/no-skills  disable skill routing for this session\n/remember <text>  store an operator long-term memory item for this project (explicit write; secrets rejected)\n/approvals  list session approvals\n/revoke <n>  revoke session approval n\n/scope  show filesystem roots and network scope"
                 );
                 continue;
             }
@@ -4211,6 +4697,42 @@ fn repl(cli: &Cli, ctx: &mut ChatContext, runtime: &tokio::runtime::Runtime) -> 
                 eprintln!("model={} tier={}", ctx.model, ctx.tier);
                 continue;
             }
+            _ if input.starts_with("/remember ") => {
+                // Operator-confirmed explicit memory write (D6-8).
+                // Tool/model output never writes memory; this REPL
+                // command and `memory add` are the write paths.
+                let text = input["/remember ".len()..].trim().to_string();
+                if text.is_empty() {
+                    eprintln!("usage: /remember <text>");
+                } else {
+                    let title: String = rustysec_core::redact::redact(&text)
+                        .chars()
+                        .take(80)
+                        .collect();
+                    match ctx
+                        .store
+                        .lock()
+                        .unwrap()
+                        .add_memory(&rustysec_storage::MemoryInput {
+                            project_id: ctx.project_id.clone(),
+                            kind: "engagement-fact".into(),
+                            title,
+                            body: text,
+                            tags: Vec::new(),
+                            trust: "operator".into(),
+                            source_session_id: Some(ctx.session_id.clone()),
+                            ..Default::default()
+                        }) {
+                        Ok(item) => eprintln!(
+                            "memory {} stored (trust=operator, project={})",
+                            item.id,
+                            item.project_id.as_deref().unwrap_or("global")
+                        ),
+                        Err(e) => eprintln!("rustysec: memory not stored: {e}"),
+                    }
+                }
+                continue;
+            }
             _ if input.starts_with("/model ") => {
                 ctx.model = input["/model ".len()..].trim().to_string();
                 ctx.routing_reason = "repl:/model".to_string();
@@ -4228,7 +4750,7 @@ fn repl(cli: &Cli, ctx: &mut ChatContext, runtime: &tokio::runtime::Runtime) -> 
                 }
             }
         }
-        match runtime.block_on(send_message(cli, ctx, &mut history, input)) {
+        match plain_turn(cli, ctx, runtime, &mut history, input) {
             Ok(_) => {}
             Err(e) if e.code == 130 => {
                 continue;

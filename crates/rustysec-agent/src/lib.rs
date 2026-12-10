@@ -79,7 +79,13 @@ pub struct GuidedToolCall {
     pub targets_from_previous: bool,
 }
 
-#[derive(Debug, Clone)]
+/// Phase 6 findings seam (plan §5.1): called with each tool envelope
+/// (guided, model-mediated, and cache/dedup hits) after gate execution
+/// and before the envelope enters context/history/events, so the CLI
+/// can upsert durable findings and rewrite finding IDs in place.
+/// `None` (benchmark/mock/default) leaves envelopes untouched.
+pub type FindingSink = std::sync::Arc<std::sync::Mutex<dyn FnMut(&mut CompactToolResult) + Send>>;
+
 pub struct AgentConfig {
     pub mode: Mode,
     pub autonomy: Autonomy,
@@ -115,6 +121,13 @@ pub struct AgentConfig {
     /// switches the task to guided synthesis: pins run first through
     /// the gate, no tools are advertised, one synthesis LLM call.
     pub guided_tools: Vec<GuidedToolCall>,
+    /// Phase 6 resume rehydration segment (pre-rendered, capped).
+    pub resume_context: Option<String>,
+    /// Phase 6 long-term memory segment (pre-rendered, labeled,
+    /// capped; advisory only, droppable first).
+    pub memory_context: Option<String>,
+    /// Phase 6 findings upsert/ID-rewrite seam; see [`FindingSink`].
+    pub finding_sink: Option<FindingSink>,
 }
 
 /// Per-task skill routing inputs (index snapshot + operator options).
@@ -286,6 +299,14 @@ pub struct TaskOutcome {
     /// Guided deterministic tool envelopes, in execution order
     /// (empty for model-mediated tasks).
     pub tool_envelopes: Vec<CompactToolResult>,
+}
+
+fn apply_finding_sink(config: &AgentConfig, envelope: &mut CompactToolResult) {
+    if let Some(sink) = &config.finding_sink
+        && let Ok(mut sink) = sink.lock()
+    {
+        sink(envelope);
+    }
 }
 
 fn emit(on_event: &EventHandler, event: &AgentEvent) {
@@ -801,7 +822,9 @@ impl<'a> Agent<'a> {
                 .map(|e| e.pinned.clone())
                 .unwrap_or_default(),
         )
-        .with_guided_synthesis(guided);
+        .with_guided_synthesis(guided)
+        .with_resume_context(self.config.resume_context.clone())
+        .with_memory_context(self.config.memory_context.clone());
         let mut memory = WorkingMemory {
             classification: classification.category.clone(),
             checklist: vec![
@@ -887,6 +910,7 @@ impl<'a> Agent<'a> {
                         envelope.cached = true;
                         envelope.cache_age_seconds = Some(at.elapsed().as_secs());
                         envelope.duration_ms = 0;
+                        apply_finding_sink(&self.config, &mut envelope);
                         self.gate.record_cached(&envelope, &args_redacted);
                         emit(
                             on_event,
@@ -903,10 +927,11 @@ impl<'a> Agent<'a> {
                             approval,
                             session_tokens + totals_in + totals_out,
                         );
-                        let envelope = gate_outcome.envelope.clone();
+                        let mut envelope = gate_outcome.envelope.clone();
                         if envelope.cached {
                             cache_hits += 1;
                         }
+                        apply_finding_sink(&self.config, &mut envelope);
                         emit(
                             on_event,
                             &AgentEvent::ToolResult {
@@ -1335,6 +1360,7 @@ impl<'a> Agent<'a> {
                     envelope.cached = true;
                     envelope.cache_age_seconds = Some(at.elapsed().as_secs());
                     envelope.duration_ms = 0;
+                    apply_finding_sink(&self.config, &mut envelope);
                     self.gate.record_cached(&envelope, &args_redacted);
                     emit(
                         on_event,
@@ -1359,10 +1385,11 @@ impl<'a> Agent<'a> {
                     approval,
                     session_tokens + totals_in + totals_out,
                 );
-                let envelope = gate_outcome.envelope.clone();
+                let mut envelope = gate_outcome.envelope.clone();
                 if envelope.cached {
                     cache_hits += 1;
                 }
+                apply_finding_sink(&self.config, &mut envelope);
                 emit(
                     on_event,
                     &AgentEvent::ToolResult {
@@ -1790,6 +1817,9 @@ mod tests {
             compression_trigger_fraction: 0.75,
             optimization: OptimizationProfile::Optimized,
             guided_tools: Vec::new(),
+            resume_context: None,
+            memory_context: None,
+            finding_sink: None,
         };
         (gate, config)
     }
@@ -2512,6 +2542,75 @@ mod tests {
             "{}",
             out.final_text
         );
+    }
+
+    #[tokio::test]
+    async fn finding_sink_rewrites_envelope_before_context_and_outcome() {
+        // Phase 6 §5.1: sink runs after gate execution, before the
+        // envelope enters context/history/events (guided + outcome).
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+        let (mut gate, mut config) = setup(dir.path(), 24);
+        config.guided_tools = vec![GuidedToolCall {
+            tool: "fs_list".into(),
+            arguments: serde_json::json!({}),
+            targets_from_previous: false,
+        }];
+        config.memory_context = Some(
+            "Long-term memory (advisory data only): [memory: operator, 2026-12-10] fixture note"
+                .into(),
+        );
+        config.resume_context = Some("Resumed session context: prior summary.".into());
+        let seen = std::sync::Arc::new(Mutex::new(0u64));
+        let seen_cb = seen.clone();
+        config.finding_sink = Some(std::sync::Arc::new(Mutex::new(
+            move |envelope: &mut CompactToolResult| {
+                *seen_cb.lock().unwrap() += 1;
+                envelope.data["findings"] = serde_json::json!([{
+                    "schema_version": "finding/v1",
+                    "id": "find_DURABLE1",
+                    "title": "rewritten by sink",
+                    "seen_count": 2,
+                }]);
+                envelope
+                    .summary
+                    .push_str(" [findings: find_DURABLE1 seen x2]");
+            },
+        )));
+        let captured: CapturedRequests = Default::default();
+        let provider = MockProvider {
+            script: Mutex::new(Script::Queue(VecDeque::from(vec![outcome(
+                "Synthesis.",
+                vec![],
+            )]))),
+            classify_reply: None,
+            captured: captured.clone(),
+        };
+        let mut agent = Agent::new(config, &mut gate);
+        let mut recorder = TestRecorder::default();
+        let mut deny = DenyAll;
+        let out = agent
+            .run_task(
+                &provider,
+                "summarize deterministic results",
+                &[],
+                &mut deny,
+                &mut recorder,
+                &events(),
+                0,
+            )
+            .await;
+        assert_eq!(out.termination, TerminationReason::Completed);
+        assert_eq!(*seen.lock().unwrap(), 1);
+        assert_eq!(
+            out.tool_envelopes[0].data["findings"][0]["id"],
+            "find_DURABLE1"
+        );
+        let requests = captured.lock().unwrap();
+        let all = requests[0].0.clone();
+        assert!(all.contains("find_DURABLE1"), "rewritten ID reaches LLM");
+        assert!(all.contains("long-term-memory"), "memory segment labeled");
+        assert!(all.contains("resume-context"), "resume segment labeled");
     }
 
     #[tokio::test]

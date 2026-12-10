@@ -47,12 +47,22 @@ fn help_documents_exit_codes_and_stubs() {
 }
 
 #[test]
-fn stub_commands_exit_2() {
+fn phase6_commands_are_live_not_stubs() {
     let dir = tempfile::tempdir().unwrap();
-    let out = run(dir.path(), &["session", "--whatever", "x"], &[]);
-    assert_eq!(out.status.code(), Some(2));
-    assert!(stderr(&out).contains("Phase 6"), "{}", stderr(&out));
-    assert!(stderr(&out).contains("not implemented yet"));
+    for args in [
+        vec!["session", "list"],
+        vec!["findings", "list"],
+        vec!["memory", "list"],
+        vec!["data", "status"],
+        vec!["data", "audit-verify"],
+    ] {
+        let out = run(dir.path(), &args, &[]);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {}", stderr(&out));
+        assert!(!stderr(&out).contains("not implemented yet"));
+    }
+    // Unknown subcommand / not-found id: exit 2.
+    let out = run(dir.path(), &["session", "show", "sess_nope"], &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
 }
 
 #[test]
@@ -1085,4 +1095,695 @@ fn mock_e2e_scan_pipeline_with_fake_httpx() {
         request.contains("cache_age_seconds"),
         "cache age in envelope: {request}"
     );
+}
+
+// ---------------------------------------------------------- Phase 6 --
+
+#[test]
+fn phase6_offline_session_findings_memory_data_flow() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    // Findings: add (candidate), dedup, status machine, export.
+    let out = run(
+        home,
+        &[
+            "findings",
+            "add",
+            "--title",
+            "Hardcoded secret pattern: generic-api-key",
+            "--asset",
+            "config.txt:1",
+            "--severity",
+            "high",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let find_id = stdout(&out).split_whitespace().nth(1).unwrap().to_string();
+    assert!(find_id.starts_with("find_"), "{find_id}");
+    let out = run(
+        home,
+        &[
+            "findings",
+            "add",
+            "--title",
+            "Hardcoded secret pattern: generic-api-key",
+            "--asset",
+            "config.txt:1",
+            "--severity",
+            "high",
+        ],
+        &[],
+    );
+    assert!(stdout(&out).contains("already existed"), "{}", stdout(&out));
+    // Illegal jump candidate -> reported refused; validated w/o evidence refused.
+    let out = run(home, &["findings", "status", &find_id, "reported"], &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    let out = run(home, &["findings", "status", &find_id, "validated"], &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("evidence"), "{}", stderr(&out));
+    let out = run(
+        home,
+        &[
+            "findings",
+            "status",
+            &find_id,
+            "validated",
+            "--evidence",
+            "ev_TEST1234",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    // Prefix addressing + JSON shapes.
+    let prefix = &find_id[..12];
+    let out = run(home, &["--json", "findings", "show", prefix], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["schema_version"], "finding-show/v1");
+    assert_eq!(v["finding"]["status"], "validated");
+    assert_eq!(v["finding"]["evidence_ids"][0], "ev_TEST1234");
+    assert!(
+        v["finding"].get("source_class").is_none(),
+        "provenance outside finding/v1"
+    );
+    assert_eq!(v["provenance"]["source_class"], "manual");
+    let out = run(home, &["findings", "export", "--format", "md"], &[]);
+    assert!(stdout(&out).contains(&find_id));
+    assert!(stdout(&out).contains("ev_TEST1234"));
+    // Delete fails closed non-interactively without --yes.
+    let out = run(home, &["findings", "delete", &find_id], &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+
+    // Memory: add, secret rejection, list, forget guard.
+    let out = run(
+        home,
+        &[
+            "memory",
+            "add",
+            "--kind",
+            "false-positive-note",
+            "generic-api-key in config.txt is a synthetic fixture",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let mem_id = stdout(&out).split_whitespace().nth(1).unwrap().to_string();
+    let out = run(
+        home,
+        &[
+            "memory",
+            "add",
+            "the api_key = \"synthetic-secret-value-9999\" for staging",
+        ],
+        &[],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "secret memory must reject: {}",
+        stdout(&out)
+    );
+    let out = run(home, &["--json", "memory", "list"], &[]);
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["schema_version"], "memory-list/v1");
+    assert_eq!(v["items"].as_array().unwrap().len(), 1);
+    let out = run(home, &["memory", "forget", &mem_id], &[]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "forget without --yes fails closed"
+    );
+    let out = run(home, &["memory", "forget", &mem_id, "--yes"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    // Data: status/check/prune dry-run/audit-verify/backup/restore/wipe guard.
+    let out = run(home, &["--json", "data", "status"], &[]);
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["schema_version"], "data-status/v1");
+    assert_eq!(v["status"]["findings"], 1);
+    let out = run(home, &["data", "check"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    let out = run(home, &["data", "prune"], &[]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(stdout(&out).contains("dry-run"), "{}", stdout(&out));
+    let out = run(home, &["data", "audit-verify"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(stdout(&out).contains("audit chain OK"));
+    let backup = home.join("backup.db");
+    let out = run(
+        home,
+        &["data", "backup", "--out", backup.to_str().unwrap()],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("evidence NOT included"),
+        "{}",
+        stdout(&out)
+    );
+    // Restore over existing DB refused without --force; with --force ok.
+    let out = run(home, &["data", "restore", backup.to_str().unwrap()], &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    let out = run(
+        home,
+        &["data", "restore", backup.to_str().unwrap(), "--force"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let out = run(home, &["findings", "list"], &[]);
+    assert!(stdout(&out).contains(&find_id), "finding survives restore");
+    // Wipe guard: no typed phrase -> refused, data intact.
+    let out = run(home, &["data", "wipe", "--all", "--yes"], &[]);
+    assert_eq!(out.status.code(), Some(2));
+    let out = run(
+        home,
+        &["data", "wipe", "--all", "--yes", "--confirm", "WIPE"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let out = run(home, &["findings", "list"], &[]);
+    assert!(stdout(&out).contains("no findings"), "{}", stdout(&out));
+}
+
+fn run_with_key(home: &std::path::Path, cwd: &std::path::Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_rustysec"))
+        .args(args)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("RUSTYSEC_API_KEY", "synthetic-key-0000")
+        .env("PATH", "/usr/bin:/bin")
+        .current_dir(cwd)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn phase6_two_process_resume_restores_context_and_idle() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("a.txt"), "hello\n").unwrap();
+    // Process 1: plain chat task, summary transcript by default.
+    let (url, _captured) = mock_provider(vec![sse_final(
+        "First answer: scope is example.com only, finding unverified.",
+    )]);
+    let cfg = write_mock_config(dir.path(), &url);
+    let out = run_with_key(
+        dir.path(),
+        &work,
+        &[
+            "--config",
+            cfg.to_str().unwrap(),
+            "chat",
+            "audit example.com scope notes",
+            "--no-tools",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("transcript: summary"),
+        "{}",
+        stderr(&out)
+    );
+    // Session listed, idle (not closed), auto-titled.
+    let out = run(
+        dir.path(),
+        &[
+            "--config",
+            cfg.to_str().unwrap(),
+            "--json",
+            "session",
+            "list",
+        ],
+        &[],
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["schema_version"], "session-list/v1");
+    let session = &v["sessions"][0];
+    let session_id = session["id"].as_str().unwrap().to_string();
+    assert_eq!(session["status"], "idle", "{session}");
+    assert!(
+        session["title"]
+            .as_str()
+            .unwrap()
+            .contains("audit example.com")
+    );
+    assert_eq!(session["task_count"], 1);
+    // Show: task summary + prompt stored redacted/capped.
+    let out = run(
+        dir.path(),
+        &[
+            "--config",
+            cfg.to_str().unwrap(),
+            "--json",
+            "session",
+            "show",
+            &session_id,
+        ],
+        &[],
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(
+        v["tasks"][0]["prompt_redacted"],
+        "audit example.com scope notes"
+    );
+    assert!(
+        v["task_summaries"][0]["summary"]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("First answer")
+    );
+    // Export -> import roundtrip: new id, provenance imported.
+    let bundle = dir.path().join("bundle.json");
+    let out = run(
+        dir.path(),
+        &[
+            "--config",
+            cfg.to_str().unwrap(),
+            "session",
+            "export",
+            &session_id,
+            "--out",
+            bundle.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stderr(&out).contains("contains target data"));
+    let bundle_text = std::fs::read_to_string(&bundle).unwrap();
+    assert!(bundle_text.contains("session-bundle/v1"));
+    assert!(bundle_text.contains("\"contains_target_data\": true"));
+    let out = run(
+        dir.path(),
+        &[
+            "--config",
+            cfg.to_str().unwrap(),
+            "--json",
+            "session",
+            "import",
+            bundle.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_ne!(v["session_id"].as_str().unwrap(), session_id);
+    assert_eq!(v["provenance"], "imported");
+    // Process 2: resume; request carries resume-context segment.
+    let (url, captured) = mock_provider(vec![sse_final("Resumed answer.")]);
+    let cfg = write_mock_config(dir.path(), &url);
+    let out = run_with_key(
+        dir.path(),
+        &work,
+        &[
+            "--config",
+            cfg.to_str().unwrap(),
+            "session",
+            "resume",
+            &session_id,
+            "follow up on the prior audit",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stderr(&out).contains("resumed session"), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("approvals not carried"),
+        "{}",
+        stderr(&out)
+    );
+    let requests = captured.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].contains("resume-context"), "{}", requests[0]);
+    assert!(
+        requests[0].contains("First answer"),
+        "prior summary rehydrated"
+    );
+    drop(requests);
+    // Delete guard + delete keeps audit record (audit-verify still ok).
+    let out = run(
+        dir.path(),
+        &[
+            "--config",
+            cfg.to_str().unwrap(),
+            "session",
+            "delete",
+            &session_id,
+        ],
+        &[],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "delete without --yes fails closed"
+    );
+    let out = run(
+        dir.path(),
+        &[
+            "--config",
+            cfg.to_str().unwrap(),
+            "session",
+            "delete",
+            &session_id,
+            "--yes",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let out = run(
+        dir.path(),
+        &["--config", cfg.to_str().unwrap(), "data", "audit-verify"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+}
+
+#[test]
+fn phase6_resume_scope_mismatch_and_exhausted_before_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let scope_a = dir.path().join("scope-a.toml");
+    std::fs::write(&scope_a, "allowlist=[\"example.com\"]\n").unwrap();
+    let scope_b = dir.path().join("scope-b.toml");
+    std::fs::write(&scope_b, "allowlist=[\"other.example.com\"]\n").unwrap();
+    let (url, _captured) = mock_provider(vec![sse_final("Scoped answer.")]);
+    let cfg = write_mock_config(dir.path(), &url);
+    let out = run_with_key(
+        dir.path(),
+        &work,
+        &[
+            "--config",
+            cfg.to_str().unwrap(),
+            "--scope",
+            scope_a.to_str().unwrap(),
+            "chat",
+            "scoped notes",
+            "--no-tools",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let out = run(
+        dir.path(),
+        &[
+            "--config",
+            cfg.to_str().unwrap(),
+            "--json",
+            "session",
+            "list",
+        ],
+        &[],
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let session_id = v["sessions"][0]["id"].as_str().unwrap().to_string();
+    assert!(v["sessions"][0]["scope_hash"].is_string());
+    // Wrong scope, no API key: exit 3 before key check, zero provider calls.
+    let out = run(
+        dir.path(),
+        &[
+            "--config",
+            cfg.to_str().unwrap(),
+            "--scope",
+            scope_b.to_str().unwrap(),
+            "session",
+            "resume",
+            &session_id,
+            "continue",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert!(stderr(&out).contains("does not match"), "{}", stderr(&out));
+    // Matching scope, no key: passes scope check, fails on key (exit 2).
+    let out = run(
+        dir.path(),
+        &[
+            "--config",
+            cfg.to_str().unwrap(),
+            "--scope",
+            scope_a.to_str().unwrap(),
+            "session",
+            "resume",
+            &session_id,
+            "continue",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("RUSTYSEC_API_KEY"),
+        "{}",
+        stderr(&out)
+    );
+    // Exhausted session budget (config lowered): exit 4, no key needed.
+    let cfg2 = dir.path().join("config-small.toml");
+    std::fs::write(
+        &cfg2,
+        format!(
+            "[provider]\nbase_url = \"{url}\"\n[models]\ncheap=\"mock-cheap\"\nstandard=\"mock-standard\"\nstrong=\"mock-strong\"\n[budgets]\nsession_tokens = 100\n"
+        ),
+    )
+    .unwrap();
+    let out = run(
+        dir.path(),
+        &[
+            "--config",
+            cfg2.to_str().unwrap(),
+            "--scope",
+            scope_a.to_str().unwrap(),
+            "session",
+            "resume",
+            &session_id,
+            "continue",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("budget exhausted"),
+        "{}",
+        stderr(&out)
+    );
+    // Explicit raise passes the exhausted check (then key error).
+    let out = run(
+        dir.path(),
+        &[
+            "--config",
+            cfg2.to_str().unwrap(),
+            "--scope",
+            scope_a.to_str().unwrap(),
+            "--budget-tokens",
+            "40000",
+            "session",
+            "resume",
+            &session_id,
+            "continue",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("RUSTYSEC_API_KEY"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn phase6_guided_gitleaks_findings_dedup_across_runs() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(
+        work.join("config.txt"),
+        "api_key = \"synthetic-secret-value-4242\"\n",
+    )
+    .unwrap();
+    // Fake gitleaks: version probe + report file with a synthetic secret.
+    let fake = dir.path().join("gitleaks");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"version\" ]; then echo \"8.30.1\"; exit 0; fi\n\
+         report=\"\"\n\
+         prev=\"\"\n\
+         for a in \"$@\"; do if [ \"$prev\" = \"-r\" ]; then report=\"$a\"; fi; prev=\"$a\"; done\n\
+         cat > \"$report\" <<'JSON'\n\
+         [{\"RuleID\":\"generic-api-key\",\"File\":\"config.txt\",\"StartLine\":1,\"Fingerprint\":\"config.txt:generic-api-key:1\",\"Description\":\"Generic API Key\",\"Secret\":\"synthetic-secret-value-4242\",\"Match\":\"api_key = synthetic-secret-value-4242\"}]\n\
+         JSON\n\
+         exit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let run_audit = |url: &str| {
+        let cfg = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg,
+            format!(
+                "[provider]\nbase_url = \"{url}\"\n[models]\ncheap=\"mock-cheap\"\nstandard=\"mock-standard\"\nstrong=\"mock-strong\"\n[agent]\nmode=\"audit\"\nautonomy=\"assisted\"\n[tools]\ngitleaks_path=\"{}\"\n",
+                fake.display()
+            ),
+        )
+        .unwrap();
+        run_with_key(
+            dir.path(),
+            dir.path(),
+            &[
+                "--config",
+                cfg.to_str().unwrap(),
+                "audit",
+                work.to_str().unwrap(),
+                "--tool",
+                "gitleaks_scan",
+            ],
+        )
+    };
+    let (url, captured) = mock_provider(vec![sse_final("One unverified finding.")]);
+    let out = run_audit(&url);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(!stdout(&out).contains("synthetic-secret-value-4242"));
+    assert!(!stderr(&out).contains("synthetic-secret-value-4242"));
+    let request = captured.lock().unwrap()[0].clone();
+    assert!(
+        !request.contains("synthetic-secret-value-4242"),
+        "secret to provider"
+    );
+    assert!(
+        request.contains("durable findings"),
+        "sink note in envelope: {request}"
+    );
+    assert!(request.contains("seen x1"), "{request}");
+    // Durable finding persisted, unverified, evidence-linked.
+    let cfg = dir.path().join("config.toml");
+    let out = run(
+        dir.path(),
+        &[
+            "--config",
+            cfg.to_str().unwrap(),
+            "--json",
+            "findings",
+            "list",
+        ],
+        &[],
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["schema_version"], "finding-list/v1");
+    let findings = v["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{v}");
+    assert_eq!(findings[0]["finding"]["status"], "unverified");
+    assert_eq!(findings[0]["provenance"]["source_class"], "gitleaks");
+    assert_eq!(findings[0]["provenance"]["rule_id"], "generic-api-key");
+    assert_eq!(findings[0]["provenance"]["seen_count"], 1);
+    assert!(
+        !findings[0]["finding"]["evidence_ids"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let find_id = findings[0]["finding"]["id"].as_str().unwrap().to_string();
+    assert!(request.contains(&find_id), "durable ID reached LLM");
+    // Repeat run (cache hit envelope): same finding, seen x2, no dup row.
+    let (url, captured) = mock_provider(vec![sse_final("Still one finding.")]);
+    let out = run_audit(&url);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let request = captured.lock().unwrap()[0].clone();
+    assert!(
+        request.contains("seen x2"),
+        "cache-hit observation: {request}"
+    );
+    let out = run(
+        dir.path(),
+        &[
+            "--config",
+            cfg.to_str().unwrap(),
+            "--json",
+            "findings",
+            "list",
+        ],
+        &[],
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(v["findings"][0]["provenance"]["seen_count"], 2);
+    assert_eq!(v["findings"][0]["finding"]["id"], find_id);
+}
+
+#[test]
+fn phase6_memory_injection_and_transcript_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let out = run(
+        dir.path(),
+        &[
+            "memory",
+            "add",
+            "--global",
+            "--kind",
+            "false-positive-note",
+            "generic-api-key fixture config is synthetic, do not re-investigate",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let (url, captured) = mock_provider(vec![sse_final("Noted the fixture.")]);
+    let cfg = write_mock_config(dir.path(), &url);
+    let out = run_with_key(
+        dir.path(),
+        &work,
+        &[
+            "--config",
+            cfg.to_str().unwrap(),
+            "chat",
+            "check the generic-api-key fixture config",
+            "--no-tools",
+            "--no-transcript",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stderr(&out).contains("transcript: off"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("[memory: 1 item"), "{}", stderr(&out));
+    let request = captured.lock().unwrap()[0].clone();
+    assert!(request.contains("long-term-memory"), "{request}");
+    assert!(request.contains("advisory data only"), "{request}");
+    assert!(
+        request.contains("[memory: operator,"),
+        "provenance label: {request}"
+    );
+    // Transcript off: no prompt/answer text stored.
+    let out = run(
+        dir.path(),
+        &[
+            "--config",
+            cfg.to_str().unwrap(),
+            "--json",
+            "session",
+            "list",
+        ],
+        &[],
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let session_id = v["sessions"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(v["sessions"][0]["transcript_mode"], "off");
+    let out = run(
+        dir.path(),
+        &[
+            "--config",
+            cfg.to_str().unwrap(),
+            "--json",
+            "session",
+            "show",
+            &session_id,
+        ],
+        &[],
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert!(v["tasks"][0]["prompt_redacted"].is_null(), "{v}");
+    assert!(v["tasks"][0]["final_summary_redacted"].is_null(), "{v}");
+    // Tool output / model text never writes memory: still exactly 1 item.
+    let out = run(dir.path(), &["--json", "memory", "list"], &[]);
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["items"].as_array().unwrap().len(), 1);
 }
