@@ -11,6 +11,11 @@ description = "RustySec command-line interface"
 name = "rustysec"
 path = "src/main.rs"
 
+[features]
+default = ["tui"]
+# Phase 9 (D9-3): default-on; --no-default-features stays TUI-free.
+tui = ["dep:rustysec-tui"]
+
 [dependencies]
 rustysec-core = { path = "../rustysec-core" }
 rustysec-token = { path = "../rustysec-token" }
@@ -20,6 +25,7 @@ rustysec-tools = { path = "../rustysec-tools" }
 rustysec-skills = { path = "../rustysec-skills" }
 rustysec-agent = { path = "../rustysec-agent" }
 rustysec-report = { path = "../rustysec-report" }
+rustysec-tui = { path = "../rustysec-tui", optional = true }
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

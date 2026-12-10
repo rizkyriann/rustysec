@@ -77,7 +77,7 @@ pub(crate) struct ChatOptions {
 #[command(
     name = "rustysec",
     version,
-    about = "RustySec — CLI-first, token-efficient AI cybersecurity agent (Phase 6: sessions, findings store, explicit memory, data ops; Phase 5 adapters/scan)",
+    about = "RustySec — CLI-first, token-efficient AI cybersecurity agent (Phase 9 TUI; Phase 6 sessions/findings/memory/data; Phase 5 adapters/scan)",
     long_about = "RustySec provides a bounded agent loop with policy-gated typed tools \
 (read-only filesystem tools and Git read-only shell templates), instruction-file context \
 (instructions/*.md), a skills engine that discovers/validates/routes your existing SKILL.md \
@@ -331,6 +331,8 @@ enum Command {
         #[command(subcommand)]
         action: Option<phase8_cli::ReportAction>,
     },
+    /// Terminal UI over the same core as the CLI (Phase 9; requires a TTY)
+    Tui,
     /// Deterministic workflow templates over guided tools + report (Phase 8)
     Workflow {
         #[command(subcommand)]
@@ -588,6 +590,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
             }
             None => phase8_cli::report_command(cli, args, false),
         },
+        Some(Command::Tui) => tui_command(cli),
         Some(Command::Workflow { action }) => phase8_cli::workflow_command(cli, action),
         Some(Command::Config { action }) => config_command(cli, action),
         Some(Command::Usage { session, since }) => usage_command(cli, session, since),
@@ -720,6 +723,103 @@ fn run(cli: &Cli) -> CliResult<u8> {
 /// Effective budget limits for this run (D4-4): config budgets, with
 /// `--budget-tokens` scaling phase caps and `--no-budget` disabling
 /// hard stops. Operator CLI/config only — no prompt path exists.
+/// `rustysec tui` (Phase 9, D9-2/D9-3/D9-10): explicit subcommand,
+/// global flags apply as in `chat`; --json/--quiet are usage errors;
+/// no stdin+stdout TTY exits 2 with a CLI pointer; a build without
+/// the default-on `tui` feature reports that instead of hiding the
+/// subcommand from help.
+fn tui_command(cli: &Cli) -> CliResult<u8> {
+    if cli.json || cli.quiet {
+        return Err(CliError::new(
+            2,
+            "--json/--quiet cannot be combined with tui (the TUI is interactive; use usage/chat/session/findings/tools/report for scripted output)",
+        ));
+    }
+    #[cfg(not(feature = "tui"))]
+    {
+        let _ = cli;
+        Err(CliError::new(
+            2,
+            "this build has no TUI support (built without the default `tui` feature); use the CLI: usage, chat, session list, findings list, tools doctor, report",
+        ))
+    }
+    #[cfg(feature = "tui")]
+    {
+        // No-TTY check before config load: scripts get the CLI
+        // pointer immediately (D9-10).
+        rustysec_tui::check_tty(
+            std::io::stdin().is_terminal(),
+            std::io::stdout().is_terminal(),
+        )
+        .map_err(|e| CliError::new(2, e))?;
+        let loaded = load_config(cli)?;
+        require_valid(&loaded)?;
+        let cfg = &loaded.config;
+        // Scope precedence matches scan/chat: --scope > [scope]
+        // scope_file > security.default_scope_path.
+        let scope_path = cli
+            .scope
+            .clone()
+            .or_else(|| {
+                cfg.scope
+                    .scope_file
+                    .as_ref()
+                    .map(|p| config_load::expand_home(p))
+            })
+            .or_else(|| {
+                cfg.security
+                    .default_scope_path
+                    .as_ref()
+                    .map(|p| config_load::expand_home(p))
+            });
+        let (scope, scope_source) = match &scope_path {
+            Some(path) => {
+                let text = std::fs::read_to_string(path).map_err(|e| {
+                    CliError::new(2, format!("cannot read scope file {}: {e}", path.display()))
+                })?;
+                let scope = NetworkScope::parse(&text).map_err(|e| {
+                    CliError::new(2, format!("invalid scope file {}: {e}", path.display()))
+                })?;
+                (Some(scope), Some(path.display().to_string()))
+            }
+            None => (None, None),
+        };
+        let limits = budget_limits_for(cli, cfg);
+        let tier = cfg
+            .models
+            .default_tier
+            .parse::<Tier>()
+            .unwrap_or(Tier::Standard);
+        let header = rustysec_tui::Header {
+            mode: cfg.agent.mode.clone(),
+            autonomy: cfg.agent.autonomy.clone(),
+            scope_label: scope
+                .as_ref()
+                .and_then(|s| s.name.clone())
+                .unwrap_or_else(|| "none".to_string()),
+            session_label: "latest".to_string(),
+            model_label: format!("{} ({})", cfg.models.model_for(tier), tier.as_str()),
+            budget_task: limits.task,
+            budget_session: limits.session,
+            budget_phases: BudgetPhase::all()
+                .iter()
+                .map(|phase| (phase.as_str().to_string(), limits.phase_limit(*phase)))
+                .collect(),
+        };
+        rustysec_tui::run(rustysec_tui::TuiOptions {
+            config: cfg.clone(),
+            db_path: loaded.paths.db_path.clone(),
+            external: external_settings_from_config(cfg),
+            scope,
+            scope_source,
+            header,
+            report_type: cfg.reporting.default_type.clone(),
+            report_format: cfg.reporting.format.clone(),
+        })
+        .map_err(|e| CliError::new(2, e))
+    }
+}
+
 fn budget_limits_for(cli: &Cli, cfg: &rustysec_core::Config) -> BudgetLimits {
     let mut tracker = BudgetTracker::new(BudgetLimits::from_config(&cfg.budgets));
     if let Some(n) = cli.budget_tokens {
@@ -4820,5 +4920,32 @@ mod tests {
         assert!(text.contains("[s] session"));
         assert!(text.contains("[n] deny (default)"));
         assert!(text.contains("[a] abort"));
+    }
+    #[test]
+    fn tui_subcommand_usage_errors_and_help() {
+        use clap::CommandFactory;
+        // Help lists tui in both feature configurations (D9-3).
+        let help = Cli::command().render_help().to_string();
+        assert!(help.contains("tui"), "{help}");
+        // --json / --quiet with tui: usage error exit 2 (D9-2).
+        for args in [
+            vec!["rustysec", "--json", "tui"],
+            vec!["rustysec", "--quiet", "tui"],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            let err = run(&cli).unwrap_err();
+            assert_eq!(err.code, 2);
+            assert!(err.message.contains("--json/--quiet"), "{}", err.message);
+        }
+        // Plain tui without a TTY (test harness) or without the
+        // feature: exit 2 with a CLI pointer, never a half-render.
+        let cli = Cli::try_parse_from(["rustysec", "tui"]).unwrap();
+        let err = run(&cli).unwrap_err();
+        assert_eq!(err.code, 2);
+        assert!(
+            err.message.contains("TTY") || err.message.contains("no TUI support"),
+            "{}",
+            err.message
+        );
     }
 }

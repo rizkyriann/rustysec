@@ -22,6 +22,7 @@ pub struct Config {
     pub security: Security,
     pub logging: Logging,
     pub reporting: Reporting,
+    pub tui: Tui,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -458,6 +459,53 @@ impl Default for Reporting {
     }
 }
 
+/// Terminal UI settings (Phase 9, D9-7..D9-9). Presentation only:
+/// nothing here can widen scope, approvals, or budgets. Approval
+/// keys (y/s/n/a, Esc) are fixed in code and cannot be rebound.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tui {
+    /// default | high-contrast | mono (NO_COLOR / TERM=dumb force mono)
+    pub theme: String,
+    /// Mouse capture; off by default so terminal text selection works.
+    pub mouse: bool,
+    /// Seconds before an unanswered approval auto-denies; 0 = wait
+    /// indefinitely (CLI prompt parity). Timeout never approves.
+    pub approval_timeout_secs: u64,
+    /// In-memory agent scrollback cap in lines (not a transcript store).
+    pub scrollback_lines: u64,
+    /// Navigation key overrides: action -> single character.
+    /// Allowed actions: quit, help, refresh, filter, down, up,
+    /// page_down, page_up, top, bottom. Approval actions are rejected.
+    pub keys: BTreeMap<String, String>,
+}
+impl Default for Tui {
+    fn default() -> Self {
+        let mut keys = BTreeMap::new();
+        for (k, v) in [
+            ("quit", "q"),
+            ("help", "?"),
+            ("refresh", "r"),
+            ("filter", "/"),
+            ("down", "j"),
+            ("up", "k"),
+            ("page_down", "d"),
+            ("page_up", "u"),
+            ("top", "g"),
+            ("bottom", "G"),
+        ] {
+            keys.insert(k.to_string(), v.to_string());
+        }
+        Self {
+            theme: "default".into(),
+            mouse: false,
+            approval_timeout_secs: 0,
+            scrollback_lines: 2000,
+            keys,
+        }
+    }
+}
+
 fn is_loopback(url: &str) -> bool {
     let host = url
         .split("://")
@@ -742,6 +790,75 @@ impl Config {
         {
             errors.push("memory.min_relevance_score must be in 0.0..=1.0".into());
         }
+
+        // Phase 9 TUI (D9-7..D9-9): theme enum, sane caps, and key
+        // overrides that can never touch approval keys.
+        if !matches!(
+            self.tui.theme.as_str(),
+            "default" | "high-contrast" | "mono"
+        ) {
+            errors.push("tui.theme must be default|high-contrast|mono".into());
+        }
+        if self.tui.approval_timeout_secs > 86_400 {
+            errors.push("tui.approval_timeout_secs must be <= 86400 (0 = wait)".into());
+        }
+        if !(100..=20_000).contains(&self.tui.scrollback_lines) {
+            errors.push("tui.scrollback_lines must be in 100..=20000".into());
+        }
+        {
+            const NAV_ACTIONS: [&str; 10] = [
+                "quit",
+                "help",
+                "refresh",
+                "filter",
+                "down",
+                "up",
+                "page_down",
+                "page_up",
+                "top",
+                "bottom",
+            ];
+            let mut bound: BTreeMap<char, &str> = BTreeMap::new();
+            for (action, key) in &self.tui.keys {
+                if matches!(
+                    action.as_str(),
+                    "approve" | "approve_once" | "approve_session" | "deny" | "abort"
+                ) {
+                    errors.push(format!(
+                        "tui.keys.{action} cannot be rebound: approval keys (y/s/n/a, Esc) are fixed (D9-9)"
+                    ));
+                    continue;
+                }
+                if !NAV_ACTIONS.contains(&action.as_str()) {
+                    errors.push(format!(
+                        "tui.keys.{action} is not a known navigation action ({})",
+                        NAV_ACTIONS.join("|")
+                    ));
+                    continue;
+                }
+                let mut chars = key.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c), None) if !c.is_control() => {
+                        if matches!(c, 'y' | 's' | 'n' | 'a') {
+                            errors.push(format!(
+                                "tui.keys.{action} = \"{c}\" conflicts with a fixed approval key (y/s/n/a)"
+                            ));
+                        } else if c.is_ascii_digit() {
+                            errors.push(format!(
+                                "tui.keys.{action} = \"{c}\" conflicts with number-key screen switching"
+                            ));
+                        } else if let Some(prev) = bound.insert(c, action) {
+                            errors.push(format!(
+                                "tui.keys.{action} and tui.keys.{prev} both bind \"{c}\""
+                            ));
+                        }
+                    }
+                    _ => errors.push(format!(
+                        "tui.keys.{action} must be a single printable character"
+                    )),
+                }
+            }
+        }
         (errors, warnings)
     }
 }
@@ -853,6 +970,40 @@ mod tests {
         c.storage.evidence_retention_days = 0;
         c.storage.audit_retention_days = 0;
         assert!(c.validate().0.is_empty());
+    }
+
+    #[test]
+    fn phase9_tui_config_defaults_and_validation() {
+        let c = Config::default();
+        assert_eq!(c.tui.theme, "default");
+        assert!(!c.tui.mouse);
+        assert_eq!(c.tui.approval_timeout_secs, 0);
+        assert_eq!(c.tui.scrollback_lines, 2000);
+        assert_eq!(c.tui.keys.get("quit").map(String::as_str), Some("q"));
+
+        let mut c = Config::default();
+        c.tui.theme = "neon".into();
+        c.tui.scrollback_lines = 5;
+        c.tui.approval_timeout_secs = 999_999;
+        // Approval keys are not rebindable (D9-9), by action or by key.
+        c.tui.keys.insert("approve_once".into(), "x".into());
+        c.tui.keys.insert("quit".into(), "y".into());
+        c.tui.keys.insert("help".into(), "qq".into());
+        c.tui.keys.insert("down".into(), "k".into()); // duplicates up
+        c.tui.keys.insert("filter".into(), "1".into());
+        let (e, _) = c.validate();
+        for needle in [
+            "tui.theme",
+            "scrollback_lines",
+            "approval_timeout_secs",
+            "approve_once",
+            "fixed approval key",
+            "single printable",
+            "both bind",
+            "number-key",
+        ] {
+            assert!(e.iter().any(|m| m.contains(needle)), "{needle}: {e:?}");
+        }
     }
 
     #[test]

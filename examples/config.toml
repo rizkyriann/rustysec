@@ -269,3 +269,28 @@ warn_on_redaction_patterns = true # report export blocks if secret patterns rema
 narrative_tier = "standard" # cheap | standard | strong (narrative opt-in only)
 # author = "Your Name"
 # template_path = "~/my-report-template.md" # placeholder-only operator template
+
+# ---------------------------------------------------------------------------
+# Terminal UI (Phase 9, FR-CLI-4): `rustysec tui`. Presentation only; the
+# TUI calls the same core/policy/storage/report APIs as the CLI and
+# browsing spends zero tokens. NO_COLOR or TERM=dumb force mono.
+# ---------------------------------------------------------------------------
+[tui]
+theme = "default"          # default | high-contrast | mono
+mouse = false              # off preserves terminal text selection (D9-7)
+approval_timeout_secs = 0  # 0 = wait; a timeout always denies, never approves
+scrollback_lines = 2000    # in-memory agent scrollback cap (not a transcript)
+
+[tui.keys]
+quit = "q"
+help = "?"
+refresh = "r"
+filter = "/"
+down = "j"
+up = "k"
+page_down = "d"
+page_up = "u"
+top = "g"
+bottom = "G"
+# Approval keys (y once / s session / n deny / a abort, Esc deny) are
+# fixed and cannot be rebound (D9-9).
