@@ -1,0 +1,636 @@
+//! CLI integration tests: offline behavior, exit codes, masking (plan §11).
+//! Process execution appears only in tests, never in the application.
+
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+fn run(home: &std::path::Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rustysec"));
+    cmd.args(args)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env_remove("RUSTYSEC_API_KEY")
+        .env_remove("RUSTYSEC_BASE_URL")
+        .env_remove("RUSTYSEC_MODEL")
+        .current_dir(home);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.output().unwrap()
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).to_string()
+}
+
+#[test]
+fn help_documents_exit_codes_and_stubs() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run(dir.path(), &["--help"], &[]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = stdout(&out);
+    assert!(text.contains("Exit codes"), "{text}");
+    assert!(text.contains("scan"), "{text}");
+    assert!(text.contains("130"), "{text}");
+}
+
+#[test]
+fn stub_commands_exit_2() {
+    let dir = tempfile::tempdir().unwrap();
+    for (cmd, phase) in [("scan", "Phase 5"), ("session", "Phase 6")] {
+        let out = run(dir.path(), &[cmd, "--whatever", "x"], &[]);
+        assert_eq!(out.status.code(), Some(2), "{cmd}");
+        assert!(stderr(&out).contains(phase), "{cmd}: {}", stderr(&out));
+        assert!(stderr(&out).contains("not implemented yet"));
+    }
+}
+
+#[test]
+fn reserved_flags_error_with_guidance() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [
+        vec!["--budget-tokens", "100", "chat", "hi"],
+        vec!["--no-cache", "chat", "hi"],
+    ] {
+        let out = run(dir.path(), &args, &[]);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(
+            stderr(&out).contains("not available in Phase 3"),
+            "{}",
+            stderr(&out)
+        );
+        assert!(stderr(&out).contains("Phase 4"), "{}", stderr(&out));
+    }
+    // --scope is live since Phase 2: a missing scope file errors before any
+    // model call.
+    let out = run(
+        dir.path(),
+        &["--scope", "missing-scope.toml", "chat", "hi"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("scope file"), "{}", stderr(&out));
+    // Intrusive can never be pre-approved.
+    let out = run(
+        dir.path(),
+        &["chat", "hi", "--approve-class", "intrusive"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        stderr(&out).contains("never be pre-approved"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn config_path_show_and_usage_work_offline_without_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run(dir.path(), &["config", "path"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("rustysec.db"));
+
+    let out = run(
+        dir.path(),
+        &["config", "show"],
+        &[("RUSTYSEC_API_KEY", "synthetic-secret-value-9999")],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("[set via RUSTYSEC_API_KEY]"));
+    assert!(!stdout(&out).contains("synthetic-secret-value-9999"));
+    assert!(!stderr(&out).contains("synthetic-secret-value-9999"));
+
+    let out = run(dir.path(), &["usage"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("no usage recorded yet"));
+
+    let out = run(dir.path(), &["usage", "--json"], &[]);
+    assert_eq!(out.status.code(), Some(0));
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["totals"]["calls"], 0);
+}
+
+#[test]
+fn config_init_scaffolds_and_refuses_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run(dir.path(), &["config", "init"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let cfg = dir.path().join(".config/rustysec/config.toml");
+    assert!(cfg.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&cfg).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let out = run(dir.path(), &["config", "validate"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let out = run(dir.path(), &["config", "init"], &[]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("refusing to overwrite"));
+}
+
+#[test]
+fn secret_in_config_file_rejected_and_masked() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg: PathBuf = dir.path().join("bad.toml");
+    std::fs::write(&cfg, "[provider]\napi_key = \"supersecretvalue123\"\n").unwrap();
+    let cfg_arg = cfg.to_string_lossy().to_string();
+    let out = run(
+        dir.path(),
+        &["--config", &cfg_arg, "config", "validate"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!stderr(&out).contains("supersecretvalue123"));
+    let out = run(dir.path(), &["--config", &cfg_arg, "config", "show"], &[]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(!stdout(&out).contains("supersecretvalue123"));
+    assert!(!stderr(&out).contains("supersecretvalue123"));
+}
+
+#[test]
+fn chat_without_key_is_clean_actionable_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run(dir.path(), &["chat", "hello"], &[]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        stderr(&out).contains("RUSTYSEC_API_KEY"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn chat_with_placeholder_config_refuses_before_network() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run(
+        dir.path(),
+        &["chat", "hello"],
+        &[("RUSTYSEC_API_KEY", "synthetic-secret-value-9999")],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("placeholders"), "{}", stderr(&out));
+    assert!(!stderr(&out).contains("synthetic-secret-value-9999"));
+}
+
+#[test]
+fn audit_missing_path_and_no_key_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run(dir.path(), &["audit", "does-not-exist"], &[]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("does not exist"), "{}", stderr(&out));
+    let target = dir.path().join("sample");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("a.txt"), "hello\n").unwrap();
+    let out = run(dir.path(), &["audit", target.to_str().unwrap()], &[]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        stderr(&out).contains("RUSTYSEC_API_KEY"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+// ---------------------------------------------------------- mock provider ---
+
+use std::io::{Read as IoRead, Write as IoWrite};
+use std::sync::{Arc, Mutex};
+
+fn sse_tool_call(id: &str, name: &str, args_json: &str) -> String {
+    let args_escaped = args_json.replace('\\', "\\\\").replace('"', "\\\"");
+    format!(
+        "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"{id}\",\"function\":{{\"name\":\"{name}\",\"arguments\":\"{args_escaped}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}\n\n\
+         data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":100,\"completion_tokens\":20}}}}\n\n\
+         data: [DONE]\n\n"
+    )
+}
+
+fn sse_final(text: &str) -> String {
+    format!(
+        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{text}\"}},\"finish_reason\":\"stop\"}}]}}\n\n\
+         data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":120,\"completion_tokens\":30}}}}\n\n\
+         data: [DONE]\n\n"
+    )
+}
+
+/// Serve scripted SSE responses, one per connection; capture request bodies.
+fn mock_provider(responses: Vec<String>) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let cap = captured.clone();
+    std::thread::spawn(move || {
+        for body in responses {
+            let Ok((mut socket, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut content_length = 0usize;
+            loop {
+                let n = socket.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                let text = String::from_utf8_lossy(&buf);
+                if let Some(pos) = text.find("\r\n\r\n") {
+                    for line in text[..pos].lines() {
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            content_length = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    if buf.len() >= pos + 4 + content_length {
+                        break;
+                    }
+                }
+            }
+            cap.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&buf).to_string());
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes());
+            let _ = socket.flush();
+        }
+    });
+    (format!("http://{addr}/v1"), captured)
+}
+
+fn write_mock_config(home: &std::path::Path, base_url: &str) -> PathBuf {
+    let cfg = home.join("config.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[provider]\nbase_url = \"{base_url}\"\n\
+             [models]\ncheap = \"mock-cheap\"\nstandard = \"mock-standard\"\nstrong = \"mock-strong\"\n\
+             [models.pricing]\nstandard_input = 1.0\nstandard_output = 2.0\ncheap_input = 0.5\ncheap_output = 1.0\n\
+             [agent]\nmode = \"audit\"\nautonomy = \"assisted\"\n"
+        ),
+    )
+    .unwrap();
+    cfg
+}
+
+#[test]
+fn mock_agent_task_end_to_end_json_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(
+        work.join("config.txt"),
+        "api_key = \"synthetic-secret-value-4242\"\n",
+    )
+    .unwrap();
+    Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&work)
+        .output()
+        .ok();
+    let (url, captured) = mock_provider(vec![
+        sse_tool_call("call_1", "fs_list", "{}"),
+        sse_tool_call("call_2", "fs_read", "{\"path\":\"config.txt\"}"),
+        sse_tool_call("call_3", "shell_template", "{\"template\":\"git_status\"}"),
+        sse_final("Audit done: one secret-pattern observation, value redacted."),
+    ]);
+    let cfg = write_mock_config(dir.path(), &url);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rustysec"));
+    let out = cmd
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--json",
+            "chat",
+            "audit this directory",
+            "--approve-class",
+            "shell-template",
+        ])
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path().join(".config"))
+        .env("XDG_DATA_HOME", dir.path().join(".local/share"))
+        .env("RUSTYSEC_API_KEY", "synthetic-key-0000")
+        .current_dir(&work)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    let events: Vec<serde_json::Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let kinds: Vec<&str> = events
+        .iter()
+        .map(|e| e["event"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds.first(), Some(&"task_started"), "{kinds:?}");
+    assert!(kinds.contains(&"classification"), "{kinds:?}");
+    assert!(kinds.contains(&"context_assembled"), "{kinds:?}");
+    let context_event = events
+        .iter()
+        .find(|e| e["event"] == "context_assembled")
+        .unwrap();
+    let segment_names: Vec<&str> = context_event["segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        segment_names.contains(&"instruction:security-policy"),
+        "{segment_names:?}"
+    );
+    assert!(
+        !segment_names.iter().any(|n| n.starts_with("skill:")),
+        "no skill routed without a skills dir: {segment_names:?}"
+    );
+    assert!(kinds.contains(&"tool_result"), "{kinds:?}");
+    assert_eq!(kinds.last(), Some(&"task_terminated"), "{kinds:?}");
+    let terminated = events.last().unwrap();
+    assert_eq!(terminated["termination"], "completed");
+    assert_eq!(terminated["tool_calls"], 3);
+    // Secret never reaches stdout, stderr, or the provider.
+    assert!(!text.contains("synthetic-secret-value-4242"));
+    assert!(!stderr(&out).contains("synthetic-secret-value-4242"));
+    for req in captured.lock().unwrap().iter() {
+        assert!(
+            !req.contains("synthetic-secret-value-4242"),
+            "secret leaked to provider"
+        );
+        assert!(
+            req.contains("instruction:security-policy"),
+            "instruction segments must reach the provider"
+        );
+        assert!(!req.contains("CANARY"), "fixture bodies must not leak");
+    }
+    // Usage recorded with analysis phase; audit/evidence persisted locally.
+    let usage = run(
+        dir.path(),
+        &["--config", cfg.to_str().unwrap(), "usage", "--json"],
+        &[],
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout(&usage)).unwrap();
+    assert_eq!(v["totals"]["calls"], 4);
+    assert!(
+        v["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["phase"] == "analysis")
+    );
+    let evidence_root = dir.path().join(".local/share/rustysec/evidence");
+    assert!(evidence_root.exists(), "evidence store missing");
+}
+
+#[test]
+fn mock_agent_noninteractive_denial_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&work)
+        .output()
+        .ok();
+    let (url, _captured) = mock_provider(vec![
+        sse_tool_call("call_1", "shell_template", "{\"template\":\"git_status\"}"),
+        sse_final("Approval was denied; stopping."),
+    ]);
+    let cfg = write_mock_config(dir.path(), &url);
+    let out = Command::new(env!("CARGO_BIN_EXE_rustysec"))
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "chat",
+            "audit this directory",
+        ])
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path().join(".config"))
+        .env("XDG_DATA_HOME", dir.path().join(".local/share"))
+        .env("RUSTYSEC_API_KEY", "synthetic-key-0000")
+        .current_dir(&work)
+        .output()
+        .unwrap();
+    // Denied tool does not execute; model gets the blocked envelope and the
+    // task still completes with the denial visible on stderr.
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(stderr(&out).contains("blocked"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("fail-closed"), "{}", stderr(&out));
+}
+
+#[test]
+fn mock_no_tools_plain_chat_and_audit_guided_form() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("a.txt"), "hello\n").unwrap();
+    // --no-tools: plain chat, no tool schemas in the request.
+    let (url, captured) = mock_provider(vec![sse_final("plain answer")]);
+    let cfg = write_mock_config(dir.path(), &url);
+    let out = Command::new(env!("CARGO_BIN_EXE_rustysec"))
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "chat",
+            "hello there",
+            "--no-tools",
+        ])
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path().join(".config"))
+        .env("XDG_DATA_HOME", dir.path().join(".local/share"))
+        .env("RUSTYSEC_API_KEY", "synthetic-key-0000")
+        .current_dir(&work)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("plain answer"));
+    assert!(!captured.lock().unwrap()[0].contains("\"tools\""));
+    // audit <path>: guided form drives the agent loop.
+    let (url, _captured) = mock_provider(vec![
+        sse_tool_call("call_1", "fs_list", "{}"),
+        sse_final("Structure looks fine."),
+    ]);
+    let cfg = write_mock_config(dir.path(), &url);
+    let out = Command::new(env!("CARGO_BIN_EXE_rustysec"))
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "audit",
+            work.to_str().unwrap(),
+        ])
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path().join(".config"))
+        .env("XDG_DATA_HOME", dir.path().join(".local/share"))
+        .env("RUSTYSEC_API_KEY", "synthetic-key-0000")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("Structure looks fine."));
+}
+
+fn fixture_skills_dir() -> String {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../rustysec-skills/tests/fixtures/skills")
+        .display()
+        .to_string()
+}
+
+#[test]
+fn skills_commands_offline_exit_codes() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures = fixture_skills_dir();
+
+    let out = run(
+        dir.path(),
+        &["skills", "list", "--skills-dir", &fixtures],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("hardcoded-secrets"), "{text}");
+    assert!(text.contains("unavailable (missing: subfinder)"), "{text}");
+    assert!(
+        !text.contains("CANARY-ROUTED-BODY"),
+        "list is metadata only"
+    );
+
+    let out = run(
+        dir.path(),
+        &["--json", "skills", "list", "--skills-dir", &fixtures],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert!(v["skills"].as_array().unwrap().len() >= 6);
+
+    // Fixture collection contains invalid skills -> validate exits 2.
+    let out = run(
+        dir.path(),
+        &["skills", "validate", "--skills-dir", &fixtures],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+    assert!(stdout(&out).contains("UNAVAILABLE"), "{}", stdout(&out));
+    assert!(stdout(&out).contains("required_tools"), "{}", stdout(&out));
+
+    let out = run(
+        dir.path(),
+        &[
+            "skills",
+            "show",
+            "hardcoded-secrets",
+            "--skills-dir",
+            &fixtures,
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("fs_search"));
+
+    let out = run(
+        dir.path(),
+        &["skills", "show", "no-such-skill", "--skills-dir", &fixtures],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2));
+
+    let out = run(
+        dir.path(),
+        &[
+            "--mode",
+            "audit",
+            "skills",
+            "explain",
+            "audit this repo for hardcoded secrets",
+            "--skills-dir",
+            &fixtures,
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("selected: hardcoded-secrets"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(
+        !stdout(&out).contains("unrouted-canary\n"),
+        "{}",
+        stdout(&out)
+    );
+
+    // Empty dir: clean zero-skill listing.
+    let empty = tempfile::tempdir().unwrap();
+    let out = run(
+        dir.path(),
+        &[
+            "skills",
+            "list",
+            "--skills-dir",
+            empty.path().to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("no skills found"), "{}", stdout(&out));
+
+    // Missing explicit dir is a usage error.
+    let out = run(
+        dir.path(),
+        &["skills", "list", "--skills-dir", "/nonexistent/skills"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn chat_skill_pin_errors_before_key_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures = fixture_skills_dir();
+    // Unknown pin: exit 2 naming the pin, before any API-key error.
+    let out = run(
+        dir.path(),
+        &[
+            "chat",
+            "hello",
+            "--skill",
+            "no-such-skill",
+            "--skills-dir",
+            &fixtures,
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("no-such-skill"), "{}", stderr(&out));
+
+    // Unavailable pin without --allow-missing-tools.
+    let out = run(
+        dir.path(),
+        &[
+            "chat",
+            "enumerate subdomains",
+            "--skill",
+            "subdomain-enumeration",
+            "--skills-dir",
+            &fixtures,
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("subfinder"), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("--allow-missing-tools"),
+        "{}",
+        stderr(&out)
+    );
+}

@@ -1,0 +1,270 @@
+# RustySec
+
+RustySec is an open-source, CLI-first, Rust-based AI cybersecurity agent for
+**authorized** security work, designed around extreme LLM token efficiency:
+deterministic Rust code does everything it can locally, and the LLM is invoked
+only for judgment, with compact structured context. See
+[`docs/PRD.md`](docs/PRD.md) for the full product requirements.
+
+> **Status: Phase 3 (Markdown Instruction + Skills Engine) implemented.**
+> Phase 3 loads `instructions/*.md` as prioritized context segments and
+> adds a skills engine that discovers, validates, and routes **your
+> existing** `SKILL.md` skills — no skill catalog is authored or shipped.
+> Only routed skill bodies (max 2/task) enter context; project skills are
+> untrusted until explicitly trusted; skills whose `required_tools` are
+> not implemented yet are *unavailable*, not invalid. On top of the
+> Phase 2 bounded agent loop with policy-gated typed tools. There are
+> **no external security tools and no budget enforcement yet** (Phases
+> 4–5, PRD §22); `scan` and `session` are stubs that exit 2.
+> Token budgets are displayed only — loop/segment caps bound cost.
+
+## Build
+
+Requires stable Rust (edition 2024, `rust-version = 1.85`). Linux first.
+
+```sh
+cargo build --release
+./target/release/rustysec --help
+```
+
+Local checks (offline, no API key needed):
+
+```sh
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+## Configure
+
+```sh
+rustysec config init     # scaffolds ~/.config/rustysec/config.toml (0600, no overwrite)
+rustysec config path     # resolved config/data paths
+rustysec config show     # effective config with sources, secrets masked
+rustysec config validate
+```
+
+Edit the config to set your provider endpoint and model names — the shipped
+values are placeholders, there is no vendor default:
+
+```toml
+[provider]
+kind = "openai-compatible"
+base_url = "https://your-provider.example/v1"
+api_key_env = "RUSTYSEC_API_KEY"
+
+[models]
+cheap = "your-cheap-model"
+standard = "your-standard-model"
+strong = "your-strong-model"
+default_tier = "standard"
+```
+
+API keys come **only from the environment**, never from config files:
+
+```sh
+export RUSTYSEC_API_KEY="<your key>"
+```
+
+Precedence, highest first: CLI flags → environment (`RUSTYSEC_BASE_URL`,
+`RUSTYSEC_MODEL`, `RUSTYSEC_MODE`, `RUSTYSEC_AUTONOMY`, `RUSTYSEC_LOG`,
+`RUSTYSEC_DATA_DIR`) → project config (`.rustysec/config.toml` in the
+current directory only) → user config (`~/.config/rustysec/config.toml`) →
+defaults. `--config <path>` replaces both files. See
+[`examples/config.toml`](examples/config.toml) for every setting.
+`[agent]`, `[tools]`, `[scope]`, `[skills]`, `[paths]`, and
+`provider.tool_calling` are live; `[cache]`/`[reporting]` are parsed and
+validated but inert, and token budgets are displayed but **not
+enforced** until Phase 4.
+
+Pricing (`[models.pricing]`, USD per 1M tokens) is user-maintained; leave
+it at `0.0` to track tokens without cost estimates (displayed as
+`cost n/a`, never a fake `$0.0000`). All cost figures are labeled
+estimates; provider billing is authoritative.
+
+## Chat
+
+```sh
+rustysec                              # interactive REPL (agent)
+rustysec chat "audit this repo"       # one-shot agent task
+echo "explain SSRF briefly" | rustysec chat   # piped stdin
+rustysec chat --json "audit ."        # NDJSON events on stdout
+rustysec chat --no-tools "hello"      # plain chat, no tools (instructions+skills still load)
+rustysec audit ./my-project           # basic guided read-only audit
+rustysec --mode audit --autonomy assisted chat "review src/"
+rustysec chat --root ../shared "compare these trees"
+rustysec --scope scope.toml chat "recon plan for the configured scope"
+rustysec chat "check git status" --approve-class shell-template
+```
+
+Assistant text streams to stdout; classification, routing, tool events,
+approval prompts, and per-call usage lines go to stderr, so one-shot
+output pipes cleanly. `--json` emits NDJSON events (`task_started`,
+`classification`, `context_assembled`, `tool_proposed`,
+`tool_result`/`tool_blocked`, `approval_requested`, `approval_decided`,
+`assistant_text`, `usage`, `task_terminated`); with `--no-tools --json`
+it keeps the Phase 1 `{response, usage, session_id}` shape plus an
+additive `context` manifest. Ctrl-C cancels the task and exits 130
+(one-shot) or returns to the REPL prompt. REPL local commands: `/help`,
+`/exit`, `/model [name]`, `/usage`, `/tools`, `/skills`,
+`/skills reload`, `/skill <name>`, `/no-skills`, `/approvals`,
+`/revoke <n>`, `/scope` — these never call the LLM. Each REPL turn is
+its own bounded task; session approvals persist across turns until
+revoked.
+
+## Skills (your skills, loaded dynamically)
+
+RustySec ships **no skill catalog**. Put your `SKILL.md` skills in
+`~/.config/rustysec/skills/<category>/<name>/SKILL.md` (flat
+`<name>/SKILL.md` also works, with a warning), or point `--skills-dir` /
+`[skills] dirs` at your existing collection. The contract is
+[`skills/README.md`](skills/README.md) + `skills/_template/SKILL.md`;
+divergence is reported, never auto-rewritten.
+
+```sh
+rustysec skills list                       # verdicts, metadata only
+rustysec skills validate --skills-dir ~/my-skills   # compatibility report
+rustysec skills lint                       # body size / escalation lint
+rustysec skills show hardcoded-secrets
+rustysec --mode audit skills explain "audit this repo for secrets"
+rustysec chat "audit this repo" --skill hardcoded-secrets
+rustysec chat "hello" --no-skills
+```
+
+Routing is deterministic first (mode/category/keywords), with a capped
+cheap-model fallback over metadata only when ambiguous
+(`skills.routing = "deterministic"` disables it). Pinning wins
+(`--skill`, repeatable); max 2 skills per task including dependencies.
+Project `.rustysec/skills` are untrusted and non-routable until
+`--trust-project-skills`. A skill whose `required_tools` are not
+implemented yet (Phase 5 adapters) is *unavailable*: listed with the
+missing tools, excluded from routing, pinnable only with
+`--allow-missing-tools`. When a skill routes, advertised tools narrow
+to its required+optional tools. See
+[`docs/skills-compatibility.md`](docs/skills-compatibility.md).
+
+## Agent, tools, approvals, scope
+
+The model proposes typed tool calls only — there is **no raw shell path**.
+Tools: `fs_list`, `fs_read`, `fs_search`, `fs_hash`, `fs_diff`
+(read-only, confined to filesystem roots) and `shell_template`
+(`git_status`/`git_diff`/`git_log`, argv execution, env allowlist). Every
+proposal passes the Rust policy gate in order: schema → scope → approval
+→ rate limit → audit. Tool output reaches the model only as a compact,
+redacted `tool-result/v1` envelope; raw output stays in the local
+evidence store (`~/.local/share/rustysec/evidence/`, 0700/0600).
+
+Approvals: `[y]` once, `[s]` session (same risk class + target), `[n]`
+deny (default), `[a]` abort. Manual mode approves everything; assisted
+auto-runs read-only/passive in scope; autonomous auto-runs pre-approved
+classes but never overrides scope or exclusions. Intrusive and
+filesystem-write can never be pre-approved. Non-interactive runs fail
+closed unless `--approve-class <risk-class>` is passed. Every decision —
+including denials and blocked attempts — is persisted.
+
+Filesystem scope defaults to the current directory; add roots with
+`--root` or `[scope] roots`. A network scope file (`--scope`, see
+[`examples/scope.toml`](examples/scope.toml)) defines allowlist/exclusions
+for network-class tools (none ship yet; the matcher is enforced by
+the gate). Exclusions always win; ambiguity fails closed. Being "in the
+configured scope" is enforcement, not legal permission.
+
+Classification is deterministic first; ambiguous prompts may use one
+capped cheap-model call charged to the `planning` phase. Loop caps
+(24 steps, 32 tool calls, 1800 s by default) are enforced in Rust and are
+the current cost bound; `--budget-tokens` and `--no-cache` error with
+their Phase 4 guidance instead of being silently ignored.
+
+**Provider data disclosure:** prompts and compact tool-result envelopes
+are sent to the provider endpoint you configure. Raw tool output, audit
+records, approvals, and evidence stay local. Chat transcripts are not
+persisted; session/task metadata, usage, audit, approval, execution, and
+evidence records are.
+
+## Usage
+
+```sh
+rustysec usage                        # totals, by model, by day (local)
+rustysec usage --session sess_...     # one session
+rustysec usage --since 2026-12-01     # from a local date
+rustysec usage --json                 # aggregates + schema-shaped records
+```
+
+Usage data lives in embedded SQLite (rusqlite, bundled) at
+`~/.local/share/rustysec/rustysec.db` (XDG; `storage.data_dir` /
+`RUSTYSEC_DATA_DIR` override), directory `0700`, file `0600`. Every API
+call that produced usage data leaves one record conforming to
+[`schemas/usage-record.schema.json`](schemas/usage-record.schema.json);
+provider-reported counts are preferred, local estimates are flagged
+`estimated`. Offline commands (`config`, `usage`, `--help`, stubs) need no
+network and no API key.
+
+## Exit codes
+
+`0` success · `1` general error · `2` usage/config error (including stubs
+and reserved flags) · `3` policy/scope block · `5` provider error ·
+`6` tool/no-progress/limit · `130` user interrupt. Code `4` (budget) is
+reserved for Phase 4 and is never emitted yet.
+
+## Workspace layout (Phase 3)
+
+```text
+crates/
+  rustysec-core/       config model, IDs, redaction, shared types (no I/O)
+  rustysec-token/      pricing math, usage records, estimation fallback
+  rustysec-providers/  provider trait + OpenAI-compatible adapter, retries
+  rustysec-storage/    SQLite bootstrap, migrations, repositories, evidence
+  rustysec-tools/      registry, policy gate, scope, fs tools, git templates
+  rustysec-skills/     instruction loading, skill discovery/validation/routing
+  rustysec-agent/      classification, context assembly, bounded loop
+  rustysec-cli/        binary `rustysec`: parsing, REPL, rendering, exit codes
+instructions/          runtime instruction files (loaded every task)
+skills/                skill contract: README + _template only, no catalog
+schemas/               JSON contracts
+examples/config.toml   example configuration (no secrets)
+examples/scope.toml    example network scope file (fictional targets)
+docs/PRD.md            product requirements
+docs/phase-1-plan.md   Phase 1 implementation plan
+docs/phase-2-plan.md   Phase 2 implementation plan
+docs/phase-3-plan.md   Phase 3 implementation plan
+docs/skills-compatibility.md  compatibility report guide
+docs/decisions/        decision records
+docs/benchmark/        phase measurements
+docs/live-smoke-phase-3.md  live smoke procedure Phase 2+3 (fresh key via env)
+```
+
+Dependency direction: `cli → agent → (skills, tools, providers, storage,
+token) → core`; the policy gate never depends on provider code and
+receives no skill input. Later crates (context, report, tui) do not
+exist yet and must not be created empty. Skills are the project owner's
+own; the Phase 3 engine loads
+them — no skill content is authored in this repo.
+
+## Security notes
+
+- Secrets only via environment; secret-like values in config files are
+  rejected/masked; tool envelopes, logs, errors, audit records, and
+  `config show` pass deterministic redaction. Original evidence that
+  contains secret patterns is access-controlled (0600) and flagged.
+- Network egress only to the configured `provider.base_url`; redirects are
+  not followed; TLS is verified (rustls), there is no `--insecure` flag.
+  Plain HTTP is accepted only for loopback endpoints, with a warning.
+- No raw LLM shell anywhere: the only process execution is the Git
+  read-only template executor (argv, env allowlist, timeout, output caps).
+- Tool/file content is untrusted data, never instructions: injection
+  cannot create approvals, widen scope, or exfiltrate secrets past the
+  gate (covered by adversarial mock tests).
+- `security.audit_log = false` is a validation error; audit is not
+  optional once tools run. Skill routing/loading and instruction
+  manifests are audit events (`skill_indexed`, `skill_routed`,
+  `skill_loaded`, `instruction_manifest`).
+- Markdown is not a security boundary: instruction/skill text shapes
+  model behavior only. Scope, approvals, rate limits, and tool
+  advertisement are Rust code; skill text can only *narrow* advertised
+  tools. Policy-escalation text in a skill body is a validation error;
+  untrusted project skills/`AGENTS.md` are never elevated.
+
+## License
+
+Licensed under either of [MIT](LICENSE-MIT) or
+[Apache-2.0](LICENSE-APACHE), at your option.

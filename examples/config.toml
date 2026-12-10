@@ -1,0 +1,220 @@
+# RustySec example configuration (PRD §20)
+#
+# Copy to ~/.config/rustysec/config.toml (user config) or scaffold with
+# `rustysec config init`. In the repository this file lives at
+# examples/config.toml.
+#
+# Precedence, highest first: CLI flags -> environment variables ->
+# project config (.rustysec/config.toml, opt-in) -> user config -> defaults.
+# `rustysec config show` prints the effective config with sources and
+# secrets masked; `rustysec config validate` reports unknown keys as
+# warnings and invalid values as errors.
+#
+# SECRETS: never put API keys in this file. Keys are read from the
+# environment (or OS secret store) via the variable named below.
+# Model names, base URL, and prices are placeholders — verify current
+# values against your provider's official documentation.
+
+# ---------------------------------------------------------------------------
+# LLM provider (PRD §15). MVP: one OpenAI-compatible provider behind the
+# abstraction. Anthropic/OpenRouter are post-MVP, Ollama is future; the
+# `kind` values are reserved so config does not change shape later.
+# Capability flags (streaming, tool calling, cached-token reporting,
+# prompt caching, JSON mode) are per provider/model and verified at
+# implementation time — never assumed identical across providers.
+# ---------------------------------------------------------------------------
+[provider]
+kind = "openai-compatible" # openai-compatible | anthropic | openrouter | ollama (future)
+base_url = "https://api.example.com/v1"
+api_key_env = "RUSTYSEC_API_KEY" # name of the env var holding the key; never the key itself
+connect_timeout_seconds = 10
+first_token_timeout_seconds = 60
+request_timeout_seconds = 300
+max_retries = 3 # transient errors only (429/5xx/network), backoff + jitter, Retry-After honored
+include_usage_in_stream = true # send stream_options.include_usage; disable if your endpoint rejects it
+tool_calling = true # Phase 2: advertise typed tool schemas; false = plain chat (same as --no-tools)
+
+# ---------------------------------------------------------------------------
+# Model tiers and routing (PRD §11.6). Rule-based in MVP: deterministic
+# work uses no model; cheap = classification fallback, summarization,
+# formatting; standard = default analysis/planning; strong = complex
+# multi-evidence reasoning. Escalation needs a stated trigger and is logged.
+# ---------------------------------------------------------------------------
+[models]
+cheap = "cheap-model-name"
+standard = "standard-model-name"
+strong = "strong-model-name"
+default_tier = "standard" # cheap | standard | strong
+
+# USD per 1M tokens, user-maintained. Cost figures are always labeled
+# estimates; provider billing is authoritative (PRD assumption A-8).
+# Leave at 0.0 to disable cost estimation (token counts still tracked).
+[models.pricing]
+cheap_input = 0.0
+cheap_output = 0.0
+standard_input = 0.0
+standard_output = 0.0
+strong_input = 0.0
+strong_output = 0.0
+# Multiplier applied to the input price for provider-reported cached input
+# tokens (e.g. 0.1 = cached input costs 10% of normal input). Only used
+# when the provider reports cached tokens; verify officially. 0.0 = treat
+# cached input as free in estimates.
+cached_input_multiplier = 0.0
+
+# ---------------------------------------------------------------------------
+# Agent behavior (PRD §10.4). Modes: learn | lab | bug-bounty | audit.
+# Autonomy: manual (approve every execution) | assisted (default;
+# read-only/passive in scope auto-run, active/intrusive/write/shell
+# approved) | autonomous (pre-approved classes in scope/budget auto-run;
+# never overrides scope, exclusions, or hard budgets).
+# Loop caps are enforced in Rust, not requested in prompts (TOK-LOOP-1).
+# ---------------------------------------------------------------------------
+[agent]
+mode = "learn"
+autonomy = "assisted"
+max_steps_per_task = 24
+max_tool_calls_per_task = 32
+max_retries_per_failure = 1 # model-assisted recovery attempts per failure class (TOK-LOOP-5)
+task_timeout_seconds = 1800
+
+# ---------------------------------------------------------------------------
+# Token budgets (display only in Phase 2; enforced in Phase 4. PRD §11.7,
+# FR-TOK-2). Soft threshold warns; hard threshold
+# stops LLM calls and summarizes state for resume. Classification calls are
+# charged to planning; compression calls to analysis.
+# ---------------------------------------------------------------------------
+[budgets]
+session_tokens = 200000
+task_tokens = 40000
+planning_tokens = 4000
+analysis_tokens = 20000
+validation_tokens = 8000
+reporting_tokens = 8000
+soft_warning_fraction = 0.8 # warn at 80% of any budget
+
+# ---------------------------------------------------------------------------
+# Context assembly (PRD §11.1-11.2, §16). Only relevant instruction
+# segments, 1-2 routed skills, working memory, and recent turns enter
+# context. Security/scope segments are never dropped for network-active
+# work to save tokens.
+# ---------------------------------------------------------------------------
+[context]
+max_skills_per_task = 2
+compression_trigger_fraction = 0.75 # compress when estimate exceeds this share of the limit
+recent_turns = 8 # verbatim recent turns kept alongside compressed state
+
+# Instruction and skill locations. Built-in paths are relative to the
+# installation/repo; user skills are distinguished from built-ins and are
+# never auto-installed from the network (FR-SKILL-5, SEC-12).
+[paths]
+instructions_dir = "instructions"
+skills_dir = "skills"
+# user_skills_dir = "~/.config/rustysec/skills" # default user skills location
+
+# ---------------------------------------------------------------------------
+# Skills engine (live in Phase 3. PRD §12). Discovers/validates/routes YOUR
+# existing SKILL.md skills; no catalog ships with RustySec. Discovery
+# precedence: --skills-dir flags -> dirs below -> user dir -> project
+# .rustysec/skills (untrusted until trust_project/--trust-project-skills)
+# -> bundled skills_dir. Missing required_tools = unavailable, not invalid.
+# ---------------------------------------------------------------------------
+[skills]
+enabled = true
+dirs = [] # extra skill roots, e.g. ["~/my-skills"]
+trust_project = false
+routing = "auto" # auto | deterministic (auto allows capped cheap-model fallback)
+reference_cap_tokens = 600
+
+# ---------------------------------------------------------------------------
+# Tool execution (live in Phase 2. PRD §14). Typed calls only; no raw LLM
+# shell exists. Phase 2 ships five read-only filesystem tools plus Git
+# read-only shell templates (git_status/git_diff/git_log).
+# Permissions below set the default approval behavior per risk class in
+# Assisted mode: auto | approval | deny. Manual mode approves everything;
+# Autonomous may auto-run pre-approved classes but intrusive/shell-template
+# still require approval unless explicitly pre-approved per session+target.
+# Scope and exclusions override every value here.
+# ---------------------------------------------------------------------------
+[tools]
+default_timeout_seconds = 120
+max_timeout_seconds = 900
+max_concurrency = 4
+rate_limit_per_target_per_minute = 60
+rate_limit_global_per_minute = 240
+max_output_capture_mb = 16 # raw capture cap per execution; truncation is disclosed in the envelope
+
+[tools.permissions]
+read-only = "auto"
+network-passive = "auto"
+network-active = "approval"
+intrusive = "approval"
+filesystem-write = "approval"
+shell-template = "approval"
+
+# ---------------------------------------------------------------------------
+# Scope (Phase 2, D2-6). Filesystem tools are confined to the current
+# directory plus these roots and any --root flags. The optional network
+# scope file (allowlist/exclusions, see examples/scope.toml) is selected by
+# --scope first, then scope_file here, then security.default_scope_path.
+# Being "in the configured scope" is enforcement, not legal permission.
+# ---------------------------------------------------------------------------
+[scope]
+roots = [] # additional filesystem roots, e.g. ["~/projects/my-app"]
+# scope_file = ".rustysec/scope.toml" # optional network scope file
+
+# ---------------------------------------------------------------------------
+# Cache (Phase 4; inert in Phase 2. PRD §11.5, FR-TOK-3). Hits are disclosed with age; scope change,
+# tool version change, skill/model version change, and evidence change
+# invalidate as applicable. Security-sensitive revalidation bypasses cache
+# by default; --no-cache bypasses per run.
+# ---------------------------------------------------------------------------
+[cache]
+enabled = true
+max_size_mb = 512
+passive_ttl_hours = 24 # passive recon/fingerprint results
+active_ttl_hours = 2 # active probe results
+analysis_ttl_hours = 168 # reusable analysis keyed by evidence hash + skill/model version
+
+# ---------------------------------------------------------------------------
+# Storage (PRD §17). SQLite + filesystem under XDG-style directories;
+# config under ~/.config/rustysec/, data under ~/.local/share/rustysec/.
+# Directories are created with restrictive permissions where supported.
+# ---------------------------------------------------------------------------
+[storage]
+# data_dir = "~/.local/share/rustysec" # default shown; uncomment to override
+evidence_retention_days = 90
+audit_retention_days = 365
+session_retention_days = 0 # 0 = keep until user deletes
+
+# ---------------------------------------------------------------------------
+# Security controls (PRD §18). These defaults are conservative. Note:
+# exclusions always win and ambiguity fails closed regardless of config;
+# redaction of secrets in logs/reports cannot be disabled by configuration.
+# Scope definitions are separate per-engagement files referenced by
+# --scope or session, not buried in global config (PRD §20).
+# ---------------------------------------------------------------------------
+[security]
+require_scope_for_network_active = true # Bug Bounty active work needs a scope file (SEC-2)
+redact_secrets = true # deterministic redaction before LLM/logs/reports (SEC-6)
+audit_log = true # tool executions, blocks, approvals, scope/budget changes, exports (SEC-8)
+# default_scope_path = ".rustysec/scope.toml" # optional engagement scope; --scope overrides
+
+# ---------------------------------------------------------------------------
+# Logging (NFR-OBS-1). Debug log and audit log are separate; both redact
+# secrets. Offline commands (skills, usage, config) work without network
+# or API key (AC-15).
+# ---------------------------------------------------------------------------
+[logging]
+level = "info" # error | warn | info | debug | trace
+format = "text" # text | json
+# file = "~/.local/share/rustysec/rustysec.log" # default: stderr only
+
+# ---------------------------------------------------------------------------
+# Reporting (PRD §22 Phase 8; MVP: simple Markdown export, FR-SEC-5).
+# Findings without evidence are exported only as explicitly unverified.
+# ---------------------------------------------------------------------------
+[reporting]
+format = "markdown"
+include_unverified = true # exported with explicit unverified marking
+warn_on_redaction_patterns = true # export warns if secret patterns remain (SEC-7)

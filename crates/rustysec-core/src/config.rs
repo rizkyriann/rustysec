@@ -1,0 +1,582 @@
+//! Configuration model mirroring examples/config.toml (PRD §20, plan §7).
+//! Loading/merging lives in the CLI crate; this is the typed model + validation.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub provider: Provider,
+    pub models: Models,
+    pub agent: Agent,
+    pub budgets: Budgets,
+    pub context: Context,
+    pub paths: Paths,
+    pub tools: Tools,
+    pub scope: Scope,
+    pub skills: Skills,
+    pub cache: Cache,
+    pub storage: Storage,
+    pub security: Security,
+    pub logging: Logging,
+    pub reporting: Reporting,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Provider {
+    pub kind: String,
+    pub base_url: String,
+    pub api_key_env: String,
+    pub connect_timeout_seconds: u64,
+    pub first_token_timeout_seconds: u64,
+    pub request_timeout_seconds: u64,
+    /// Retries after the first attempt (plan D-13).
+    pub max_retries: u32,
+    /// Send `stream_options.include_usage` when streaming. Disable for
+    /// OpenAI-compatible endpoints that reject it (plan §6.3).
+    pub include_usage_in_stream: bool,
+    /// Advertise tool schemas to the model (Phase 2, D2-13). False = plain chat.
+    pub tool_calling: bool,
+}
+impl Default for Provider {
+    fn default() -> Self {
+        Self {
+            kind: "openai-compatible".into(),
+            base_url: "https://api.example.com/v1".into(),
+            api_key_env: "RUSTYSEC_API_KEY".into(),
+            connect_timeout_seconds: 10,
+            first_token_timeout_seconds: 60,
+            request_timeout_seconds: 300,
+            max_retries: 3,
+            include_usage_in_stream: true,
+            tool_calling: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Models {
+    pub cheap: String,
+    pub standard: String,
+    pub strong: String,
+    pub default_tier: String,
+    pub pricing: Pricing,
+}
+impl Default for Models {
+    fn default() -> Self {
+        Self {
+            cheap: "cheap-model-name".into(),
+            standard: "standard-model-name".into(),
+            strong: "strong-model-name".into(),
+            default_tier: "standard".into(),
+            pricing: Pricing::default(),
+        }
+    }
+}
+impl Models {
+    pub fn model_for(&self, tier: crate::Tier) -> &str {
+        match tier {
+            crate::Tier::Cheap => &self.cheap,
+            crate::Tier::Standard => &self.standard,
+            crate::Tier::Strong => &self.strong,
+        }
+    }
+}
+
+/// USD per 1M tokens, user-maintained estimates (PRD A-8).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Pricing {
+    pub cheap_input: f64,
+    pub cheap_output: f64,
+    pub standard_input: f64,
+    pub standard_output: f64,
+    pub strong_input: f64,
+    pub strong_output: f64,
+    pub cached_input_multiplier: f64,
+}
+impl Pricing {
+    pub fn for_tier(&self, tier: crate::Tier) -> (f64, f64) {
+        match tier {
+            crate::Tier::Cheap => (self.cheap_input, self.cheap_output),
+            crate::Tier::Standard => (self.standard_input, self.standard_output),
+            crate::Tier::Strong => (self.strong_input, self.strong_output),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Agent {
+    pub mode: String,
+    pub autonomy: String,
+    pub max_steps_per_task: u64,
+    pub max_tool_calls_per_task: u64,
+    pub max_retries_per_failure: u64,
+    pub task_timeout_seconds: u64,
+}
+impl Default for Agent {
+    fn default() -> Self {
+        Self {
+            mode: "learn".into(),
+            autonomy: "assisted".into(),
+            max_steps_per_task: 24,
+            max_tool_calls_per_task: 32,
+            max_retries_per_failure: 1,
+            task_timeout_seconds: 1800,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Budgets {
+    pub session_tokens: u64,
+    pub task_tokens: u64,
+    pub planning_tokens: u64,
+    pub analysis_tokens: u64,
+    pub validation_tokens: u64,
+    pub reporting_tokens: u64,
+    pub soft_warning_fraction: f64,
+}
+impl Default for Budgets {
+    fn default() -> Self {
+        Self {
+            session_tokens: 200_000,
+            task_tokens: 40_000,
+            planning_tokens: 4_000,
+            analysis_tokens: 20_000,
+            validation_tokens: 8_000,
+            reporting_tokens: 8_000,
+            soft_warning_fraction: 0.8,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Context {
+    pub max_skills_per_task: u64,
+    pub compression_trigger_fraction: f64,
+    pub recent_turns: u64,
+}
+impl Default for Context {
+    fn default() -> Self {
+        Self {
+            max_skills_per_task: 2,
+            compression_trigger_fraction: 0.75,
+            recent_turns: 8,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Paths {
+    pub instructions_dir: String,
+    pub skills_dir: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_skills_dir: Option<String>,
+}
+impl Default for Paths {
+    fn default() -> Self {
+        Self {
+            instructions_dir: "instructions".into(),
+            skills_dir: "skills".into(),
+            user_skills_dir: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tools {
+    pub default_timeout_seconds: u64,
+    pub max_timeout_seconds: u64,
+    pub max_concurrency: u64,
+    pub rate_limit_per_target_per_minute: u64,
+    pub rate_limit_global_per_minute: u64,
+    pub max_output_capture_mb: u64,
+    pub permissions: BTreeMap<String, String>,
+}
+impl Default for Tools {
+    fn default() -> Self {
+        let mut permissions = BTreeMap::new();
+        for (k, v) in [
+            ("read-only", "auto"),
+            ("network-passive", "auto"),
+            ("network-active", "approval"),
+            ("intrusive", "approval"),
+            ("filesystem-write", "approval"),
+            ("shell-template", "approval"),
+        ] {
+            permissions.insert(k.to_string(), v.to_string());
+        }
+        Self {
+            default_timeout_seconds: 120,
+            max_timeout_seconds: 900,
+            max_concurrency: 4,
+            rate_limit_per_target_per_minute: 60,
+            rate_limit_global_per_minute: 240,
+            max_output_capture_mb: 16,
+            permissions,
+        }
+    }
+}
+
+/// Filesystem roots + optional scope file (Phase 2, D2-6). cwd is always a
+/// root at runtime; these are additional roots.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Scope {
+    pub roots: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_file: Option<String>,
+}
+
+/// Skills engine settings (Phase 3, D3-2/D3-3/D3-5/D3-9).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Skills {
+    pub enabled: bool,
+    /// Extra skill roots, precedence after --skills-dir flags.
+    pub dirs: Vec<String>,
+    /// Project .rustysec/skills trusted only when true (D3-3).
+    pub trust_project: bool,
+    /// auto | deterministic (D3-5)
+    pub routing: String,
+    pub reference_cap_tokens: u64,
+}
+impl Default for Skills {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            dirs: Vec::new(),
+            trust_project: false,
+            routing: "auto".into(),
+            reference_cap_tokens: 600,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Cache {
+    pub enabled: bool,
+    pub max_size_mb: u64,
+    pub passive_ttl_hours: u64,
+    pub active_ttl_hours: u64,
+    pub analysis_ttl_hours: u64,
+}
+impl Default for Cache {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_size_mb: 512,
+            passive_ttl_hours: 24,
+            active_ttl_hours: 2,
+            analysis_ttl_hours: 168,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Storage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_dir: Option<String>,
+    pub evidence_retention_days: u64,
+    pub audit_retention_days: u64,
+    pub session_retention_days: u64,
+}
+impl Default for Storage {
+    fn default() -> Self {
+        Self {
+            data_dir: None,
+            evidence_retention_days: 90,
+            audit_retention_days: 365,
+            session_retention_days: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Security {
+    pub require_scope_for_network_active: bool,
+    pub redact_secrets: bool,
+    pub audit_log: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_scope_path: Option<String>,
+}
+impl Default for Security {
+    fn default() -> Self {
+        Self {
+            require_scope_for_network_active: true,
+            redact_secrets: true,
+            audit_log: true,
+            default_scope_path: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Logging {
+    pub level: String,
+    pub format: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+}
+impl Default for Logging {
+    fn default() -> Self {
+        Self {
+            level: "info".into(),
+            format: "text".into(),
+            file: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Reporting {
+    pub format: String,
+    pub include_unverified: bool,
+    pub warn_on_redaction_patterns: bool,
+}
+impl Default for Reporting {
+    fn default() -> Self {
+        Self {
+            format: "markdown".into(),
+            include_unverified: true,
+            warn_on_redaction_patterns: true,
+        }
+    }
+}
+
+fn is_loopback(url: &str) -> bool {
+    let host = url
+        .split("://")
+        .nth(1)
+        .unwrap_or("")
+        .split(['/', ':', '?', '#'])
+        .next()
+        .unwrap_or("");
+    matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]")
+}
+
+impl Config {
+    /// Returns (errors, warnings). Errors are fatal (exit 2), warnings are not.
+    pub fn validate(&self) -> (Vec<String>, Vec<String>) {
+        let mut errors = Vec::new();
+        let mut warnings = Vec::new();
+        let p = &self.provider;
+        match p.kind.as_str() {
+            "openai-compatible" => {}
+            "anthropic" | "openrouter" | "ollama" => errors.push(format!(
+                "provider.kind = \"{}\" is reserved for a later phase; only \"openai-compatible\" is supported",
+                p.kind
+            )),
+            other => errors.push(format!(
+                "provider.kind = \"{other}\" is invalid (expected openai-compatible; anthropic/openrouter/ollama are reserved)"
+            )),
+        }
+        if p.base_url.starts_with("https://") {
+        } else if p.base_url.starts_with("http://") && is_loopback(&p.base_url) {
+            warnings.push(
+                "provider.base_url uses plain HTTP on loopback; acceptable for local development only"
+                    .into(),
+            );
+        } else {
+            errors.push(
+                "provider.base_url must be https:// (plain http:// allowed only for localhost/127.0.0.1)"
+                    .into(),
+            );
+        }
+        if p.api_key_env.trim().is_empty()
+            || !p
+                .api_key_env
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            errors.push("provider.api_key_env must be a valid environment variable name".into());
+        }
+        if p.connect_timeout_seconds == 0
+            || p.first_token_timeout_seconds == 0
+            || p.request_timeout_seconds == 0
+        {
+            errors.push("provider timeouts must be > 0 seconds".into());
+        }
+        if p.first_token_timeout_seconds > p.request_timeout_seconds {
+            errors.push(
+                "provider.first_token_timeout_seconds must be <= request_timeout_seconds".into(),
+            );
+        }
+        if self.models.default_tier.parse::<crate::Tier>().is_err() {
+            errors.push("models.default_tier must be cheap|standard|strong".into());
+        }
+        for (name, v) in [
+            ("cheap", &self.models.cheap),
+            ("standard", &self.models.standard),
+            ("strong", &self.models.strong),
+        ] {
+            if v.trim().is_empty() {
+                errors.push(format!("models.{name} must not be empty"));
+            }
+        }
+        let pr = &self.models.pricing;
+        for (name, v) in [
+            ("cheap_input", pr.cheap_input),
+            ("cheap_output", pr.cheap_output),
+            ("standard_input", pr.standard_input),
+            ("standard_output", pr.standard_output),
+            ("strong_input", pr.strong_input),
+            ("strong_output", pr.strong_output),
+        ] {
+            if v < 0.0 || !v.is_finite() {
+                errors.push(format!("models.pricing.{name} must be >= 0"));
+            }
+        }
+        if !(0.0..=1.0).contains(&pr.cached_input_multiplier) {
+            errors.push("models.pricing.cached_input_multiplier must be in 0.0..=1.0".into());
+        }
+        if self.agent.mode.parse::<crate::Mode>().is_err() {
+            errors.push("agent.mode must be learn|lab|bug-bounty|audit".into());
+        }
+        if self.agent.autonomy.parse::<crate::Autonomy>().is_err() {
+            errors.push("agent.autonomy must be manual|assisted|autonomous".into());
+        }
+        if self.budgets.session_tokens == 0 || self.budgets.task_tokens == 0 {
+            errors.push("budgets.session_tokens and budgets.task_tokens must be > 0".into());
+        }
+        if !(0.0..=1.0).contains(&self.budgets.soft_warning_fraction) {
+            errors.push("budgets.soft_warning_fraction must be in 0.0..=1.0".into());
+        }
+        if !(0.0..=1.0).contains(&self.context.compression_trigger_fraction) {
+            errors.push("context.compression_trigger_fraction must be in 0.0..=1.0".into());
+        }
+        for (k, v) in &self.tools.permissions {
+            if k.parse::<crate::RiskClass>().is_err() {
+                errors.push(format!(
+                    "tools.permissions.{k} is not a known risk class (read-only|network-passive|network-active|intrusive|filesystem-write|shell-template)"
+                ));
+            }
+            if !matches!(v.as_str(), "auto" | "approval" | "deny") {
+                errors.push(format!("tools.permissions.{k} must be auto|approval|deny"));
+            }
+        }
+        if !self.security.redact_secrets {
+            errors.push(
+                "security.redact_secrets = false is not allowed (redaction cannot be disabled)"
+                    .into(),
+            );
+        }
+
+        // Phase 2 loop caps (D2-12): live bounds, typo ceilings.
+        let a = &self.agent;
+        if a.max_steps_per_task == 0 || a.max_steps_per_task > 200 {
+            errors.push("agent.max_steps_per_task must be in 1..=200".into());
+        }
+        if a.max_tool_calls_per_task == 0 || a.max_tool_calls_per_task > 500 {
+            errors.push("agent.max_tool_calls_per_task must be in 1..=500".into());
+        }
+        if a.task_timeout_seconds == 0 {
+            errors.push("agent.task_timeout_seconds must be > 0".into());
+        }
+        if self.tools.default_timeout_seconds == 0 || self.tools.max_timeout_seconds == 0 {
+            errors.push("tools timeouts must be > 0 seconds".into());
+        }
+        if self.tools.default_timeout_seconds > self.tools.max_timeout_seconds {
+            errors
+                .push("tools.default_timeout_seconds must be <= tools.max_timeout_seconds".into());
+        }
+        if self.tools.max_output_capture_mb == 0 {
+            errors.push("tools.max_output_capture_mb must be > 0".into());
+        }
+        for root in &self.scope.roots {
+            if root.trim().is_empty() || root.contains('\0') {
+                errors.push("scope.roots entries must be non-empty paths".into());
+            }
+        }
+        if !self.security.audit_log {
+            errors.push(
+                "security.audit_log = false is not allowed in Phase 2 (audit cannot be disabled)"
+                    .into(),
+            );
+        }
+        if !matches!(self.skills.routing.as_str(), "auto" | "deterministic") {
+            errors.push("skills.routing must be auto|deterministic".into());
+        }
+        if self.skills.reference_cap_tokens == 0 || self.skills.reference_cap_tokens > 10000 {
+            errors.push("skills.reference_cap_tokens must be in 1..=10000".into());
+        }
+        if self.context.max_skills_per_task == 0 || self.context.max_skills_per_task > 8 {
+            errors.push("context.max_skills_per_task must be in 1..=8".into());
+        }
+        for d in &self.skills.dirs {
+            if d.trim().is_empty() || d.contains('\0') {
+                errors.push("skills.dirs entries must be non-empty paths".into());
+            }
+        }
+        if !matches!(
+            self.logging.level.as_str(),
+            "error" | "warn" | "info" | "debug" | "trace"
+        ) {
+            errors.push("logging.level must be error|warn|info|debug|trace".into());
+        }
+        if !matches!(self.logging.format.as_str(), "text" | "json") {
+            errors.push("logging.format must be text|json".into());
+        }
+        (errors, warnings)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_validate_clean() {
+        let (e, w) = Config::default().validate();
+        assert!(e.is_empty(), "{e:?}");
+        assert!(w.is_empty(), "{w:?}");
+    }
+
+    #[test]
+    fn validation_catches_problems() {
+        let mut c = Config::default();
+        c.provider.kind = "anthropic".into();
+        c.provider.base_url = "http://api.example.com/v1".into();
+        c.provider.first_token_timeout_seconds = 999;
+        c.security.redact_secrets = false;
+        c.models.pricing.cached_input_multiplier = 2.0;
+        let (e, _) = c.validate();
+        assert!(e.len() >= 5, "{e:?}");
+    }
+
+    #[test]
+    fn phase2_validation() {
+        let mut c = Config::default();
+        assert!(c.provider.tool_calling);
+        c.agent.max_steps_per_task = 0;
+        c.agent.max_tool_calls_per_task = 9999;
+        c.security.audit_log = false;
+        c.tools.permissions.insert("shell".into(), "auto".into());
+        c.scope.roots = vec!["".into()];
+        let (e, _) = c.validate();
+        assert!(e.len() >= 5, "{e:?}");
+    }
+
+    #[test]
+    fn loopback_http_warns_not_errors() {
+        let mut c = Config::default();
+        c.provider.base_url = "http://127.0.0.1:11434/v1".into();
+        let (e, w) = c.validate();
+        assert!(e.is_empty());
+        assert_eq!(w.len(), 1);
+    }
+}

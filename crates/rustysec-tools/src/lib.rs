@@ -1,0 +1,191 @@
+//! Typed tool registry, policy gate, scope validation, filesystem tools and
+//! allowlisted shell templates (PRD §14, Phase 2 plan §6–§8).
+//!
+//! Invariants: no raw LLM shell anywhere; every proposal passes the policy
+//! gate (schema → scope → approval → rate limit → audit) before execution;
+//! tool output is untrusted data and reaches the model only as a compact,
+//! redacted `tool-result/v1` envelope. This crate never imports provider
+//! code — proposals arrive as plain data.
+
+pub mod envelope;
+pub mod fs_tools;
+pub mod policy;
+pub mod ratelimit;
+pub mod registry;
+pub mod scope;
+pub mod shell;
+
+use rustysec_core::{Mode, RiskClass};
+use serde_json::Value;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+pub use envelope::{CompactToolResult, Counts, ErrorCode, Status};
+pub use policy::{
+    ApprovalDecision, ApprovalHandler, ApprovalRequest, AuditRecord, AuditSink, EvidenceSink,
+    GateConfig, GateOutcome, MemoryAuditSink, PolicyGate, SessionApproval,
+};
+pub use registry::Registry;
+pub use scope::{NetworkScope, ScopeVerdict};
+
+/// Static tool contract advertised to the model (FR-TOOL-1).
+#[derive(Debug, Clone)]
+pub struct ToolSpec {
+    pub name: &'static str,
+    /// ≤ 200 chars; this text costs tokens on every model call.
+    pub description: &'static str,
+    pub parameters: Value,
+    pub risk_class: RiskClass,
+    pub allowed_modes: &'static [Mode],
+    pub timeout_default: Duration,
+    pub timeout_max: Duration,
+    pub rate_limit_class: RateLimitClass,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateLimitClass {
+    Local,
+    PerTarget,
+}
+
+/// What the gate must scope-check for a prepared call.
+#[derive(Debug, Clone)]
+pub enum ScopeCheck {
+    /// Paths (as requested) that must resolve inside a filesystem root.
+    /// The gate resolves them and passes canonical paths to execution.
+    Filesystem(Vec<String>),
+    /// Network target that must match the scope file allowlist.
+    Network(String),
+    None,
+}
+
+/// Execution-time context handed to a prepared call after the gate passes.
+#[derive(Debug, Clone)]
+pub struct ToolContext {
+    pub roots: Vec<PathBuf>,
+    pub timeout: Duration,
+    pub capture_cap_bytes: usize,
+    pub cancel: Arc<AtomicBool>,
+}
+
+/// Raw outcome of executing a tool, before envelope/evidence finalization.
+#[derive(Debug, Clone)]
+pub struct ToolOutcome {
+    pub status: Status,
+    pub error_code: Option<ErrorCode>,
+    pub summary: String,
+    pub data: Value,
+    pub counts: Counts,
+    pub warnings: Vec<String>,
+    /// Raw output bytes for the evidence store (already capture-capped).
+    pub raw: Vec<u8>,
+    pub raw_truncated: bool,
+    pub contains_secret_patterns: bool,
+    pub exit_status: Option<i64>,
+}
+
+impl ToolOutcome {
+    pub fn ok(summary: impl Into<String>, data: Value, counts: Counts, raw: Vec<u8>) -> Self {
+        Self {
+            status: Status::Ok,
+            error_code: None,
+            summary: summary.into(),
+            data,
+            counts,
+            warnings: Vec::new(),
+            raw,
+            raw_truncated: false,
+            contains_secret_patterns: false,
+            exit_status: None,
+        }
+    }
+    pub fn error(code: ErrorCode, summary: impl Into<String>) -> Self {
+        Self {
+            status: Status::Error,
+            error_code: Some(code),
+            summary: summary.into(),
+            data: serde_json::json!({}),
+            counts: Counts::default(),
+            warnings: Vec::new(),
+            raw: Vec::new(),
+            raw_truncated: false,
+            contains_secret_patterns: false,
+            exit_status: None,
+        }
+    }
+}
+
+/// A validated proposal ready for scope/approval checks and execution.
+/// The execution closure is crate-internal plumbing: the only way to run it
+/// is through [`PolicyGate::process`].
+/// Execution closure for a prepared call (runs only after the gate).
+pub type ExecuteFn = Box<dyn FnOnce(&ToolContext, &[PathBuf]) -> ToolOutcome + Send>;
+
+pub struct PreparedCall {
+    pub tool: String,
+    pub risk_class: RiskClass,
+    pub target: Option<String>,
+    /// Canonical JSON of validated arguments (dedup key material).
+    pub canonical_args: String,
+    /// Arguments with secrets redacted, for audit storage.
+    pub args_redacted: Value,
+    pub scope_check: ScopeCheck,
+    pub execute: ExecuteFn,
+}
+
+/// Typed validation failure (schema stage of the gate).
+#[derive(Debug, Clone)]
+pub struct ToolError {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl ToolError {
+    pub fn validation(message: impl Into<String>) -> Self {
+        Self {
+            code: ErrorCode::Validation,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ToolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+impl std::error::Error for ToolError {}
+
+/// One registered tool. `prepare` performs typed argument validation only;
+/// it must not touch the filesystem/network/processes.
+pub trait Tool: Send + Sync {
+    fn spec(&self) -> ToolSpec;
+    fn prepare(&self, args: &Value) -> Result<PreparedCall, ToolError>;
+}
+
+/// SHA-256 hex digest (fs_hash, evidence, scope hashing).
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// True when text appears to contain secret patterns (redaction would change
+/// it, or a known secret assignment shape is present).
+pub fn contains_secret_patterns(text: &str) -> bool {
+    rustysec_core::redact::redact(text) != text
+}
+
+/// Redact + cap a summary to the envelope's 500-char contract.
+pub fn compact_summary(text: &str) -> String {
+    let redacted = rustysec_core::redact::redact(text);
+    let one_line: String = redacted
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    rustysec_core::redact::truncate(one_line.trim(), 500)
+        .trim_end_matches("…[truncated]")
+        .to_string()
+}

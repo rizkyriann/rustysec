@@ -1,0 +1,15 @@
+[package]
+name = "rustysec-token"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Phase 1 token/cost accounting slice for RustySec"
+
+[dependencies]
+rustysec-core = { path = "../rustysec-core" }
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

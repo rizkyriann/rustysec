@@ -1,0 +1,31 @@
+[package]
+name = "rustysec-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "RustySec command-line interface"
+
+[[bin]]
+name = "rustysec"
+path = "src/main.rs"
+
+[dependencies]
+rustysec-core = { path = "../rustysec-core" }
+rustysec-token = { path = "../rustysec-token" }
+rustysec-providers = { path = "../rustysec-providers" }
+rustysec-storage = { path = "../rustysec-storage" }
+rustysec-tools = { path = "../rustysec-tools" }
+rustysec-skills = { path = "../rustysec-skills" }
+rustysec-agent = { path = "../rustysec-agent" }
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
