@@ -326,6 +326,13 @@ pub fn confirm(yes: bool, what: &str) -> CliResult<()> {
     ))
 }
 
+thread_local! {
+    /// Phase 9: TUI actions suppress stderr notices (footer shows
+    /// the returned notice instead; terminal must not be corrupted).
+    pub(crate) static WRITE_OUT_QUIET: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 fn write_out(out: Option<&Path>, text: &str, what: &str) -> CliResult<()> {
     match out {
         Some(path) => {
@@ -336,7 +343,9 @@ fn write_out(out: Option<&Path>, text: &str, what: &str) -> CliResult<()> {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
             }
-            eprintln!("rustysec: {what} written to {} (0600)", path.display());
+            if !WRITE_OUT_QUIET.with(|q| q.get()) {
+                eprintln!("rustysec: {what} written to {} (0600)", path.display());
+            }
             Ok(())
         }
         None => {
@@ -355,6 +364,174 @@ fn audit(store: &Store, session_id: Option<&str>, event_type: &str, detail: serd
         detail_redacted_json: detail.to_string(),
         created_at: rustysec_core::now_rfc3339(),
     });
+}
+
+// ------------------------------------------------- shared action helpers
+// Phase 9 TUI actions call these exact helpers (parity §6.3); the
+// CLI arms print the returned notice, the TUI shows it in the
+// footer. Audit events are identical either way.
+
+pub(crate) fn session_rename(store: &Store, id: &str, title: &str) -> CliResult<String> {
+    if title.trim().is_empty() {
+        return Err(CliError::new(2, "session rename requires a title"));
+    }
+    let session = store.rename_session(id, Some(title)).map_err(storage_err)?;
+    audit(
+        store,
+        Some(&session.id),
+        "session_renamed",
+        serde_json::json!({"session_id": session.id}),
+    );
+    Ok(format!(
+        "session {} renamed to {:?}",
+        session.id,
+        session.title.as_deref().unwrap_or("")
+    ))
+}
+
+pub(crate) fn session_archive(store: &Store, id: &str, archived: bool) -> CliResult<String> {
+    let session = store
+        .set_session_archived(id, archived)
+        .map_err(storage_err)?;
+    audit(
+        store,
+        Some(&session.id),
+        if archived {
+            "session_archived"
+        } else {
+            "session_unarchived"
+        },
+        serde_json::json!({"session_id": session.id}),
+    );
+    Ok(if archived {
+        format!("session {} archived (resume reactivates it)", session.id)
+    } else {
+        format!("session {} unarchived", session.id)
+    })
+}
+
+/// Delete after operator confirmation (CLI `--yes`/prompt, TUI
+/// confirm modal). Returns (notice, report) for CLI --json parity.
+pub(crate) fn session_delete(
+    store: &Store,
+    id: &str,
+    with_findings: bool,
+) -> CliResult<(String, rustysec_storage::DeleteReport)> {
+    let session = store.get_session(id).map_err(storage_err)?;
+    let report = store
+        .delete_session(&session.id, with_findings)
+        .map_err(storage_err)?;
+    let notice = format!(
+        "deleted session {}: tasks={} usage={} tools={} approvals={} evidence_rows={} evidence_files={} findings_kept={} findings_deleted={} memory_provenance_nulled={} (audit deletion record survives)",
+        report.session_id,
+        report.tasks,
+        report.usage_records,
+        report.tool_executions,
+        report.approvals,
+        report.evidence_rows,
+        report.evidence_files_removed,
+        report.findings_kept,
+        report.findings_deleted,
+        report.memory_provenance_nulled
+    );
+    Ok((notice, report))
+}
+
+pub(crate) fn session_export(
+    store: &Store,
+    id: &str,
+    out: &Path,
+    with_evidence: bool,
+) -> CliResult<String> {
+    let bundle = export_bundle(store, id, with_evidence)?;
+    audit(
+        store,
+        bundle["session"]["id"].as_str(),
+        "session_exported",
+        serde_json::json!({
+            "session_id": bundle["session"]["id"],
+            "with_evidence": with_evidence,
+            "findings": bundle["findings"].as_array().map(|a| a.len()),
+        }),
+    );
+    let text = serde_json::to_string_pretty(&bundle).unwrap();
+    let secret_warning = rustysec_storage::contains_secret_pattern(&text);
+    write_out(Some(out), &text, "session bundle")?;
+    Ok(format!(
+        "session bundle written to {} (0600; contains target data, redacted not encrypted{})",
+        out.display(),
+        if secret_warning {
+            "; WARNING: still matches a secret pattern after redaction — review before sharing (SEC-7)"
+        } else {
+            ""
+        }
+    ))
+}
+
+pub(crate) fn finding_status(
+    store: &Store,
+    id: &str,
+    status: &str,
+    evidence: Option<&str>,
+    notes: Option<&str>,
+) -> CliResult<String> {
+    // Storage enforces transition/evidence/notes rules; surfaced as-is.
+    let row = store
+        .set_finding_status(id, status, evidence, notes, false, None)
+        .map_err(storage_err)?;
+    Ok(format!(
+        "finding {} status={} evidence_ids={}",
+        row.id,
+        row.status,
+        row.evidence_ids.join(",")
+    ))
+}
+
+#[cfg(feature = "tui")]
+pub(crate) fn findings_export(store: &Store, format: &str, out: &Path) -> CliResult<String> {
+    let filter = findings_filter(store, &None, &None, &None, &None, &None, &None)?;
+    let findings = store.list_findings(&filter).map_err(storage_err)?;
+    let text = match format {
+        "json" => {
+            let mut provenance = serde_json::Map::new();
+            for f in &findings {
+                provenance.insert(f.id.clone(), finding_provenance(f));
+            }
+            serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": "finding-export/v1",
+                "exported_at": rustysec_core::now_rfc3339(),
+                "contains_target_data": true,
+                "findings": findings.iter().map(sanitize_finding).collect::<Vec<_>>(),
+                "provenance": provenance,
+            }))
+            .unwrap()
+        }
+        "md" | "markdown" => render_findings_markdown(&findings),
+        other => {
+            return Err(CliError::new(
+                2,
+                format!("unknown findings export format '{other}' (json|md)"),
+            ));
+        }
+    };
+    let secret_warning = rustysec_storage::contains_secret_pattern(&text);
+    audit(
+        store,
+        None,
+        "findings_exported",
+        serde_json::json!({"format": format, "count": findings.len()}),
+    );
+    write_out(Some(out), &text, "findings export")?;
+    Ok(format!(
+        "findings export ({} finding(s)) written to {} (0600{})",
+        findings.len(),
+        out.display(),
+        if secret_warning {
+            "; WARNING: still matches a secret pattern after redaction — review before sharing (SEC-7)"
+        } else {
+            ""
+        }
+    ))
 }
 
 fn resolve_project(store: &Store, project: &Option<String>) -> CliResult<Option<String>> {
@@ -661,36 +838,12 @@ pub fn session_command(cli: &Cli, action: &SessionAction) -> CliResult<u8> {
         }
         SessionAction::Rename { id, title } => {
             let (_loaded, store) = open_store(cli)?;
-            let title = title.join(" ");
-            if title.trim().is_empty() {
-                return Err(CliError::new(2, "session rename requires a title"));
-            }
-            let session = store
-                .rename_session(id, Some(&title))
-                .map_err(storage_err)?;
-            audit(
-                &store,
-                Some(&session.id),
-                "session_renamed",
-                serde_json::json!({"session_id": session.id}),
-            );
-            println!(
-                "session {} renamed to {:?}",
-                session.id,
-                session.title.as_deref().unwrap_or("")
-            );
+            println!("{}", session_rename(&store, id, &title.join(" "))?);
             Ok(0)
         }
         SessionAction::Archive { id } => {
             let (_loaded, store) = open_store(cli)?;
-            let session = store.set_session_archived(id, true).map_err(storage_err)?;
-            audit(
-                &store,
-                Some(&session.id),
-                "session_archived",
-                serde_json::json!({"session_id": session.id}),
-            );
-            println!("session {} archived (resume reactivates it)", session.id);
+            println!("{}", session_archive(&store, id, true)?);
             Ok(0)
         }
         SessionAction::Delete {
@@ -713,9 +866,7 @@ pub fn session_command(cli: &Cli, action: &SessionAction) -> CliResult<u8> {
                     }
                 ),
             )?;
-            let report = store
-                .delete_session(&session.id, *with_findings)
-                .map_err(storage_err)?;
+            let (notice, report) = session_delete(&store, &session.id, *with_findings)?;
             if cli.json {
                 println!(
                     "{}",
@@ -726,19 +877,7 @@ pub fn session_command(cli: &Cli, action: &SessionAction) -> CliResult<u8> {
                     .unwrap()
                 );
             } else {
-                println!(
-                    "deleted session {}: tasks={} usage={} tools={} approvals={} evidence_rows={} evidence_files={} findings_kept={} findings_deleted={} memory_provenance_nulled={} (audit deletion record survives)",
-                    report.session_id,
-                    report.tasks,
-                    report.usage_records,
-                    report.tool_executions,
-                    report.approvals,
-                    report.evidence_rows,
-                    report.evidence_files_removed,
-                    report.findings_kept,
-                    report.findings_deleted,
-                    report.memory_provenance_nulled
-                );
+                println!("{notice}");
             }
             Ok(0)
         }
@@ -748,17 +887,6 @@ pub fn session_command(cli: &Cli, action: &SessionAction) -> CliResult<u8> {
             with_evidence,
         } => {
             let (_loaded, store) = open_store(cli)?;
-            let bundle = export_bundle(&store, id, *with_evidence)?;
-            audit(
-                &store,
-                bundle["session"]["id"].as_str(),
-                "session_exported",
-                serde_json::json!({
-                    "session_id": bundle["session"]["id"],
-                    "with_evidence": with_evidence,
-                    "findings": bundle["findings"].as_array().map(|a| a.len()),
-                }),
-            );
             eprintln!(
                 "rustysec: warning: session bundle contains target data (prompts/summaries/findings{}); it is redacted but not encrypted — handle as sensitive.",
                 if *with_evidence {
@@ -767,13 +895,31 @@ pub fn session_command(cli: &Cli, action: &SessionAction) -> CliResult<u8> {
                     ""
                 }
             );
-            let text = serde_json::to_string_pretty(&bundle).unwrap();
-            if rustysec_storage::contains_secret_pattern(&text) {
-                eprintln!(
-                    "rustysec: warning: export still matches a secret pattern after redaction; review before sharing (SEC-7)."
-                );
+            match out {
+                Some(path) => {
+                    eprintln!("{}", session_export(&store, id, path, *with_evidence)?);
+                }
+                None => {
+                    let bundle = export_bundle(&store, id, *with_evidence)?;
+                    audit(
+                        &store,
+                        bundle["session"]["id"].as_str(),
+                        "session_exported",
+                        serde_json::json!({
+                            "session_id": bundle["session"]["id"],
+                            "with_evidence": with_evidence,
+                            "findings": bundle["findings"].as_array().map(|a| a.len()),
+                        }),
+                    );
+                    let text = serde_json::to_string_pretty(&bundle).unwrap();
+                    if rustysec_storage::contains_secret_pattern(&text) {
+                        eprintln!(
+                            "rustysec: warning: export still matches a secret pattern after redaction; review before sharing (SEC-7)."
+                        );
+                    }
+                    write_out(None, &text, "session bundle")?;
+                }
             }
-            write_out(out.as_deref(), &text, "session bundle")?;
             Ok(0)
         }
         SessionAction::Import { file } => {
@@ -1222,22 +1368,29 @@ pub fn findings_command(cli: &Cli, action: &FindingsAction) -> CliResult<u8> {
             force,
             reason,
         } => {
-            let row = store
-                .set_finding_status(
-                    id,
-                    status,
-                    evidence.as_deref(),
-                    notes.as_deref(),
-                    *force,
-                    reason.as_deref(),
-                )
-                .map_err(storage_err)?;
-            println!(
-                "finding {} status={} evidence_ids={}",
-                row.id,
-                row.status,
-                row.evidence_ids.join(",")
-            );
+            if *force {
+                let row = store
+                    .set_finding_status(
+                        id,
+                        status,
+                        evidence.as_deref(),
+                        notes.as_deref(),
+                        *force,
+                        reason.as_deref(),
+                    )
+                    .map_err(storage_err)?;
+                println!(
+                    "finding {} status={} evidence_ids={}",
+                    row.id,
+                    row.status,
+                    row.evidence_ids.join(",")
+                );
+            } else {
+                println!(
+                    "{}",
+                    finding_status(&store, id, status, evidence.as_deref(), notes.as_deref())?
+                );
+            }
             Ok(0)
         }
         FindingsAction::Merge { survivor, other } => {

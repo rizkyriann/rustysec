@@ -3,7 +3,7 @@
 //! reaches a cell (§8.3). Severity/status always render as text
 //! labels, never color alone (D9-8).
 
-use crate::app::{App, ApprovalChoice, Screen, tab_label};
+use crate::app::{App, ApprovalChoice, FINDING_STATUSES, FormKind, Screen, tab_label};
 use crate::sanitize::{sanitize_line, sanitize_text};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -42,6 +42,12 @@ pub fn draw(frame: &mut Frame, app: &App) {
     if app.help_open {
         draw_help(frame, app, area);
     }
+    if app.form.is_some() {
+        draw_form(frame, app, area);
+    }
+    if app.confirm.is_some() {
+        draw_confirm(frame, app, area);
+    }
     if app.current_approval().is_some() {
         draw_approval(frame, app, area);
     }
@@ -79,10 +85,27 @@ fn footer_text(app: &App) -> String {
     if let Some(msg) = &app.status_msg {
         return format!(" {msg}");
     }
+    if app.agent_running {
+        return format!(
+            " task running{} · Esc/Ctrl-C cancel · task {}/{} session {}/{} tokens",
+            if app.cancel_requested {
+                " (cancelling…)"
+            } else {
+                ""
+            },
+            app.agent_task_used,
+            app.header.budget_task,
+            app.agent_session_used,
+            app.header.budget_session
+        );
+    }
+    if app.form.is_some() {
+        return " form: Enter apply · Esc cancel · Tab cycle/toggles".to_string();
+    }
     if app.input_active() {
         return match app.screen {
             Screen::Agent => {
-                " Enter send (part 1 placeholder) · Esc navigation · Tab switch screen · Ctrl-C quit"
+                " Enter send · Esc navigation (s scan form, a audit form) · Tab switch screen · Ctrl-C quit"
                     .to_string()
             }
             Screen::Scope => " Enter test target · Esc back · Ctrl-C quit".to_string(),
@@ -101,8 +124,15 @@ fn footer_text(app: &App) -> String {
     } else {
         format!(" · filter: {}", sanitize_line(&app.filter))
     };
+    let actions = match app.screen {
+        Screen::Sessions => " · R resume e rename A archive D delete x export",
+        Screen::Findings => " · s status x export",
+        Screen::Report => " · t type f format x export",
+        Screen::Agent => " · i prompt s scan a audit",
+        _ => "",
+    };
     format!(
-        " 1-7/Tab screens · j/k move · / filter · r refresh · ? help · q quit · task budget remaining {remaining}{filter_note}"
+        " 1-7/Tab screens · j/k move · / filter · r refresh · ? help · q quit{actions} · task budget remaining {remaining}{filter_note}"
     )
 }
 
@@ -338,7 +368,11 @@ fn draw_agent(frame: &mut Frame, app: &App, area: Rect) {
         frame,
         app,
         chunks[0],
-        "Agent (part 1 placeholder — live wiring part 2)",
+        if app.agent_running {
+            "Agent (running — Esc/Ctrl-C cancels)"
+        } else {
+            "Agent"
+        },
         lines,
         app.scroll[Screen::Agent.index()],
     );
@@ -360,17 +394,26 @@ fn draw_agent(frame: &mut Frame, app: &App, area: Rect) {
             frame.set_cursor_position((x, y));
         }
     }
+    // Live gauges once a task has run; dashboard latest otherwise.
+    let (task_used, session_used) = if app.agent_task_used > 0 || app.agent_running {
+        (app.agent_task_used, app.agent_session_used)
+    } else {
+        (
+            app.dashboard.latest_task_used,
+            app.dashboard.latest_session_used,
+        )
+    };
     frame.render_widget(
         Paragraph::new(format!(
-            " budget task {} · session {} · scrollback {}/{} lines",
-            gauge(app.dashboard.latest_task_used, app.header.budget_task, 16),
-            gauge(
-                app.dashboard.latest_session_used,
-                app.header.budget_session,
-                16
-            ),
+            " budget task {} · session {} · scrollback {}/{} lines{}",
+            gauge(task_used, app.header.budget_task, 16),
+            gauge(session_used, app.header.budget_session, 16),
             app.scrollback.len(),
-            app.scrollback_cap
+            app.scrollback_cap,
+            app.classification_line
+                .as_ref()
+                .map(|c| format!(" · {c}"))
+                .unwrap_or_default()
         ))
         .style(app.theme.dim),
         chunks[2],
@@ -484,7 +527,7 @@ fn draw_sessions(frame: &mut Frame, app: &App, area: Rect) {
         }
         lines.push(Line::from(""));
         lines.push(Line::from(
-            "Actions (resume/rename/archive/delete/export) land in part 2; CLI: session …",
+            "R resume · e rename · A archive · D delete (confirm) · x export bundle; CLI: session …",
         ));
         draw_lines(frame, app, detail, "Session detail — Esc back", lines, 0);
     }
@@ -599,7 +642,7 @@ fn draw_findings(frame: &mut Frame, app: &App, area: Rect) {
         }
         lines.push(Line::from(""));
         lines.push(Line::from(
-            "Status/export actions land in part 2; CLI: findings status/export",
+            "s status change (storage rules enforced) · x export json; CLI: findings status/export",
         ));
         draw_lines(frame, app, detail, "Finding detail — Esc back", lines, 0);
     }
@@ -755,7 +798,7 @@ fn draw_scope(frame: &mut Frame, app: &App, area: Rect) {
 fn draw_report(frame: &mut Frame, app: &App, area: Rect) {
     let r = &app.report;
     let mut lines: Vec<Line> = vec![Line::from(format!(
-        "type={} format={} size={} bytes findings={}{} (t type, f format, r refresh)",
+        "type={} format={} size={} bytes findings={}{} (t type, f format, x export, r refresh)",
         sanitize_line(&r.report_type),
         sanitize_line(&r.format),
         r.size_bytes,
@@ -789,7 +832,7 @@ fn draw_report(frame: &mut Frame, app: &App, area: Rect) {
         )));
     }
     lines.push(Line::from(
-        "preview (export via Phase 8 path lands in part 2; CLI: report):",
+        "preview (x export via Phase 8 path: atomic 0600 + audit + redaction gate; CLI: report):",
     ));
     lines.push(Line::from(""));
     // Cap preview lines in memory/render; size above is exact.
@@ -837,16 +880,20 @@ fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
         Line::from("Enter                   detail / focus input"),
         Line::from("Esc                     back one level"),
         Line::from("r                       refresh current screen (no polling)"),
-        Line::from("t / f                   report type / format (Report screen)"),
+        Line::from("t / f / x               report type / format / export (Report)"),
+        Line::from("Agent: Enter send · Esc nav · s guided scan · a guided audit"),
+        Line::from("Sessions: R resume e rename A archive D delete x export"),
+        Line::from("Findings: s status (Tab cycle) x export json"),
+        Line::from("Esc/Ctrl-C              cancel running task; again to exit"),
         Line::from(format!("{q}                       quit (idle)")),
-        Line::from("Ctrl-C                  quit (idle); deny in approval modal"),
+        Line::from("Ctrl-C                  quit (idle); cancel task; deny in modal"),
         Line::from(""),
         Line::from("Approval modal (fixed keys, not rebindable):"),
-        Line::from("  y once · s session (only if offered) · n/Esc deny · a abort"),
+        Line::from("  y once · s session (only if offered) · n/Esc deny · a abort · v full args"),
         Line::from("  Enter/Space never approve; paste and mouse cannot approve;"),
         Line::from("  keys arm 300 ms after the modal opens; focus starts on Deny."),
         Line::from(""),
-        Line::from("Browsing spends zero tokens. Agent live wiring + actions: part 2."),
+        Line::from("Browsing spends zero tokens; provider built only on submit."),
         Line::from("CLI parity: usage / chat / session / findings / tools doctor / report."),
         Line::from(""),
         Line::from("Esc or ? closes help."),
@@ -916,19 +963,35 @@ fn draw_approval(frame: &mut Frame, app: &App, area: Rect) {
         )),
         Line::from("args (redacted):"),
     ];
-    // Show as many arg lines as fit; truncation is disclosed, never silent.
+    // Show as many arg lines as fit; truncation is disclosed, never
+    // silent. `v` opens the full scrollable view (§7.2).
     let budget = (rect.height as usize).saturating_sub(16).max(1);
-    for line in arg_lines.iter().take(budget) {
-        lines.push(Line::from(format!("  {}", sanitize_line(line))));
-    }
-    if arg_lines.len() > budget {
+    if prompt.args_full_view {
+        let start = prompt.args_scroll.min(arg_lines.len().saturating_sub(1));
+        for line in arg_lines.iter().skip(start).take(budget) {
+            lines.push(Line::from(format!("  {}", sanitize_line(line))));
+        }
         lines.push(Line::from(Span::styled(
             format!(
-                "  … {} more arg lines not shown; deny and inspect via CLI if unsure",
-                arg_lines.len() - budget
+                "  full args {}/{} lines (j/k scroll, v back)",
+                (start + budget).min(arg_lines.len()),
+                arg_lines.len()
             ),
-            app.theme.warn,
+            app.theme.dim,
         )));
+    } else {
+        for line in arg_lines.iter().take(budget) {
+            lines.push(Line::from(format!("  {}", sanitize_line(line))));
+        }
+        if arg_lines.len() > budget {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  … {} more arg lines not shown; press v for full args before deciding",
+                    arg_lines.len() - budget
+                ),
+                app.theme.warn,
+            )));
+        }
     }
     lines.push(Line::from(""));
     let choice = |label: &str, c: ApprovalChoice, offered: bool| -> Span<'static> {
@@ -952,7 +1015,7 @@ fn draw_approval(frame: &mut Frame, app: &App, area: Rect) {
         choice("a abort", ApprovalChoice::Abort, true),
     ]));
     lines.push(Line::from(
-        "Enter/Space never approve · paste/mouse cannot approve · keys arm 300 ms after open",
+        "Enter/Space never approve · paste/mouse cannot approve · keys arm 300 ms after open · v full args",
     ));
     let queued = app.approval_queue_count();
     if queued > 0 {
@@ -971,6 +1034,89 @@ fn draw_approval(frame: &mut Frame, app: &App, area: Rect) {
         .title(Span::styled(title, app.theme.warn));
     frame.render_widget(Clear, rect);
     frame.render_widget(Paragraph::new(lines).block(modal_block), rect);
+}
+
+fn draw_form(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(form) = &app.form else { return };
+    let rect = centered(area, 84, 44);
+    let mut lines = vec![
+        Line::from(Span::styled(sanitize_line(&form.label), app.theme.title)),
+        Line::from(""),
+    ];
+    if matches!(form.kind, FormKind::FindingStatus { .. }) {
+        lines.push(Line::from(format!(
+            "status: {} (Tab cycles: {})",
+            FINDING_STATUSES[form.status_idx % FINDING_STATUSES.len()],
+            FINDING_STATUSES.join(" | ")
+        )));
+    }
+    lines.push(Line::from(format!(
+        "> {}{}",
+        sanitize_line(&form.input),
+        if form.tools_focus { "" } else { "_" }
+    )));
+    if !form.tools.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(if form.tools_focus {
+            "tools (j/k move, Space toggle, Tab back to input):"
+        } else {
+            "tools (Tab to toggle):"
+        }));
+        for (i, (name, on)) in form.tools.iter().enumerate() {
+            lines.push(Line::from(format!(
+                "{} [{}] {}",
+                if form.tools_focus && i == form.tool_idx {
+                    ">"
+                } else {
+                    " "
+                },
+                if *on { "x" } else { " " },
+                sanitize_line(name)
+            )));
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        sanitize_line(&form.hint),
+        app.theme.dim,
+    )));
+    frame.render_widget(Clear, rect);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block(app, "Form"))
+            .wrap(Wrap { trim: false }),
+        rect,
+    );
+}
+
+fn draw_confirm(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(confirm) = &app.confirm else { return };
+    let rect = centered(area, 84, 40);
+    let lines = vec![
+        Line::from(Span::styled(
+            format!("{} — default is KEEP (deny)", sanitize_line(&confirm.title)),
+            app.theme.warn,
+        )),
+        Line::from(""),
+        Line::from(sanitize_line(&confirm.body)),
+        Line::from(""),
+        Line::from(" [y confirm]  [n/Esc keep] "),
+        Line::from(Span::styled(
+            "Enter/Space never confirm · paste/mouse cannot confirm · keys arm 300 ms after open",
+            app.theme.dim,
+        )),
+    ];
+    let modal_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(app.theme.modal_border)
+        .title(Span::styled(" Confirm ", app.theme.warn));
+    frame.render_widget(Clear, rect);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(modal_block)
+            .wrap(Wrap { trim: false }),
+        rect,
+    );
 }
 
 /// Render to a string via TestBackend (snapshot tests + first-frame

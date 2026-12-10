@@ -1,4 +1,4 @@
-//! Phase 9 part 1 tests (plan §12): TestBackend snapshots per
+//! Phase 9 tests (parts 1+2) (plan §12): TestBackend snapshots per
 //! screen at 80x24 and 200x60 (mono), pure state transitions,
 //! approval safety (release-blocking), hostile-text fixtures,
 //! small-terminal collapse, and loader read models over a temp DB.
@@ -173,7 +173,7 @@ fn ch_at(app: &mut App, c: char, now_ms: u64) -> Vec<Effect> {
 fn snapshots_every_screen_80x24_and_200x60_mono() {
     let expect: [(Screen, &str); 7] = [
         (Screen::Dashboard, "latest session"),
-        (Screen::Agent, "part 1 placeholder"),
+        (Screen::Agent, "zero tokens"),
         (Screen::Sessions, "fixture audit"),
         (Screen::Findings, "HIGH"),
         (Screen::Tools, "gitleaks_scan"),
@@ -331,7 +331,7 @@ fn tools_lazy_load_on_first_entry() {
 }
 
 #[test]
-fn agent_prompt_submit_is_placeholder_and_scrollback_capped() {
+fn agent_prompt_submit_emits_effect_and_scrollback_capped() {
     let mut app = fixture_app();
     app.scrollback_cap = 5;
     ch(&mut app, '2');
@@ -341,13 +341,16 @@ fn agent_prompt_submit_is_placeholder_and_scrollback_capped() {
     let effects = key(&mut app, KeyCode::Enter);
     assert_eq!(
         effects,
-        vec![Effect::SubmitPrompt("audit ./repo".to_string())]
+        vec![Effect::Submit(rustysec_tui::SubmitRequest::Chat(
+            "audit ./repo".to_string()
+        ))]
     );
+    assert!(app.agent_running);
     assert!(app.agent_prompt.is_empty());
     assert!(
         app.scrollback
             .iter()
-            .any(|l| l.contains("no provider call made")),
+            .any(|l| l.contains("you: audit ./repo")),
         "{:?}",
         app.scrollback
     );

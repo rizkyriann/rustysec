@@ -1,14 +1,16 @@
 //! Pure App state machine (Phase 9 §5.3): `update(state, event)`
-//! folds input/data/approval events into state and returns effects
-//! for the runtime to execute. No terminal, provider, or policy
-//! logic lives here; approval decisions are returned as effects for
-//! the part-2 `ApprovalHandler` bridge to deliver to the gate.
+//! folds input/data/approval/agent events into state and returns
+//! effects for the runtime to execute. No terminal, provider, or
+//! policy logic lives here; approval decisions, agent submits, and
+//! actions are returned as effects for the runtime/backend (the
+//! same core APIs the CLI calls, parity §6.3).
 
+use crate::bridge::{AgentUiEvent, SubmitRequest};
 use crate::data::{
     DashboardData, DataPatch, ReportPreview, ScopeData, SessionDetail, Snapshot, ToolRow,
 };
 use crate::keys::{Action, Keymap, approval};
-use crate::sanitize::{sanitize_line, sanitize_text};
+use crate::sanitize::{sanitize_delta, sanitize_line, sanitize_text};
 use crate::theme::Theme;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 use rustysec_storage::{FindingRow, SessionRow};
@@ -99,6 +101,9 @@ pub struct ApprovalPrompt {
     /// Visual focus; always starts on Deny (D9-6). Enter/Space
     /// never activate a choice, focused or not.
     pub focus: ApprovalChoice,
+    /// `v` full-args view (§7.2): long args scroll, never elided.
+    pub args_full_view: bool,
+    pub args_scroll: usize,
 }
 
 impl ApprovalPrompt {
@@ -118,6 +123,8 @@ impl ApprovalPrompt {
             budget_remaining,
             opened_at_ms: None,
             focus: ApprovalChoice::Deny,
+            args_full_view: false,
+            args_scroll: 0,
         }
     }
 
@@ -126,6 +133,101 @@ impl ApprovalPrompt {
             .is_some_and(|opened| now_ms >= opened.saturating_add(APPROVAL_ARMING_MS))
     }
 }
+
+/// Non-agent operator action, executed by the backend through the
+/// same storage/report APIs as the CLI (parity §6.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActionRequest {
+    SessionResume {
+        id: String,
+    },
+    SessionRename {
+        id: String,
+        title: String,
+    },
+    SessionArchive {
+        id: String,
+        archived: bool,
+    },
+    SessionDelete {
+        id: String,
+        with_findings: bool,
+    },
+    SessionExport {
+        id: String,
+        out: std::path::PathBuf,
+    },
+    FindingStatus {
+        id: String,
+        status: String,
+        evidence: Option<String>,
+        notes: Option<String>,
+    },
+    FindingExport {
+        format: String,
+        out: std::path::PathBuf,
+    },
+    ReportExport {
+        report_type: String,
+        format: String,
+        out: std::path::PathBuf,
+    },
+}
+
+/// Destructive-action confirm (§7.4): same discipline as the
+/// approval modal — default Deny, 300 ms arming, Enter/Space and
+/// paste/mouse can never confirm.
+#[derive(Debug, Clone)]
+pub struct ConfirmPrompt {
+    pub title: String,
+    pub body: String,
+    pub action: ActionRequest,
+    pub opened_at_ms: u64,
+}
+
+impl ConfirmPrompt {
+    pub fn armed(&self, now_ms: u64) -> bool {
+        now_ms >= self.opened_at_ms.saturating_add(APPROVAL_ARMING_MS)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormKind {
+    RenameSession { id: String },
+    SessionExport { id: String },
+    FindingExport,
+    ReportExport,
+    FindingStatus { id: String },
+    GuidedScan,
+    GuidedAudit,
+}
+
+/// Single-line form (rename/export path/status/guided launch).
+/// Guided forms carry tool toggles; the status form cycles the
+/// Phase 6 status list with Tab. Storage rules are enforced by
+/// storage and surfaced, never pre-judged here.
+#[derive(Debug, Clone)]
+pub struct Form {
+    pub kind: FormKind,
+    pub label: String,
+    pub hint: String,
+    pub input: String,
+    pub tools: Vec<(String, bool)>,
+    pub status_idx: usize,
+    /// Guided forms: Tab moves focus input <-> tool toggles
+    /// (digits belong to the target/path text, e.g. 127.0.0.1).
+    pub tools_focus: bool,
+    pub tool_idx: usize,
+}
+
+pub const FINDING_STATUSES: [&str; 6] = [
+    "candidate",
+    "unverified",
+    "validated",
+    "reported",
+    "resolved",
+    "rejected-false-positive",
+];
 
 #[derive(Debug, Clone)]
 pub enum UiEvent {
@@ -142,6 +244,15 @@ pub enum UiEvent {
     ApprovalTimeout(u64, u64),
     /// SIGINT/SIGTERM observed by the runtime.
     Signal(u64),
+    /// Live agent event from the backend bridge (part 2).
+    Agent(AgentUiEvent),
+    /// Backend action finished (notice/error + optional refresh).
+    ActionDone {
+        notice: String,
+        refresh: Option<Screen>,
+        session_id: Option<String>,
+        is_error: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,9 +260,13 @@ pub enum Effect {
     Quit,
     Refresh(Screen),
     LoadSessionDetail(String),
-    /// Agent prompt submitted. Part 1 runtime acknowledges without
-    /// any provider call; part 2 wires this to the agent loop.
-    SubmitPrompt(String),
+    /// Agent submit (chat / guided scan / guided audit) for the
+    /// backend to run through the existing agent loop/guided paths.
+    Submit(SubmitRequest),
+    /// Cancel the running task (first Esc/Ctrl-C, D9-16).
+    CancelTask,
+    /// Operator action for the backend (session/finding/report).
+    Action(ActionRequest),
     /// Operator decision for the bridge to return to the gate.
     ApprovalDecision {
         id: u64,
@@ -165,6 +280,7 @@ enum InputMode {
     Filter,
     AgentPrompt,
     ScopeTest,
+    Form,
 }
 
 pub struct App {
@@ -208,6 +324,17 @@ pub struct App {
     pub report_format: String,
 
     pub approvals: VecDeque<ApprovalPrompt>,
+    pub confirm: Option<ConfirmPrompt>,
+    pub form: Option<Form>,
+    /// Live budget gauges for the running/last task (part 2).
+    pub agent_task_used: u64,
+    pub agent_session_used: u64,
+    pub classification_line: Option<String>,
+    pub cancel_requested: bool,
+    pub current_session: Option<String>,
+    /// True while assistant deltas append to the last scrollback line.
+    streaming: bool,
+    last_now_ms: u64,
 }
 
 impl App {
@@ -250,8 +377,11 @@ impl App {
             agent_prompt: String::new(),
             agent_cursor: 0,
             scrollback: vec![
-                "Agent screen (part 1): prompt + scrollback state only.".to_string(),
-                "Live agent wiring lands in part 2; submitting makes no provider call.".to_string(),
+                "Agent screen: Enter sends through the same budgeted agent loop as `chat`."
+                    .to_string(),
+                "Esc to navigation, then s = guided scan form, a = guided audit form.".to_string(),
+                "Browsing spends zero tokens; the provider is constructed only on submit."
+                    .to_string(),
             ],
             scrollback_cap: scrollback_cap.max(1),
             agent_running: false,
@@ -260,6 +390,15 @@ impl App {
             report_type,
             report_format,
             approvals: VecDeque::new(),
+            confirm: None,
+            form: None,
+            agent_task_used: 0,
+            agent_session_used: 0,
+            classification_line: None,
+            cancel_requested: false,
+            current_session: None,
+            streaming: false,
+            last_now_ms: 0,
         }
     }
 
@@ -415,19 +554,229 @@ impl App {
                 }
             }
             UiEvent::Signal(now_ms) => {
-                // Fail closed: deny a pending approval, then quit.
+                // Fail closed: deny a pending approval, cancel any
+                // running task, then quit.
                 let mut effects = Vec::new();
                 if self.current_approval().is_some() {
                     effects.extend(self.decide(ApprovalDecision::Deny, now_ms));
+                }
+                self.confirm = None;
+                if self.agent_running {
+                    effects.push(Effect::CancelTask);
                 }
                 self.should_quit = true;
                 effects.push(Effect::Quit);
                 effects
             }
+            UiEvent::Agent(event) => self.on_agent_event(event),
+            UiEvent::ActionDone {
+                notice,
+                refresh,
+                session_id,
+                is_error,
+            } => {
+                if let Some(id) = session_id {
+                    self.current_session = Some(id.clone());
+                    self.header.session_label = id.chars().take(18).collect();
+                    // Resume lands on the Agent screen (§6.1/plan
+                    // open question 2 default).
+                    self.screen = Screen::Agent;
+                    self.input_mode = InputMode::AgentPrompt;
+                    self.detail_open = false;
+                }
+                self.status_msg = Some(if is_error {
+                    format!("action failed: {}", sanitize_line(&notice))
+                } else {
+                    sanitize_line(&notice)
+                });
+                match refresh {
+                    Some(screen) => vec![Effect::Refresh(screen)],
+                    None => Vec::new(),
+                }
+            }
             UiEvent::Paste(text, _now_ms) => self.on_paste(&text),
             UiEvent::Mouse(mouse, _now_ms) => self.on_mouse(mouse),
             UiEvent::Key(key, now_ms) => self.on_key(key, now_ms),
         }
+    }
+
+    fn pin_agent_bottom(&mut self) {
+        self.scroll[Screen::Agent.index()] = usize::MAX / 2;
+    }
+
+    /// Fold one live agent event into scrollback/gauges. Envelope
+    /// cards are compact lines (tool/status/counts/evidence/cache);
+    /// raw output never reaches the TUI (§8.3).
+    fn on_agent_event(&mut self, event: AgentUiEvent) -> Vec<Effect> {
+        match event {
+            AgentUiEvent::Started { session_id, notice } => {
+                self.agent_running = true;
+                self.cancel_requested = false;
+                self.agent_task_used = 0;
+                self.current_session = Some(session_id.clone());
+                self.header.session_label = session_id.chars().take(18).collect();
+                if !notice.is_empty() {
+                    self.push_scrollback(&notice);
+                }
+            }
+            AgentUiEvent::Classification(line) => {
+                self.classification_line = Some(sanitize_line(&line));
+                self.push_scrollback(&format!("[classification {line}]"));
+            }
+            AgentUiEvent::Routing(line) => {
+                self.push_scrollback(&format!("[routed: {line}]"));
+            }
+            AgentUiEvent::Context {
+                segments,
+                est_tokens,
+            } => {
+                self.push_scrollback(&format!(
+                    "[context: {segments} segments, ~{est_tokens} est. tokens]"
+                ));
+            }
+            AgentUiEvent::AssistantDelta(text) => {
+                // Append to the streaming line; sanitize per chunk
+                // (hostile model output is plain text, §8.3).
+                let clean = sanitize_delta(&text);
+                if !self.streaming {
+                    self.scrollback.push("assistant: ".to_string());
+                    self.streaming = true;
+                }
+                for (i, part) in clean.split('\n').enumerate() {
+                    if i > 0 {
+                        self.scrollback.push(String::new());
+                    }
+                    if let Some(last) = self.scrollback.last_mut() {
+                        // Cap a single streaming line; scrollback cap
+                        // bounds total lines.
+                        if last.chars().count() < 4_000 {
+                            last.push_str(part);
+                        }
+                    }
+                }
+                if self.scrollback.len() > self.scrollback_cap {
+                    let excess = self.scrollback.len() - self.scrollback_cap;
+                    self.scrollback.drain(..excess);
+                }
+            }
+            AgentUiEvent::ToolProposed { tool, target } => {
+                self.streaming = false;
+                self.push_scrollback(&format!(
+                    "[tool proposed: {tool}{}]",
+                    target.map(|t| format!(" -> {t}")).unwrap_or_default()
+                ));
+            }
+            AgentUiEvent::Envelope {
+                tool,
+                status,
+                summary,
+                target,
+                evidence_id,
+                cached,
+                approval_decision,
+            } => {
+                self.streaming = false;
+                self.push_scrollback(&format!(
+                    "▸ {tool}{} — {status}: {summary}{}{}{}",
+                    target.map(|t| format!(" {t}")).unwrap_or_default(),
+                    evidence_id
+                        .map(|e| format!(" · evidence {e}"))
+                        .unwrap_or_default(),
+                    if cached { " · cached" } else { "" },
+                    approval_decision
+                        .map(|d| format!(" · approval {d}"))
+                        .unwrap_or_default()
+                ));
+            }
+            AgentUiEvent::Usage {
+                phase,
+                input_tokens,
+                output_tokens,
+                cached_tokens,
+                estimated,
+                cost_usd,
+                task_used,
+                session_used,
+            } => {
+                self.agent_task_used = task_used;
+                self.agent_session_used = session_used;
+                self.push_scrollback(&format!(
+                    "[tokens phase={phase} in={input_tokens} out={output_tokens} cached={cached_tokens}{} · est. cost ${cost_usd:.6} · task {task_used}/{} session {session_used}/{}]",
+                    if estimated { " estimated" } else { "" },
+                    self.header.budget_task,
+                    self.header.budget_session
+                ));
+            }
+            AgentUiEvent::Budget(line) => {
+                self.push_scrollback(&format!("[budget: {line}]"));
+            }
+            AgentUiEvent::Notice(line) => {
+                self.streaming = false;
+                self.push_scrollback(&line);
+            }
+            AgentUiEvent::Finished {
+                summary,
+                termination,
+                exit_code,
+                session_id,
+                task_used,
+                session_used,
+                tool_calls,
+                blocked_calls,
+                cache_hits,
+            } => {
+                self.streaming = false;
+                self.agent_running = false;
+                self.cancel_requested = false;
+                self.agent_task_used = task_used;
+                self.agent_session_used = session_used;
+                self.current_session = Some(session_id.clone());
+                self.header.session_label = session_id.chars().take(18).collect();
+                self.push_scrollback(&format!(
+                    "[{termination} exit={exit_code} · task {task_used}/{} session {session_used}/{} tokens · tools={tool_calls} blocked={blocked_calls} cache_hits={cache_hits}]",
+                    self.header.budget_task, self.header.budget_session
+                ));
+                if !summary.is_empty() {
+                    self.push_scrollback(&summary);
+                }
+                self.status_msg = Some(format!("task {termination} (exit {exit_code})"));
+            }
+            AgentUiEvent::Failed(message) => {
+                self.streaming = false;
+                self.agent_running = false;
+                self.cancel_requested = false;
+                self.push_scrollback(&format!("[error: {message}]"));
+                self.status_msg = Some(sanitize_line(&message));
+            }
+        }
+        self.pin_agent_bottom();
+        Vec::new()
+    }
+
+    /// Submit through the backend; one task at a time.
+    fn submit(&mut self, request: SubmitRequest) -> Vec<Effect> {
+        if self.agent_running {
+            self.status_msg = Some("a task is already running; Esc/Ctrl-C cancels it".to_string());
+            return Vec::new();
+        }
+        self.agent_running = true;
+        self.cancel_requested = false;
+        self.streaming = false;
+        self.push_scrollback(&request.label());
+        self.pin_agent_bottom();
+        vec![Effect::Submit(request)]
+    }
+
+    /// D9-16: first Esc/Ctrl-C cancels the running task, second exits.
+    fn cancel_or_quit(&mut self) -> Vec<Effect> {
+        if self.agent_running && !self.cancel_requested {
+            self.cancel_requested = true;
+            self.status_msg = Some("cancelling… (again to exit)".to_string());
+            self.push_scrollback("[cancelling task…]");
+            return vec![Effect::CancelTask];
+        }
+        self.should_quit = true;
+        vec![Effect::Quit]
     }
 
     fn apply_patch(&mut self, patch: DataPatch) {
@@ -472,7 +821,7 @@ impl App {
     fn on_paste(&mut self, text: &str) -> Vec<Effect> {
         // Paste is discarded wholesale while a modal or help is open
         // (D9-6: untrusted text must never approve anything).
-        if self.current_approval().is_some() || self.help_open {
+        if self.current_approval().is_some() || self.confirm.is_some() || self.help_open {
             return Vec::new();
         }
         let flat = sanitize_text(text).replace('\n', " ");
@@ -488,6 +837,11 @@ impl App {
                 self.filter.push_str(flat.trim());
                 self.clamp_selection();
             }
+            InputMode::Form => {
+                if let Some(form) = &mut self.form {
+                    form.input.push_str(flat.trim());
+                }
+            }
             InputMode::Normal => {}
         }
         Vec::new()
@@ -495,7 +849,11 @@ impl App {
 
     fn on_mouse(&mut self, mouse: MouseEvent) -> Vec<Effect> {
         // Mouse can never approve, even when enabled (D9-6).
-        if !self.mouse_enabled || self.current_approval().is_some() || self.help_open {
+        if !self.mouse_enabled
+            || self.current_approval().is_some()
+            || self.confirm.is_some()
+            || self.help_open
+        {
             return Vec::new();
         }
         match mouse.kind {
@@ -554,6 +912,7 @@ impl App {
     }
 
     fn on_key(&mut self, key: KeyEvent, now_ms: u64) -> Vec<Effect> {
+        self.last_now_ms = now_ms;
         if key.kind == KeyEventKind::Release {
             return Vec::new();
         }
@@ -561,12 +920,14 @@ impl App {
         if self.current_approval().is_some() {
             return self.on_approval_key(key, now_ms);
         }
+        if self.confirm.is_some() {
+            return self.on_confirm_key(key, now_ms);
+        }
         if self.help_open {
             match key.code {
                 KeyCode::Esc => self.help_open = false,
                 KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    self.should_quit = true;
-                    return vec![Effect::Quit];
+                    return self.cancel_or_quit();
                 }
                 KeyCode::Char(c) if self.keymap.action_for(c) == Some(Action::Help) => {
                     self.help_open = false;
@@ -579,13 +940,45 @@ impl App {
             InputMode::Filter => self.on_filter_key(key),
             InputMode::AgentPrompt => self.on_prompt_key(key),
             InputMode::ScopeTest => self.on_scope_key(key),
+            InputMode::Form => self.on_form_key(key),
             InputMode::Normal => self.on_normal_key(key),
         }
     }
 
     fn on_approval_key(&mut self, key: KeyEvent, now_ms: u64) -> Vec<Effect> {
         let prompt = self.current_approval().expect("checked by caller");
-        // Arming window: every key is discarded (type-ahead, repeats).
+        // `v` full-args view (§7.2) is inspection, not a decision:
+        // allowed during arming so long args can be read first.
+        if key.code == KeyCode::Char('v')
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            if let Some(p) = self.approvals.front_mut() {
+                p.args_full_view = !p.args_full_view;
+                p.args_scroll = 0;
+            }
+            return Vec::new();
+        }
+        if prompt.args_full_view {
+            match key.code {
+                KeyCode::Char('j') | KeyCode::Down => {
+                    if let Some(p) = self.approvals.front_mut() {
+                        p.args_scroll = p.args_scroll.saturating_add(1);
+                    }
+                    return Vec::new();
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    if let Some(p) = self.approvals.front_mut() {
+                        p.args_scroll = p.args_scroll.saturating_sub(1);
+                    }
+                    return Vec::new();
+                }
+                _ => {}
+            }
+        }
+        // Arming window: every decision key is discarded
+        // (type-ahead, repeats).
         if !prompt.armed(now_ms) {
             return Vec::new();
         }
@@ -650,10 +1043,13 @@ impl App {
     fn on_prompt_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         match key.code {
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.should_quit = true;
-                vec![Effect::Quit]
+                self.cancel_or_quit()
             }
             KeyCode::Esc => {
+                if self.agent_running {
+                    // D9-16: Esc cancels the running task first.
+                    return self.cancel_or_quit();
+                }
                 // Leave input focus; number/q/j/k navigation resumes.
                 self.input_mode = InputMode::Normal;
                 Vec::new()
@@ -665,12 +1061,7 @@ impl App {
                 }
                 self.agent_prompt.clear();
                 self.agent_cursor = 0;
-                self.push_scrollback(&format!("you: {prompt}"));
-                self.push_scrollback(
-                    "[part 1 placeholder: agent wiring lands in part 2; no provider call made, zero tokens spent]",
-                );
-                self.scroll[Screen::Agent.index()] = usize::MAX / 2; // pin to bottom
-                vec![Effect::SubmitPrompt(prompt)]
+                self.submit(SubmitRequest::Chat(prompt))
             }
             KeyCode::Backspace => {
                 if self.agent_cursor > 0 {
@@ -736,8 +1127,7 @@ impl App {
     fn on_filter_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         match key.code {
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.should_quit = true;
-                vec![Effect::Quit]
+                self.cancel_or_quit()
             }
             KeyCode::Esc => {
                 self.filter.clear();
@@ -773,8 +1163,7 @@ impl App {
     fn on_scope_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         match key.code {
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.should_quit = true;
-                vec![Effect::Quit]
+                self.cancel_or_quit()
             }
             KeyCode::Esc => {
                 self.input_mode = InputMode::Normal;
@@ -820,8 +1209,7 @@ impl App {
     fn on_normal_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         match key.code {
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.should_quit = true;
-                vec![Effect::Quit]
+                self.cancel_or_quit()
             }
             KeyCode::Tab => self.switch_screen(Screen::from_index(self.screen.index() + 1)),
             KeyCode::BackTab => self.switch_screen(Screen::from_index(
@@ -845,6 +1233,9 @@ impl App {
                 Vec::new()
             }
             KeyCode::Esc => {
+                if self.agent_running {
+                    return self.cancel_or_quit();
+                }
                 if self.detail_open {
                     self.detail_open = false;
                 } else if !self.filter.is_empty() {
@@ -930,6 +1321,165 @@ impl App {
                     (Screen::Agent, 'i') => {
                         self.input_mode = InputMode::AgentPrompt;
                     }
+                    (Screen::Agent, 's') => {
+                        self.open_form(Form {
+                            kind: FormKind::GuidedScan,
+                            label: "guided scan target (in-scope; scope is enforcement, not legal permission)".into(),
+                            hint: "Tab tool toggles (j/k + Space; none = default pipeline) · Enter launch · Esc cancel".into(),
+                            input: String::new(),
+                            tools: vec![
+                                ("subfinder_enum".into(), false),
+                                ("httpx_probe".into(), false),
+                                ("nuclei_scan".into(), false),
+                            ],
+                            status_idx: 0,
+                            tools_focus: false,
+                            tool_idx: 0,
+                        });
+                    }
+                    (Screen::Agent, 'a') => {
+                        self.open_form(Form {
+                            kind: FormKind::GuidedAudit,
+                            label: "guided audit path (local, read-only)".into(),
+                            hint: "Tab tool toggles (j/k + Space) · Enter launch · Esc cancel"
+                                .into(),
+                            input: String::new(),
+                            tools: vec![
+                                ("gitleaks_scan".into(), true),
+                                ("semgrep_scan".into(), true),
+                            ],
+                            status_idx: 0,
+                            tools_focus: false,
+                            tool_idx: 0,
+                        });
+                    }
+                    (Screen::Sessions, 'R') => {
+                        if let Some(session) = self.selected_session() {
+                            let id = session.id.clone();
+                            return self.request_action(
+                                ActionRequest::SessionResume { id },
+                                self.last_now_ms,
+                            );
+                        }
+                    }
+                    (Screen::Sessions, 'e') => {
+                        if let Some(session) = self.selected_session() {
+                            let (id, title) = (
+                                session.id.clone(),
+                                session.title.clone().unwrap_or_default(),
+                            );
+                            self.open_form(Form {
+                                kind: FormKind::RenameSession { id },
+                                label: "rename session".into(),
+                                hint: "Enter save · Esc cancel".into(),
+                                input: title,
+                                tools: Vec::new(),
+                                status_idx: 0,
+                                tools_focus: false,
+                                tool_idx: 0,
+                            });
+                        }
+                    }
+                    (Screen::Sessions, 'A') => {
+                        if let Some(session) = self.selected_session() {
+                            let (id, archived) = (session.id.clone(), session.archived);
+                            return self.request_action(
+                                ActionRequest::SessionArchive {
+                                    id,
+                                    archived: !archived,
+                                },
+                                self.last_now_ms,
+                            );
+                        }
+                    }
+                    (Screen::Sessions, 'D') => {
+                        if let Some(session) = self.selected_session() {
+                            let (id, tasks) = (session.id.clone(), session.task_count);
+                            return self.open_confirm(
+                                "Delete session".into(),
+                                format!(
+                                    "Delete session {id} ({tasks} task(s), evidence files removed; findings kept with links nulled)? Audit deletion record survives. [y] delete · [n/Esc] keep (default)"
+                                ),
+                                ActionRequest::SessionDelete {
+                                    id,
+                                    with_findings: false,
+                                },
+                                self.last_now_ms,
+                            );
+                        }
+                    }
+                    (Screen::Sessions, 'x') => {
+                        if let Some(session) = self.selected_session() {
+                            let id = session.id.clone();
+                            self.open_form(Form {
+                                kind: FormKind::SessionExport { id: id.clone() },
+                                label: format!("export session bundle {id} to path (0600, contains target data)"),
+                                hint: "Enter export · Esc cancel".into(),
+                                input: format!("rustysec-session-{}.json", &id[..id.len().min(18)]),
+                                tools: Vec::new(),
+                                status_idx: 0,
+                                tools_focus: false,
+                                tool_idx: 0,
+                            });
+                        }
+                    }
+                    (Screen::Findings, 's') => {
+                        if let Some(finding) = self.selected_finding() {
+                            let (id, status) = (finding.id.clone(), finding.status.clone());
+                            let status_idx = FINDING_STATUSES
+                                .iter()
+                                .position(|st| *st == status)
+                                .unwrap_or(0);
+                            self.open_form(Form {
+                                kind: FormKind::FindingStatus { id },
+                                label: format!("finding status (current {status})"),
+                                hint: "Tab cycle status · type evidence id (validated/reported/resolved) or notes (rejected-false-positive) · Enter apply · Esc cancel; storage rules enforced".into(),
+                                input: String::new(),
+                                tools: Vec::new(),
+                                status_idx,
+                                tools_focus: false,
+                                tool_idx: 0,
+                            });
+                        }
+                    }
+                    (Screen::Findings, 'x') => {
+                        self.open_form(Form {
+                            kind: FormKind::FindingExport,
+                            label: "export findings (json) to path (0600)".into(),
+                            hint: "Enter export · Esc cancel".into(),
+                            input: "rustysec-findings.json".into(),
+                            tools: Vec::new(),
+                            status_idx: 0,
+                            tools_focus: false,
+                            tool_idx: 0,
+                        });
+                    }
+                    (Screen::Report, 'x') => {
+                        let ext = self.report_format.clone();
+                        self.open_form(Form {
+                            kind: FormKind::ReportExport,
+                            label: format!(
+                                "export {} report ({}) to path (atomic 0600, audit event; redaction gate {})",
+                                self.report_type,
+                                self.report_format,
+                                match &self.report.redaction_gate {
+                                    Some(class) => format!("BLOCKED: {class}"),
+                                    None => "clean".to_string(),
+                                }
+                            ),
+                            hint: "Enter export · Esc cancel".into(),
+                            input: format!(
+                                "rustysec-report-{}-{}.{}",
+                                self.report_type,
+                                &rustysec_core::now_rfc3339()[..10],
+                                ext
+                            ),
+                            tools: Vec::new(),
+                            status_idx: 0,
+                            tools_focus: false,
+                            tool_idx: 0,
+                        });
+                    }
                     _ => {}
                 }
                 Vec::new()
@@ -938,9 +1488,283 @@ impl App {
         }
     }
 
+    fn open_form(&mut self, form: Form) {
+        self.form = Some(form);
+        self.input_mode = InputMode::Form;
+    }
+
+    /// Actions are blocked while a task runs (the backend owns the
+    /// session/gate then); browsing stays available.
+    fn request_action(&mut self, action: ActionRequest, _now_ms: u64) -> Vec<Effect> {
+        if self.agent_running {
+            self.status_msg =
+                Some("task running; actions are available when it finishes".to_string());
+            return Vec::new();
+        }
+        vec![Effect::Action(action)]
+    }
+
+    fn open_confirm(
+        &mut self,
+        title: String,
+        body: String,
+        action: ActionRequest,
+        now_ms: u64,
+    ) -> Vec<Effect> {
+        if self.agent_running {
+            self.status_msg =
+                Some("task running; actions are available when it finishes".to_string());
+            return Vec::new();
+        }
+        self.confirm = Some(ConfirmPrompt {
+            title,
+            body,
+            action,
+            opened_at_ms: now_ms,
+        });
+        Vec::new()
+    }
+
+    fn on_confirm_key(&mut self, key: KeyEvent, now_ms: u64) -> Vec<Effect> {
+        let confirm = self.confirm.as_ref().expect("checked by caller");
+        // Arming window discards type-ahead/repeats (§7.4).
+        if !confirm.armed(now_ms) {
+            return Vec::new();
+        }
+        match key.code {
+            // Enter/Space never confirm; default is Deny/keep.
+            KeyCode::Enter | KeyCode::Char(' ') => Vec::new(),
+            KeyCode::Esc => {
+                self.confirm = None;
+                self.status_msg = Some("cancelled (kept)".to_string());
+                Vec::new()
+            }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.confirm = None;
+                Vec::new()
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                match c {
+                    'y' => {
+                        let confirm = self.confirm.take().expect("checked");
+                        vec![Effect::Action(confirm.action)]
+                    }
+                    'n' => {
+                        self.confirm = None;
+                        self.status_msg = Some("cancelled (kept)".to_string());
+                        Vec::new()
+                    }
+                    _ => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn on_form_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        match key.code {
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.cancel_or_quit()
+            }
+            KeyCode::Esc => {
+                self.form = None;
+                self.input_mode = InputMode::Normal;
+                Vec::new()
+            }
+            KeyCode::Tab => {
+                if let Some(form) = &mut self.form {
+                    match form.kind {
+                        FormKind::FindingStatus { .. } => {
+                            form.status_idx = (form.status_idx + 1) % FINDING_STATUSES.len();
+                        }
+                        FormKind::GuidedScan | FormKind::GuidedAudit => {
+                            form.tools_focus = !form.tools_focus;
+                        }
+                        _ => {}
+                    }
+                }
+                Vec::new()
+            }
+            KeyCode::Down | KeyCode::Up => {
+                if let Some(form) = &mut self.form
+                    && form.tools_focus
+                    && !form.tools.is_empty()
+                {
+                    let n = form.tools.len();
+                    form.tool_idx = if key.code == KeyCode::Down {
+                        (form.tool_idx + 1) % n
+                    } else {
+                        (form.tool_idx + n - 1) % n
+                    };
+                }
+                Vec::new()
+            }
+            KeyCode::Backspace => {
+                if let Some(form) = &mut self.form {
+                    form.input.pop();
+                }
+                Vec::new()
+            }
+            KeyCode::Enter => self.submit_form(),
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                if let Some(form) = &mut self.form {
+                    if form.tools_focus {
+                        match c {
+                            'j' if !form.tools.is_empty() => {
+                                form.tool_idx = (form.tool_idx + 1) % form.tools.len();
+                            }
+                            'k' if !form.tools.is_empty() => {
+                                let n = form.tools.len();
+                                form.tool_idx = (form.tool_idx + n - 1) % n;
+                            }
+                            ' ' => {
+                                if let Some(tool) = form.tools.get_mut(form.tool_idx) {
+                                    tool.1 = !tool.1;
+                                }
+                            }
+                            _ => {}
+                        }
+                        return Vec::new();
+                    }
+                    if form.input.chars().count() < 1_000 {
+                        form.input.push(c);
+                    }
+                }
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn submit_form(&mut self) -> Vec<Effect> {
+        let Some(form) = self.form.take() else {
+            self.input_mode = InputMode::Normal;
+            return Vec::new();
+        };
+        self.input_mode = InputMode::Normal;
+        let input = form.input.trim().to_string();
+        let now = self.last_now_ms;
+        match form.kind {
+            FormKind::RenameSession { id } => {
+                if input.is_empty() {
+                    self.status_msg = Some("rename requires a title".to_string());
+                    return Vec::new();
+                }
+                self.request_action(ActionRequest::SessionRename { id, title: input }, now)
+            }
+            FormKind::SessionExport { id } => {
+                if input.is_empty() {
+                    self.status_msg = Some("export requires a path".to_string());
+                    return Vec::new();
+                }
+                self.request_action(
+                    ActionRequest::SessionExport {
+                        id,
+                        out: input.into(),
+                    },
+                    now,
+                )
+            }
+            FormKind::FindingExport => {
+                if input.is_empty() {
+                    self.status_msg = Some("export requires a path".to_string());
+                    return Vec::new();
+                }
+                self.request_action(
+                    ActionRequest::FindingExport {
+                        format: "json".into(),
+                        out: input.into(),
+                    },
+                    now,
+                )
+            }
+            FormKind::ReportExport => {
+                if input.is_empty() {
+                    self.status_msg = Some("export requires a path".to_string());
+                    return Vec::new();
+                }
+                self.request_action(
+                    ActionRequest::ReportExport {
+                        report_type: self.report_type.clone(),
+                        format: self.report_format.clone(),
+                        out: input.into(),
+                    },
+                    now,
+                )
+            }
+            FormKind::FindingStatus { id } => {
+                let status = FINDING_STATUSES[form.status_idx % FINDING_STATUSES.len()];
+                let (evidence, notes) = match status {
+                    "validated" | "reported" | "resolved" => {
+                        ((!input.is_empty()).then_some(input), None)
+                    }
+                    "rejected-false-positive" => (None, (!input.is_empty()).then_some(input)),
+                    _ => (None, (!input.is_empty()).then_some(input)),
+                };
+                self.request_action(
+                    ActionRequest::FindingStatus {
+                        id,
+                        status: status.to_string(),
+                        evidence,
+                        notes,
+                    },
+                    now,
+                )
+            }
+            FormKind::GuidedScan => {
+                if input.is_empty() {
+                    self.status_msg = Some("scan requires an in-scope target".to_string());
+                    return Vec::new();
+                }
+                let tools: Vec<String> = form
+                    .tools
+                    .iter()
+                    .filter(|(_, on)| *on)
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                self.screen = Screen::Agent;
+                self.input_mode = InputMode::AgentPrompt;
+                self.submit(SubmitRequest::GuidedScan {
+                    target: input,
+                    tools,
+                })
+            }
+            FormKind::GuidedAudit => {
+                if input.is_empty() {
+                    self.status_msg = Some("audit requires a local path".to_string());
+                    return Vec::new();
+                }
+                let tools: Vec<String> = form
+                    .tools
+                    .iter()
+                    .filter(|(_, on)| *on)
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                self.screen = Screen::Agent;
+                self.input_mode = InputMode::AgentPrompt;
+                self.submit(SubmitRequest::GuidedAudit {
+                    path: input.into(),
+                    tools,
+                })
+            }
+        }
+    }
+
     fn on_action(&mut self, action: Action) -> Vec<Effect> {
         match action {
             Action::Quit => {
+                if self.agent_running {
+                    self.status_msg = Some("task running; Esc/Ctrl-C cancels it first".to_string());
+                    return Vec::new();
+                }
                 self.should_quit = true;
                 vec![Effect::Quit]
             }

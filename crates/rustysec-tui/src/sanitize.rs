@@ -121,6 +121,15 @@ pub fn sanitize_text(input: &str) -> String {
         .join("\n")
 }
 
+/// Sanitize a streaming assistant delta: like `sanitize_text` but
+/// preserves leading/trailing spaces within the chunk (word
+/// boundaries across deltas must survive coalescing).
+pub fn sanitize_delta(input: &str) -> String {
+    let stripped = strip_escapes_and_controls(input, true);
+    let cleaned: String = stripped.chars().filter(|c| !is_spoofing(*c)).collect();
+    cap_chars(cleaned, MAX_TEXT_LINE_CHARS * 4)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

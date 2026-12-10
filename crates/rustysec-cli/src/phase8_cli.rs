@@ -417,6 +417,72 @@ fn write_report_file(path: &Path, text: &str, force: bool) -> CliResult<()> {
     Ok(())
 }
 
+/// Deterministic report export for the Phase 9 TUI (parity §6.3):
+/// same gather/render/redaction-gate/atomic-0600-write/audit path
+/// as `report` without narrative/template/mark-reported (those stay
+/// CLI-only; narrative spends tokens and needs its own confirm UX).
+/// Completeness errors and the redaction gate block with exit-3
+/// semantics, surfaced as errors; overwrite is refused (no --force).
+#[cfg(feature = "tui")]
+pub(crate) fn report_export(
+    cli: &Cli,
+    report_type: &str,
+    format: &str,
+    out: &Path,
+) -> CliResult<String> {
+    let args = ReportArgs {
+        report_type: Some(report_type.to_string()),
+        format: Some(format.to_string()),
+        out: Some(out.to_path_buf()),
+        ..Default::default()
+    };
+    let (loaded, store, gathered) = gather(cli, &args)?;
+    let report = gathered.report;
+    let format = ReportFormat::parse(format).map_err(|e| CliError::new(2, e))?;
+    if !report.completeness.errors.is_empty() {
+        return Err(CliError::new(
+            3,
+            format!(
+                "report blocked: completeness error(s): {}",
+                report.completeness.errors.join("; ")
+            ),
+        ));
+    }
+    let _ = &loaded;
+    let text = render(&report, format);
+    if let Some(class) = redaction_gate(&text) {
+        return Err(CliError::new(
+            3,
+            format!(
+                "report blocked: secret pattern ({class}) remains after redaction; review findings or export via CLI with --allow-redaction-warning (audit-logged)"
+            ),
+        ));
+    }
+    write_report_file(out, &text, false)?;
+    let content_hash = sha256_hex(text.as_bytes());
+    audit_report(
+        &store,
+        gathered.session_ids.first().map(|s| s.as_str()),
+        serde_json::json!({
+            "report_id": report.report_id,
+            "type": report.report_type.as_str(),
+            "format": format.as_str(),
+            "findings_total": report.summary.findings_total,
+            "content_sha256": content_hash,
+            "narrative": null,
+            "redaction_gate_override": false,
+            "truncated": report.truncated,
+            "via": "tui",
+        }),
+    );
+    Ok(format!(
+        "report {} written to {} (0600, {} findings; contains target data — review before sharing)",
+        report.report_id,
+        out.display(),
+        report.summary.findings_total
+    ))
+}
+
 pub fn report_command(cli: &Cli, args: &ReportArgs, check_only: bool) -> CliResult<u8> {
     let (loaded, store, gathered) = gather(cli, args)?;
     let mut report = gathered.report;

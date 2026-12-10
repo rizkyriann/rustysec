@@ -9,11 +9,13 @@ mod benchmark;
 mod config_load;
 mod phase6_cli;
 mod phase8_cli;
+#[cfg(feature = "tui")]
+mod tui_backend;
 
 use clap::{Parser, Subcommand};
 use config_load::{Loaded, Overrides, flatten, load};
 use rustysec_agent::{
-    Agent, AgentConfig, AgentEvent, EventHandler, GuidedToolCall, OptimizationProfile,
+    Agent, AgentConfig, AgentEvent, CancelToken, EventHandler, GuidedToolCall, OptimizationProfile,
     RecordedUsage, SkillEngineConfig, UsageEvent, UsageRecorder,
 };
 use rustysec_core::{Autonomy, Mode, RiskClass, Tier};
@@ -134,6 +136,29 @@ pub(crate) struct Cli {
     no_cache: bool,
     #[command(subcommand)]
     command: Option<Command>,
+}
+
+#[cfg(feature = "tui")]
+impl Cli {
+    /// Field copy for the Phase 9 TUI backend thread (global flags
+    /// apply as in `chat`; subcommand cleared).
+    pub(crate) fn for_tui_backend(&self) -> Cli {
+        Cli {
+            config: self.config.clone(),
+            model: self.model.clone(),
+            tier: self.tier.clone(),
+            mode: self.mode.clone(),
+            autonomy: self.autonomy.clone(),
+            json: false,
+            verbose: self.verbose,
+            quiet: self.quiet,
+            budget_tokens: self.budget_tokens,
+            no_budget: self.no_budget,
+            scope: self.scope.clone(),
+            no_cache: self.no_cache,
+            command: None,
+        }
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -663,19 +688,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
                     ));
                 }
             }
-            let audit_prompt = if tools.is_empty() {
-                prompt.clone()
-            } else {
-                Some(match prompt {
-                    Some(custom) => format!(
-                        "{custom} Deterministic scanner envelopes follow; synthesize only from them, cite evidence IDs, disclose errors and cache status, and never print secret values."
-                    ),
-                    None => format!(
-                        "Summarize the deterministic local scanner results for {}: observations, evidence IDs, errors and cache status. Never print secret values. This is a basic guided review only.",
-                        path.display()
-                    ),
-                })
-            };
+            let (audit_prompt, audit_guided) = guided_audit_plan(path, tools, prompt.as_deref());
             let words: Vec<String> = audit_prompt
                 .clone()
                 .unwrap_or_else(|| DEFAULT_AUDIT_PROMPT.to_string())
@@ -701,14 +714,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
                     trust_project_skills: *trust_project_skills,
                     allow_missing_tools: *allow_missing_tools,
                     forced_references: references.clone(),
-                    guided_tools: tools
-                        .iter()
-                        .map(|tool| GuidedToolCall {
-                            tool: tool.clone(),
-                            arguments: serde_json::json!({"path": path.display().to_string()}),
-                            targets_from_previous: false,
-                        })
-                        .collect(),
+                    guided_tools: audit_guided,
                     session: session.clone(),
                     title: title.clone(),
                     transcript_mode: transcript_flag(*store_transcript, *no_transcript),
@@ -815,9 +821,41 @@ fn tui_command(cli: &Cli) -> CliResult<u8> {
             header,
             report_type: cfg.reporting.default_type.clone(),
             report_format: cfg.reporting.format.clone(),
+            backend: Box::new(tui_backend::CliBackend::new(cli.for_tui_backend())),
         })
         .map_err(|e| CliError::new(2, e))
     }
+}
+
+/// Guided audit plan (prompt + pinned local scanners), shared by
+/// `audit` and the TUI audit form.
+pub(crate) fn guided_audit_plan(
+    path: &std::path::Path,
+    tools: &[String],
+    prompt: Option<&str>,
+) -> (Option<String>, Vec<GuidedToolCall>) {
+    let audit_prompt = if tools.is_empty() {
+        prompt.map(|p| p.to_string())
+    } else {
+        Some(match prompt {
+            Some(custom) => format!(
+                "{custom} Deterministic scanner envelopes follow; synthesize only from them, cite evidence IDs, disclose errors and cache status, and never print secret values."
+            ),
+            None => format!(
+                "Summarize the deterministic local scanner results for {}: observations, evidence IDs, errors and cache status. Never print secret values. This is a basic guided review only.",
+                path.display()
+            ),
+        })
+    };
+    let guided = tools
+        .iter()
+        .map(|tool| GuidedToolCall {
+            tool: tool.clone(),
+            arguments: serde_json::json!({"path": path.display().to_string()}),
+            targets_from_previous: false,
+        })
+        .collect();
+    (audit_prompt, guided)
 }
 
 fn budget_limits_for(cli: &Cli, cfg: &rustysec_core::Config) -> BudgetLimits {
@@ -1177,12 +1215,15 @@ fn tools_command(cli: &Cli, action: &ToolsAction) -> CliResult<u8> {
 /// deterministic pipeline (pinned steps, or default subfinder ->
 /// httpx -> nuclei over available tools) executes in Rust through
 /// the policy gate, followed by one synthesis LLM call.
-pub(crate) fn scan_command(
+/// Guided scan plan (scope validation + deterministic pipeline +
+/// synthesis prompt), shared by `scan` and the TUI scan form so
+/// both run identical guided paths (decision 0007).
+pub(crate) fn guided_scan_plan(
     cli: &Cli,
     target: &str,
     tools: &[String],
-    options: &ChatOptions,
-) -> CliResult<u8> {
+    quiet: bool,
+) -> CliResult<(String, Vec<GuidedToolCall>)> {
     let loaded = load_config(cli)?;
     require_valid(&loaded)?;
     let cfg = &loaded.config;
@@ -1327,7 +1368,7 @@ pub(crate) fn scan_command(
         .map(|g| g.tool.as_str())
         .collect::<Vec<_>>()
         .join(", then ");
-    if !cli.quiet {
+    if !quiet {
         eprintln!(
             "rustysec: scan plan for {target}: {steps} (deterministic, executed by Rust; one synthesis call){}; rate cap {} req/s; approvals per autonomy; target lists are generated from scope",
             if skipped.is_empty() {
@@ -1341,11 +1382,19 @@ pub(crate) fn scan_command(
     let prompt = format!(
         "Summarize the deterministic scanner results for the in-scope target {target} (steps: {steps}). Cite evidence IDs, disclose errors, blocked steps, and cache status, and never invent results or widen scope."
     );
+    Ok((prompt, guided))
+}
+pub(crate) fn scan_command(
+    cli: &Cli,
+    target: &str,
+    tools: &[String],
+    options: &ChatOptions,
+) -> CliResult<u8> {
+    let (prompt, guided) = guided_scan_plan(cli, target, tools, cli.quiet)?;
     let mut options = options.clone();
     options.guided_tools = guided;
-    let options = &options;
     let words: Vec<String> = prompt.split_whitespace().map(|w| w.to_string()).collect();
-    chat_command(cli, &words, options)
+    chat_command(cli, &words, &options)
 }
 
 /// Discovery roots in precedence order (D3-2): --skills-dir flags →
@@ -2451,6 +2500,16 @@ fn usage_command(cli: &Cli, session: &Option<String>, since: &Option<String>) ->
 }
 // ------------------------------------------------------------------ chat ---
 
+/// Phase 9 TUI hooks: when present, task output goes to the UI
+/// bridge instead of stdout/stderr, approvals come from the modal
+/// bridge, and cancellation is cooperative (D9-16). The agent loop,
+/// gate, budgets, and accounting are identical to the CLI path.
+pub(crate) struct UiHooks {
+    pub(crate) on_event: Arc<dyn Fn(&AgentEvent) + Send + Sync>,
+    pub(crate) approval: Option<Box<dyn ApprovalHandler + Send>>,
+    pub(crate) cancel: CancelToken,
+}
+
 pub(crate) struct ChatContext {
     pub(crate) loaded: Loaded,
     pub(crate) tier: Tier,
@@ -2497,6 +2556,26 @@ pub(crate) struct ChatContext {
     pub(crate) title_set: bool,
     /// Last plain-chat assistant text (checkpoint on interrupt).
     pub(crate) last_plain_text: String,
+    /// Phase 9 TUI hooks (None on the CLI path).
+    pub(crate) ui: Option<UiHooks>,
+    /// Per-task guided pins set by the TUI backend (scan/audit forms).
+    pub(crate) next_guided: Option<Vec<GuidedToolCall>>,
+    /// Persistent plain-chat history for TUI submits.
+    #[cfg(feature = "tui")]
+    pub(crate) plain_history: Vec<Message>,
+    /// Last task outcome summary/termination/exit (TUI Finished event).
+    pub(crate) last_summary: String,
+    pub(crate) last_termination: String,
+    pub(crate) last_exit: u8,
+    pub(crate) last_tool_calls: u64,
+    pub(crate) last_blocked_calls: u64,
+    pub(crate) last_cache_hits: u64,
+}
+
+impl ChatContext {
+    pub(crate) fn suppress_output(&self) -> bool {
+        self.ui.is_some()
+    }
 }
 
 /// Storage-backed audit sink: approvals, executions, audit events (SEC-8).
@@ -2758,37 +2837,22 @@ fn read_approval(prompt: &str) -> ApprovalDecision {
     ApprovalDecision::Deny
 }
 
-pub(crate) fn chat_command(
+/// Prepare a chat/agent context: config, scope, resume pre-checks
+/// (zero provider calls on failure), provider construction, session
+/// and gate setup. Shared by the chat, scan, and audit commands and
+/// the Phase 9 TUI backend (which calls this only on submit, never
+/// while browsing). The `ui` hooks suppress terminal output and
+/// route events, approvals, and cancellation to the TUI bridge.
+pub(crate) fn prepare_chat(
     cli: &Cli,
-    prompt_words: &[String],
     options: &ChatOptions,
-) -> CliResult<u8> {
+    one_shot: Option<&str>,
+    ui: Option<UiHooks>,
+) -> CliResult<ChatContext> {
     let loaded = load_config(cli)?;
     require_valid(&loaded)?;
     init_logging(cli, &loaded);
-
-    // Determine input mode.
-    let prompt_arg = if prompt_words.is_empty() {
-        None
-    } else {
-        Some(prompt_words.join(" "))
-    };
-    let stdin_is_tty = std::io::stdin().is_terminal();
-    let mut piped: Option<String> = None;
-    if prompt_arg.is_none() && !stdin_is_tty {
-        let mut buf = String::new();
-        let _ = std::io::stdin().read_to_string(&mut buf);
-        if !buf.trim().is_empty() {
-            piped = Some(buf.trim().to_string());
-        }
-    }
-    let one_shot = prompt_arg.or(piped);
-    if cli.json && one_shot.is_none() {
-        return Err(CliError::new(
-            2,
-            "--json requires a one-shot prompt (argument or piped stdin), not the REPL",
-        ));
-    }
+    let suppress = ui.is_some();
 
     // Resolve tier/model/mode/autonomy.
     let cfg = &loaded.config;
@@ -3015,7 +3079,7 @@ pub(crate) fn chat_command(
     // not need provider tool-calling; synthesis advertises no tools.
     let tools_enabled =
         !options.no_tools && (cfg.provider.tool_calling || !options.guided_tools.is_empty());
-    if !cfg.provider.tool_calling && !options.no_tools && !cli.quiet {
+    if !cfg.provider.tool_calling && !options.no_tools && !cli.quiet && !suppress {
         eprintln!("rustysec: provider.tool_calling = false; running plain chat without tools");
     }
 
@@ -3218,7 +3282,7 @@ pub(crate) fn chat_command(
             if let Some(title) = &options.title {
                 let _ = store.rename_session(&session_id, Some(title));
                 title_set = true;
-            } else if let Some(prompt) = &one_shot {
+            } else if let Some(prompt) = one_shot {
                 let _ = store.rename_session(&session_id, Some(&phase6_cli::auto_title(prompt)));
                 title_set = true;
             }
@@ -3359,7 +3423,7 @@ pub(crate) fn chat_command(
         .next()
         .unwrap_or("")
         .to_string();
-    if !cli.quiet && !cli.json {
+    if !suppress && !cli.quiet && !cli.json {
         eprintln!(
             "rustysec: provider={host} model={model} tier={tier} mode={mode} autonomy={autonomy} session={session_id} tools={}",
             if tools_enabled { "on" } else { "off" }
@@ -3425,7 +3489,7 @@ pub(crate) fn chat_command(
         phase6_cli::build_resume_context(&store, session, resume_local_only)
     });
 
-    let mut ctx = ChatContext {
+    let ctx = ChatContext {
         loaded,
         tier,
         model,
@@ -3459,7 +3523,53 @@ pub(crate) fn chat_command(
         task_started_at: rustysec_core::now_rfc3339(),
         title_set,
         last_plain_text: String::new(),
+        ui,
+        next_guided: None,
+        #[cfg(feature = "tui")]
+        plain_history: Vec::new(),
+        last_summary: String::new(),
+        last_termination: String::new(),
+        last_exit: 0,
+        last_tool_calls: 0,
+        last_blocked_calls: 0,
+        last_cache_hits: 0,
     };
+    Ok(ctx)
+}
+
+pub(crate) fn chat_command(
+    cli: &Cli,
+    prompt_words: &[String],
+    options: &ChatOptions,
+) -> CliResult<u8> {
+    let loaded = load_config(cli)?;
+    require_valid(&loaded)?;
+    init_logging(cli, &loaded);
+
+    // Determine input mode.
+    let prompt_arg = if prompt_words.is_empty() {
+        None
+    } else {
+        Some(prompt_words.join(" "))
+    };
+    let stdin_is_tty = std::io::stdin().is_terminal();
+    let mut piped: Option<String> = None;
+    if prompt_arg.is_none() && !stdin_is_tty {
+        let mut buf = String::new();
+        let _ = std::io::stdin().read_to_string(&mut buf);
+        if !buf.trim().is_empty() {
+            piped = Some(buf.trim().to_string());
+        }
+    }
+    let one_shot = prompt_arg.or(piped);
+    if cli.json && one_shot.is_none() {
+        return Err(CliError::new(
+            2,
+            "--json requires a one-shot prompt (argument or piped stdin), not the REPL",
+        ));
+    }
+
+    let mut ctx = prepare_chat(cli, options, one_shot.as_deref(), None)?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -3521,7 +3631,35 @@ pub(crate) fn chat_command(
         }
         let _ = store.finish_session(&ctx.session_id, "idle");
     }
+    finish_chat_session(&ctx, &result);
     result
+}
+
+/// Phase 6 finish semantics: process exit moves the session to
+/// idle (resumable), never closed.
+pub(crate) fn finish_chat_session(ctx: &ChatContext, result: &CliResult<u8>) {
+    let (task_status, reason) = match &result {
+        Ok(130) => ("interrupted", Some("interrupted")),
+        Ok(0) => ("completed", None),
+        Ok(_) => ("failed", Some("terminated")),
+        Err(e) if e.code == 130 => ("interrupted", Some("interrupted")),
+        Err(_) => ("failed", Some("error")),
+    };
+    if let Ok(store) = ctx.store.lock() {
+        let still_active = store
+            .session_tasks(&ctx.session_id)
+            .map(|tasks| {
+                tasks
+                    .iter()
+                    .find(|t| t.id == ctx.task_id)
+                    .is_some_and(|t| t.status == "active")
+            })
+            .unwrap_or(false);
+        if still_active {
+            let _ = store.finish_task(&ctx.task_id, task_status, reason);
+        }
+        let _ = store.finish_session(&ctx.session_id, "idle");
+    }
 }
 
 /// Phase 6 per-turn task setup: each REPL/plain/agent turn is its
@@ -3554,7 +3692,7 @@ fn ensure_task(ctx: &mut ChatContext, prompt: &str) -> CliResult<()> {
 /// Retrieve + disclose long-term memory for this prompt (Phase 6).
 fn refresh_memory(cli: &Cli, ctx: &mut ChatContext, prompt: &str) {
     let (segment, count, tokens) = phase6_cli::retrieve_memory_context(ctx, prompt);
-    if count > 0 && !cli.quiet && !cli.json {
+    if count > 0 && !cli.quiet && !cli.json && !ctx.suppress_output() {
         eprintln!("[memory: {count} item(s) injected, ~{tokens} est. tokens, advisory only]");
     }
     ctx.memory_context = segment;
@@ -3586,6 +3724,12 @@ fn plain_turn(
         Err(e) if e.code == 4 => (e.message.clone(), "budget-exhausted", 4),
         Err(e) => (e.message.clone(), "provider-error", e.code),
     };
+    ctx.last_summary = format!("task {termination}");
+    ctx.last_termination = termination.to_string();
+    ctx.last_exit = exit_code;
+    ctx.last_tool_calls = 0;
+    ctx.last_blocked_calls = 0;
+    ctx.last_cache_hits = ctx.cache_stats.hits();
     phase6_cli::checkpoint_task(
         ctx,
         &phase6_cli::Checkpoint {
@@ -3629,7 +3773,7 @@ fn run_agent_task(
     // Stat-based index freshness (D3-12): rescan when files changed.
     if let Some(index) = &ctx.skill_index {
         if index.is_stale() {
-            if !cli.quiet && !cli.json {
+            if !cli.quiet && !cli.json && !ctx.suppress_output() {
                 eprintln!("[skills index stale; rescanning]");
             }
             ctx.skill_index = Some(scan_skills(
@@ -3664,10 +3808,10 @@ fn run_agent_task(
         max_context_tokens: cfg.context.max_context_tokens,
         compression_trigger_fraction: cfg.context.compression_trigger_fraction,
         optimization: OptimizationProfile::Optimized,
-        guided_tools: if ctx.tasks_started <= 1 {
-            ctx.options.guided_tools.clone()
-        } else {
-            Vec::new()
+        guided_tools: match ctx.next_guided.take() {
+            Some(guided) => guided,
+            None if ctx.tasks_started <= 1 => ctx.options.guided_tools.clone(),
+            None => Vec::new(),
         },
         skills: ctx.skill_index.as_ref().map(|index| SkillEngineConfig {
             index: index.clone(),
@@ -3717,16 +3861,22 @@ fn run_agent_task(
         let _ = std::io::stdout().flush();
     }
     let json = cli.json;
-    let quiet = cli.quiet;
+    let quiet = cli.quiet || ctx.suppress_output();
+    let ui_sink = ctx.ui.as_ref().map(|ui| ui.on_event.clone());
     let streamed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let streamed_cb = streamed.clone();
     let audit_store = ctx.store.clone();
     let audit_session = ctx.session_id.clone();
     let audit_task = task_id.clone();
-    let events: EventHandler = Arc::new(Mutex::new(move |event: &AgentEvent| match event {
-        AgentEvent::ContextAssembled { segments, routing } => {
-            if let Ok(store) = audit_store.lock() {
-                let _ = store.insert_audit_event(&AuditEventRow {
+    let events: EventHandler = Arc::new(Mutex::new(move |event: &AgentEvent| {
+        // TUI bridge first (audit + CLI rendering below unchanged).
+        if let Some(sink) = &ui_sink {
+            sink(event);
+        }
+        match event {
+            AgentEvent::ContextAssembled { segments, routing } => {
+                if let Ok(store) = audit_store.lock() {
+                    let _ = store.insert_audit_event(&AuditEventRow {
                     id: rustysec_core::new_id("aud"),
                     session_id: Some(audit_session.clone()),
                     task_id: Some(audit_task.clone()),
@@ -3737,204 +3887,207 @@ fn run_agent_task(
                     .to_string(),
                     created_at: rustysec_core::now_rfc3339(),
                 });
-                if let Some(decision) = routing {
-                    let _ = store.insert_audit_event(&AuditEventRow {
-                        id: rustysec_core::new_id("aud"),
-                        session_id: Some(audit_session.clone()),
-                        task_id: Some(audit_task.clone()),
-                        event_type: "skill_routed".to_string(),
-                        detail_redacted_json: serde_json::to_string(decision).unwrap_or_default(),
-                        created_at: rustysec_core::now_rfc3339(),
-                    });
-                    for name in &decision.selected {
+                    if let Some(decision) = routing {
                         let _ = store.insert_audit_event(&AuditEventRow {
                             id: rustysec_core::new_id("aud"),
                             session_id: Some(audit_session.clone()),
                             task_id: Some(audit_task.clone()),
-                            event_type: "skill_loaded".to_string(),
-                            detail_redacted_json: serde_json::json!({"skill": name}).to_string(),
+                            event_type: "skill_routed".to_string(),
+                            detail_redacted_json: serde_json::to_string(decision)
+                                .unwrap_or_default(),
                             created_at: rustysec_core::now_rfc3339(),
                         });
+                        for name in &decision.selected {
+                            let _ = store.insert_audit_event(&AuditEventRow {
+                                id: rustysec_core::new_id("aud"),
+                                session_id: Some(audit_session.clone()),
+                                task_id: Some(audit_task.clone()),
+                                event_type: "skill_loaded".to_string(),
+                                detail_redacted_json: serde_json::json!({"skill": name})
+                                    .to_string(),
+                                created_at: rustysec_core::now_rfc3339(),
+                            });
+                        }
                     }
                 }
-            }
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "event": "context_assembled",
-                        "segments": segments.iter().map(|s| s.manifest_json()).collect::<Vec<_>>(),
-                        "routing": routing,
-                    })
-                );
-                let _ = std::io::stdout().flush();
-            } else if !quiet {
-                match routing {
-                    Some(decision) if !decision.selected.is_empty() => {
-                        eprintln!("[skills routed: {}]", decision.selected.join(", "));
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "event": "context_assembled",
+                            "segments": segments.iter().map(|s| s.manifest_json()).collect::<Vec<_>>(),
+                            "routing": routing,
+                        })
+                    );
+                    let _ = std::io::stdout().flush();
+                } else if !quiet {
+                    match routing {
+                        Some(decision) if !decision.selected.is_empty() => {
+                            eprintln!("[skills routed: {}]", decision.selected.join(", "));
+                        }
+                        Some(_) => eprintln!("[skills routed: none]"),
+                        None => {}
                     }
-                    Some(_) => eprintln!("[skills routed: none]"),
-                    None => {}
+                    let total: u64 = segments.iter().map(|s| s.est_tokens).sum();
+                    eprintln!(
+                        "[context: {} segments, ~{total} est. tokens]",
+                        segments.len()
+                    );
                 }
-                let total: u64 = segments.iter().map(|s| s.est_tokens).sum();
-                eprintln!(
-                    "[context: {} segments, ~{total} est. tokens]",
-                    segments.len()
-                );
             }
-        }
-        AgentEvent::Classification(c) => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "event": "classification",
-                        "category": c.category,
-                        "needs_tools": c.needs_tools,
-                        "reason": c.reason,
-                    })
-                );
-                let _ = std::io::stdout().flush();
-            } else if !quiet {
-                eprintln!(
-                    "[classification {} · tools={} · {}]",
-                    c.category, c.needs_tools, c.reason
-                );
+            AgentEvent::Classification(c) => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "event": "classification",
+                            "category": c.category,
+                            "needs_tools": c.needs_tools,
+                            "reason": c.reason,
+                        })
+                    );
+                    let _ = std::io::stdout().flush();
+                } else if !quiet {
+                    eprintln!(
+                        "[classification {} · tools={} · {}]",
+                        c.category, c.needs_tools, c.reason
+                    );
+                }
             }
-        }
-        AgentEvent::AssistantDelta(text) => {
-            streamed_cb.store(true, std::sync::atomic::Ordering::Relaxed);
-            if !json {
-                print!("{text}");
-                let _ = std::io::stdout().flush();
+            AgentEvent::AssistantDelta(text) => {
+                streamed_cb.store(true, std::sync::atomic::Ordering::Relaxed);
+                if !json {
+                    print!("{text}");
+                    let _ = std::io::stdout().flush();
+                }
             }
-        }
-        AgentEvent::ToolProposed { tool, target } => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "event": "tool_proposed",
-                        "tool": tool,
-                        "target": target,
-                    })
-                );
-                let _ = std::io::stdout().flush();
-            } else if !quiet {
-                eprintln!("[tool proposed: {tool}]");
+            AgentEvent::ToolProposed { tool, target } => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "event": "tool_proposed",
+                            "tool": tool,
+                            "target": target,
+                        })
+                    );
+                    let _ = std::io::stdout().flush();
+                } else if !quiet {
+                    eprintln!("[tool proposed: {tool}]");
+                }
             }
-        }
-        AgentEvent::ToolResult {
-            envelope,
-            approval_decision,
-        } => {
-            if json {
-                let blocked = envelope.status == rustysec_tools::Status::Blocked;
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "event": if blocked { "tool_blocked" } else { "tool_result" },
-                        "envelope": envelope,
-                        "approval_decision": approval_decision,
-                    })
-                );
-                let _ = std::io::stdout().flush();
-            } else if !quiet {
-                eprintln!(
-                    "[tool {} {}: {}{}]",
-                    envelope.tool,
-                    envelope.status.as_str(),
-                    envelope.summary,
-                    envelope
-                        .evidence_id
-                        .as_ref()
-                        .map(|e| format!(" · evidence {e}"))
-                        .unwrap_or_default()
-                );
+            AgentEvent::ToolResult {
+                envelope,
+                approval_decision,
+            } => {
+                if json {
+                    let blocked = envelope.status == rustysec_tools::Status::Blocked;
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "event": if blocked { "tool_blocked" } else { "tool_result" },
+                            "envelope": envelope,
+                            "approval_decision": approval_decision,
+                        })
+                    );
+                    let _ = std::io::stdout().flush();
+                } else if !quiet {
+                    eprintln!(
+                        "[tool {} {}: {}{}]",
+                        envelope.tool,
+                        envelope.status.as_str(),
+                        envelope.summary,
+                        envelope
+                            .evidence_id
+                            .as_ref()
+                            .map(|e| format!(" · evidence {e}"))
+                            .unwrap_or_default()
+                    );
+                }
             }
-        }
-        AgentEvent::Usage { event, recorded } => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "event": "usage",
-                        "phase": event.phase,
-                        "model": event.model,
-                        "tier": event.tier.as_str(),
-                        "input_tokens": event.input_tokens,
-                        "output_tokens": event.output_tokens,
-                        "cached_tokens": event.cached_tokens,
-                        "estimated": event.estimated,
-                        "estimated_cost_usd": recorded.cost_usd,
-                        "record": recorded.json,
-                    })
-                );
-                let _ = std::io::stdout().flush();
-            } else if !quiet {
-                eprintln!(
-                    "[tokens phase={} in={} out={} cached={}{} · {} · model={} tier={}]",
-                    event.phase,
-                    event.input_tokens,
-                    event.output_tokens,
-                    event.cached_tokens,
-                    if event.estimated { " estimated" } else { "" },
-                    fmt_cost(recorded.cost_usd, recorded.priced),
-                    event.model,
-                    event.tier,
-                );
+            AgentEvent::Usage { event, recorded } => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "event": "usage",
+                            "phase": event.phase,
+                            "model": event.model,
+                            "tier": event.tier.as_str(),
+                            "input_tokens": event.input_tokens,
+                            "output_tokens": event.output_tokens,
+                            "cached_tokens": event.cached_tokens,
+                            "estimated": event.estimated,
+                            "estimated_cost_usd": recorded.cost_usd,
+                            "record": recorded.json,
+                        })
+                    );
+                    let _ = std::io::stdout().flush();
+                } else if !quiet {
+                    eprintln!(
+                        "[tokens phase={} in={} out={} cached={}{} · {} · model={} tier={}]",
+                        event.phase,
+                        event.input_tokens,
+                        event.output_tokens,
+                        event.cached_tokens,
+                        if event.estimated { " estimated" } else { "" },
+                        fmt_cost(recorded.cost_usd, recorded.priced),
+                        event.model,
+                        event.tier,
+                    );
+                }
             }
-        }
-        AgentEvent::Budget(budget_event) => {
-            let (event_type, detail) = match budget_event {
-                BudgetEvent::SoftWarning {
-                    which,
-                    limit,
-                    used,
-                    fraction,
-                } => (
-                    "budget_warning",
-                    serde_json::json!({
-                        "which": which.as_str(), "limit": limit, "used": used,
-                        "fraction": fraction,
-                    }),
-                ),
-                BudgetEvent::HardExceeded { which, limit, used } => (
-                    "budget_exhausted",
-                    serde_json::json!({
-                        "which": which.as_str(), "limit": limit, "used": used,
-                    }),
-                ),
-            };
-            insert_audit(
-                &audit_store,
-                &audit_session,
-                &audit_task,
-                event_type,
-                detail.clone(),
-            );
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({"event": event_type, "detail": detail})
-                );
-                let _ = std::io::stdout().flush();
-            } else if !quiet {
-                match budget_event {
+            AgentEvent::Budget(budget_event) => {
+                let (event_type, detail) = match budget_event {
                     BudgetEvent::SoftWarning {
                         which,
                         limit,
                         used,
                         fraction,
-                    } => eprintln!(
-                        "[budget warning: {} {used}/{limit} tokens ({:.0}%)]",
-                        which.as_str(),
-                        fraction * 100.0
+                    } => (
+                        "budget_warning",
+                        serde_json::json!({
+                            "which": which.as_str(), "limit": limit, "used": used,
+                            "fraction": fraction,
+                        }),
                     ),
-                    BudgetEvent::HardExceeded { which, limit, used } => eprintln!(
-                        "[budget exhausted: {} {used}/{limit} tokens]",
-                        which.as_str()
+                    BudgetEvent::HardExceeded { which, limit, used } => (
+                        "budget_exhausted",
+                        serde_json::json!({
+                            "which": which.as_str(), "limit": limit, "used": used,
+                        }),
                     ),
+                };
+                insert_audit(
+                    &audit_store,
+                    &audit_session,
+                    &audit_task,
+                    event_type,
+                    detail.clone(),
+                );
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"event": event_type, "detail": detail})
+                    );
+                    let _ = std::io::stdout().flush();
+                } else if !quiet {
+                    match budget_event {
+                        BudgetEvent::SoftWarning {
+                            which,
+                            limit,
+                            used,
+                            fraction,
+                        } => eprintln!(
+                            "[budget warning: {} {used}/{limit} tokens ({:.0}%)]",
+                            which.as_str(),
+                            fraction * 100.0
+                        ),
+                        BudgetEvent::HardExceeded { which, limit, used } => eprintln!(
+                            "[budget exhausted: {} {used}/{limit} tokens]",
+                            which.as_str()
+                        ),
+                    }
                 }
             }
         }
@@ -3946,7 +4099,14 @@ fn run_agent_task(
         provider_kind: cfg.provider.kind.clone(),
         pricing: cfg.models.pricing,
     };
-    let mut approval = CliApproval { json: cli.json };
+    // Approval handler: TUI modal bridge when wired, else the CLI
+    // prompt (identical gate/audit semantics either way, SEC-5).
+    let mut ui_approval = ctx.ui.as_mut().and_then(|ui| ui.approval.take());
+    let mut cli_approval = CliApproval { json: cli.json };
+    let approval: &mut (dyn ApprovalHandler + Send) = match ui_approval.as_deref_mut() {
+        Some(handler) => handler,
+        None => &mut cli_approval,
+    };
     let history: Vec<Message> = ctx
         .agent_history
         .iter()
@@ -3978,16 +4138,28 @@ fn run_agent_task(
         .with_evidence_provider(Arc::new(StoreEvidenceProvider {
             store: ctx.store.clone(),
         }));
+    if let Some(ui) = &ctx.ui {
+        agent = agent.with_cancel(ui.cancel.clone());
+    }
     let outcome = runtime.block_on(agent.run_task(
         &ctx.provider,
         prompt,
         &history,
-        &mut approval,
+        approval,
         &mut recorder,
         &events,
         session_tokens,
     ));
+    if let (Some(ui), Some(handler)) = (ctx.ui.as_mut(), ui_approval.take()) {
+        ui.approval = Some(handler);
+    }
     let exit = outcome.termination.exit_code();
+    ctx.last_summary = outcome.summary.clone();
+    ctx.last_termination = outcome.termination.as_str().to_string();
+    ctx.last_exit = exit;
+    ctx.last_tool_calls = outcome.tool_calls;
+    ctx.last_blocked_calls = outcome.blocked_calls;
+    ctx.last_cache_hits = outcome.cache_hits;
     if cli.json {
         println!(
             "{}",
@@ -4016,7 +4188,7 @@ fn run_agent_task(
             })
         );
         let _ = std::io::stdout().flush();
-    } else {
+    } else if !ctx.suppress_output() {
         if streamed.load(std::sync::atomic::Ordering::Relaxed) {
             println!();
         } else if !outcome.final_text.is_empty() {
@@ -4185,7 +4357,7 @@ fn surface_budget_events(cli: &Cli, ctx: &ChatContext, events: &[BudgetEvent]) {
             event_type,
             detail,
         );
-        if !cli.quiet {
+        if !cli.quiet && !ctx.suppress_output() {
             match event {
                 BudgetEvent::SoftWarning {
                     which,
@@ -4300,7 +4472,7 @@ fn usage_line(cli: &Cli, ctx: &ChatContext, line: UsageLine) {
         retries,
         fallback,
     } = line;
-    if cli.quiet || cli.json {
+    if cli.quiet || cli.json || ctx.suppress_output() {
         return;
     }
     let totals = ctx
@@ -4367,7 +4539,7 @@ async fn send_message(
             });
         }
     }
-    if !cli.json && !cli.quiet {
+    if !cli.json && !cli.quiet && !ctx.suppress_output() {
         if let Some(decision) = &routing {
             if !decision.selected.is_empty() {
                 eprintln!("[skills routed: {}]", decision.selected.join(", "));
@@ -4422,9 +4594,13 @@ async fn send_message(
     let request = CompletionRequest::new(ctx.model.clone(), assembled.messages);
     let partial = Arc::new(Mutex::new(String::new()));
     let partial_cb = partial.clone();
-    let print_deltas = !cli.json;
+    let print_deltas = !cli.json && !ctx.suppress_output();
+    let ui_sink = ctx.ui.as_ref().map(|ui| ui.on_event.clone());
     let mut on_delta = move |delta: &str| {
         partial_cb.lock().unwrap().push_str(delta);
+        if let Some(sink) = &ui_sink {
+            sink(&AgentEvent::AssistantDelta(delta.to_string()));
+        }
         if print_deltas {
             print!("{delta}");
             let _ = std::io::stdout().flush();
@@ -4433,9 +4609,16 @@ async fn send_message(
     let start = Instant::now();
     let stream_fut = ctx.provider.stream(&request, &mut on_delta);
     tokio::pin!(stream_fut);
+    let cancel_token = ctx.ui.as_ref().map(|ui| ui.cancel.clone());
     let result = tokio::select! {
         biased;
         _ = tokio::signal::ctrl_c() => None,
+        _ = async {
+            match &cancel_token {
+                Some(token) => token.wait_cancelled().await,
+                None => std::future::pending::<()>().await,
+            }
+        } => None,
         outcome = &mut stream_fut => Some(outcome),
     };
     match result {
@@ -4445,7 +4628,9 @@ async fn send_message(
             if print_deltas && !partial_text.is_empty() {
                 println!();
             }
-            eprintln!("rustysec: interrupted; partial response preserved");
+            if !ctx.suppress_output() {
+                eprintln!("rustysec: interrupted; partial response preserved");
+            }
             let output_est = estimate_tokens(&partial_text);
             let (usage_json, priced, _) = record_usage(
                 ctx,
@@ -4484,7 +4669,7 @@ async fn send_message(
             if print_deltas {
                 println!();
             }
-            if !outcome.tool_calls.is_empty() {
+            if !outcome.tool_calls.is_empty() && !ctx.suppress_output() {
                 eprintln!(
                     "rustysec: warning: provider returned {} tool call(s) although none were offered; nothing was executed (--no-tools / tool_calling off)",
                     outcome.tool_calls.len()

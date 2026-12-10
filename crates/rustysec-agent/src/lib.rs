@@ -425,6 +425,38 @@ fn budget_stop_outcome(
     }
 }
 
+/// Cooperative cancellation (Phase 9 TUI Esc/Ctrl-C, D9-16; the CLI
+/// Ctrl-C signal path is unchanged). Setting the flag also trips
+/// the gate cancel flag at the next check so tool subprocesses
+/// stop; `notify` wakes a streaming provider call immediately.
+#[derive(Clone, Default)]
+pub struct CancelToken {
+    flag: Arc<std::sync::atomic::AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn cancel(&self) {
+        self.flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.notify.notify_waiters();
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub fn reset(&self) {
+        self.flag.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+    pub async fn wait_cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        self.notify.notified().await;
+    }
+}
+
 pub struct Agent<'a> {
     pub config: AgentConfig,
     pub gate: &'a mut PolicyGate,
@@ -432,6 +464,7 @@ pub struct Agent<'a> {
     /// start (optimized profile only; baseline/phase3 never install).
     cache: Option<(Box<dyn ToolCache>, CacheSettings)>,
     evidence_provider: Option<Arc<dyn EvidenceProvider>>,
+    cancel: Option<CancelToken>,
 }
 
 impl<'a> Agent<'a> {
@@ -441,7 +474,18 @@ impl<'a> Agent<'a> {
             gate,
             cache: None,
             evidence_provider: None,
+            cancel: None,
         }
+    }
+
+    /// Install a cooperative cancellation token (TUI bridge).
+    pub fn with_cancel(mut self, cancel: CancelToken) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    fn cancel_requested(&self) -> bool {
+        self.cancel.as_ref().is_some_and(|c| c.is_cancelled())
     }
 
     /// Install the tool-output cache backend (CLI implements it over
@@ -870,6 +914,13 @@ impl<'a> Agent<'a> {
             let mut proposals: Vec<ToolCallProposal> = Vec::new();
             let mut policy_block: Option<String> = None;
             for (i, pin) in pins.iter().enumerate() {
+                if self.cancel_requested() {
+                    self.gate
+                        .cancel
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    policy_block = Some("cancelled by user".into());
+                    break;
+                }
                 let mut arguments = pin.arguments.clone();
                 if pin.targets_from_previous
                     && let Some(prev) = guided_envelopes.last()
@@ -1005,7 +1056,9 @@ impl<'a> Agent<'a> {
                 });
             }
             let any_ok = guided_envelopes.iter().any(|e| e.status == Status::Ok);
-            let pre_termination = if policy_block.is_some() {
+            let pre_termination = if self.cancel_requested() {
+                Some(TerminationReason::UserCancelled)
+            } else if policy_block.is_some() {
                 Some(TerminationReason::PolicyBlocked)
             } else if !any_ok {
                 Some(TerminationReason::ToolFailure)
@@ -1072,6 +1125,13 @@ impl<'a> Agent<'a> {
         );
 
         'outer: loop {
+            if self.cancel_requested() {
+                self.gate
+                    .cancel
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                termination = TerminationReason::UserCancelled;
+                break;
+            }
             if steps >= self.config.max_steps {
                 termination = TerminationReason::StepLimit;
                 break;
@@ -1168,9 +1228,16 @@ impl<'a> Agent<'a> {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let stream_fut = provider.stream(&request, &mut delta);
             tokio::pin!(stream_fut);
+            let cancel_token = self.cancel.clone();
             let result = tokio::select! {
                 biased;
                 _ = tokio::signal::ctrl_c() => None,
+                _ = async {
+                    match &cancel_token {
+                        Some(token) => token.wait_cancelled().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => None,
                 _ = tokio::time::sleep(remaining) => Some(Err(rustysec_providers::ProviderFailure {
                     error: ProviderError::Timeout { stage: "task" },
                     usage: None,

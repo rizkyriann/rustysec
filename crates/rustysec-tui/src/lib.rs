@@ -1,24 +1,32 @@
 //! RustySec terminal UI (Phase 9, FR-CLI-4; plan D9-1..D9-16).
 //!
-//! Part 1: crate + `rustysec tui` entry, terminal lifecycle, pure
-//! App state machine, read-only screens (Dashboard/Usage, Sessions,
+//! Crate + `rustysec tui` entry, terminal lifecycle, pure App state
+//! machine, screens (Dashboard/Usage, live Agent, Sessions,
 //! Findings, Tools doctor, Scope viewer + matcher test, Report
-//! preview), Agent placeholder prompt/scrollback, help overlay, and
-//! the approval modal state machine with its safety rules.
+//! preview/export), help overlay, and the approval modal with its
+//! safety rules (Phase 9 parts 1+2).
 //!
-//! Part 2 wires the live agent screen, the `ApprovalHandler`
-//! bridge, and actions (session/finding/report) to the same core
-//! APIs the CLI uses. The TUI is a renderer, not a second core:
-//! no policy logic, no provider calls while browsing (zero tokens).
+//! The live agent screen, approval bridge, and actions run through
+//! a CLI-owned [`Backend`] over the same core APIs the CLI uses.
+//! The TUI is a renderer, not a second core: no policy logic, no
+//! provider construction or calls while browsing (zero tokens).
 
 pub mod app;
+pub mod bridge;
 pub mod data;
 pub mod keys;
 pub mod render;
 pub mod sanitize;
 pub mod theme;
 
-pub use app::{App, ApprovalPrompt, Effect, Header, Screen, UiEvent, update};
+pub use app::{
+    ActionRequest, App, ApprovalPrompt, ConfirmPrompt, Effect, Form, FormKind, Header, Screen,
+    UiEvent, update,
+};
+pub use bridge::{
+    ActionOutcome, AgentUiEvent, ApprovalBridge, Backend, BridgeControl, EventBridge, NoBackend,
+    SubmitRequest, TuiApprovalHandler, coalesce,
+};
 pub use data::{DataPatch, Loader, Snapshot};
 pub use keys::Keymap;
 pub use theme::{Theme, ThemeKind};
@@ -52,6 +60,9 @@ pub struct TuiOptions {
     pub header: Header,
     pub report_type: String,
     pub report_format: String,
+    /// CLI-owned live backend (agent tasks + actions). Constructed
+    /// without a provider; provider construction happens on submit.
+    pub backend: Box<dyn Backend>,
 }
 
 /// No-TTY discipline (D9-10): stdin and stdout must both be TTYs.
@@ -170,12 +181,16 @@ pub fn run(options: TuiOptions) -> Result<u8, String> {
         .enable_all()
         .build()
         .map_err(|e| format!("cannot start async runtime ({e})"))?;
+    let mut backend = options.backend;
     let result = runtime.block_on(event_loop(
         &mut app,
         &loader,
+        &mut *backend,
         options.config.tui.mouse,
+        options.config.tui.approval_timeout_secs,
         started,
     ));
+    backend.shutdown();
     restore_terminal();
     if std::env::var_os("RUSTYSEC_TUI_TIMING").is_some() {
         // Measurement aid only (D9-13); printed after restore.
@@ -190,7 +205,9 @@ pub fn run(options: TuiOptions) -> Result<u8, String> {
 async fn event_loop(
     app: &mut App,
     loader: &Loader,
+    backend: &mut dyn Backend,
     mouse: bool,
+    approval_timeout_secs: u64,
     started: Instant,
 ) -> (Result<u8, String>, Result<u128, ()>) {
     let mut terminal = match enter_terminal(mouse) {
@@ -211,16 +228,12 @@ async fn event_loop(
     }
     first_frame_ms = Ok(started.elapsed().as_millis());
 
-    // Input via crossterm EventStream (event-stream feature) on a
-    // forwarding task; signals via Tokio. No tick timer (D9-11):
-    // the loop wakes only on input, signal, or effect results.
+    // Input on a detached reader thread (a spawn_blocking reader
+    // hung process exit after quit — found by PTY smoke in part 1).
+    // Agent events + approval requests arrive over bounded std
+    // channels, forwarded by detached threads into Tokio mpsc so
+    // the UI task select!s on everything with no tick timer (D9-11).
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
-    // Detached std thread, not spawn_blocking: runtime drop waits
-    // for blocking-pool tasks, and this reader blocks on stdin
-    // indefinitely — that would hang process exit after quit.
-    // Crossterm's internal reader multiplexes stdin + resize +
-    // paste. The EventStream feature is enabled for the part-2
-    // async bridge; part 1 keeps input off the UI task either way.
     std::thread::spawn(move || {
         while let Ok(event) = crossterm::event::read() {
             if tx.send(event).is_err() {
@@ -228,38 +241,99 @@ async fn event_loop(
             }
         }
     });
+    let (event_bridge, agent_rx) = EventBridge::channel();
+    let (agent_tx, mut agent_events) = tokio::sync::mpsc::unbounded_channel::<Vec<AgentUiEvent>>();
+    std::thread::spawn(move || {
+        while let Ok(first) = agent_rx.recv() {
+            // Drain + coalesce deltas before waking the UI: bounded
+            // redraw rate during streaming (§5.3), nothing dropped.
+            let mut batch = vec![first];
+            while batch.len() < 512 {
+                match agent_rx.try_recv() {
+                    Ok(event) => batch.push(event),
+                    Err(_) => break,
+                }
+            }
+            if agent_tx.send(coalesce(batch)).is_err() {
+                break;
+            }
+        }
+    });
+    let (approval_bridge, approval_rx, control_rx) = ApprovalBridge::channel(approval_timeout_secs);
+    let (approval_tx, mut approval_msgs) =
+        tokio::sync::mpsc::unbounded_channel::<bridge::ApprovalBridgeMsg>();
+    std::thread::spawn(move || {
+        while let Ok(msg) = approval_rx.recv() {
+            if approval_tx.send(msg).is_err() {
+                break;
+            }
+        }
+    });
+    let (control_tx, mut control_msgs) = tokio::sync::mpsc::unbounded_channel::<BridgeControl>();
+    std::thread::spawn(move || {
+        while let Ok(msg) = control_rx.recv() {
+            if control_tx.send(msg).is_err() {
+                break;
+            }
+        }
+    });
+    // Pending approval replies by prompt id.
+    let mut approval_replies: std::collections::HashMap<
+        u64,
+        std::sync::mpsc::Sender<rustysec_tools::policy::ApprovalDecision>,
+    > = std::collections::HashMap::new();
+
     let mut sigterm =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
 
     let now_ms = |started: Instant| started.elapsed().as_millis() as u64;
     loop {
-        let event = tokio::select! {
+        // Collect one UI event, or a whole agent batch.
+        let mut ui_events: Vec<UiEvent> = Vec::new();
+        tokio::select! {
             biased;
             _ = async {
                 match sigterm.as_mut() {
                     Some(s) => { s.recv().await; }
                     None => std::future::pending::<()>().await,
                 }
-            } => UiEvent::Signal(now_ms(started)),
+            } => ui_events.push(UiEvent::Signal(now_ms(started))),
             _ = async {
                 match sigint.as_mut() {
                     Some(s) => { s.recv().await; }
                     None => std::future::pending::<()>().await,
                 }
-            } => UiEvent::Signal(now_ms(started)),
+            } => ui_events.push(UiEvent::Signal(now_ms(started))),
+            maybe = approval_msgs.recv() => if let Some(msg) = maybe {
+                approval_replies.insert(msg.prompt.id, msg.reply);
+                ui_events.push(UiEvent::Approval(msg.prompt, now_ms(started)));
+            },
+            maybe = control_msgs.recv() => match maybe {
+                Some(BridgeControl::ApprovalTimeout(id)) => {
+                    ui_events.push(UiEvent::ApprovalTimeout(id, now_ms(started)));
+                }
+                None => {}
+            },
+            maybe = agent_events.recv() => if let Some(batch) = maybe {
+                for event in batch {
+                    ui_events.push(UiEvent::Agent(event));
+                }
+            },
             maybe = rx.recv() => match maybe {
-                Some(Event::Key(key)) => UiEvent::Key(key, now_ms(started)),
-                Some(Event::Paste(text)) => UiEvent::Paste(text, now_ms(started)),
-                Some(Event::Mouse(mouse)) => UiEvent::Mouse(mouse, now_ms(started)),
-                Some(Event::Resize(w, h)) => UiEvent::Resize(w, h),
+                Some(Event::Key(key)) => ui_events.push(UiEvent::Key(key, now_ms(started))),
+                Some(Event::Paste(text)) => ui_events.push(UiEvent::Paste(text, now_ms(started))),
+                Some(Event::Mouse(mouse)) => ui_events.push(UiEvent::Mouse(mouse, now_ms(started))),
+                Some(Event::Resize(w, h)) => ui_events.push(UiEvent::Resize(w, h)),
                 Some(_) => continue,
                 None => break,
             },
-        };
-        let mut effects = app.update(event);
-        // Execute effects; data patches fold back through update.
-        // Bounded loop: refresh effects produce patches, not effects.
+        }
+        let mut effects = Vec::new();
+        for event in ui_events {
+            effects.extend(app.update(event));
+        }
+        // Execute effects; results fold back through update.
         let mut rounds = 0;
         while !effects.is_empty() && rounds < 8 {
             rounds += 1;
@@ -278,13 +352,39 @@ async fn event_loop(
                         };
                         next.extend(app.update(UiEvent::Data(patch)));
                     }
-                    Effect::SubmitPrompt(_) => {
-                        // Part 1 placeholder: App already noted in
-                        // scrollback that no provider call was made.
+                    Effect::Submit(request) => {
+                        if let Err(e) =
+                            backend.submit(request, event_bridge.clone(), approval_bridge.clone())
+                        {
+                            // Clean error in scrollback (e.g. no API
+                            // key): no task running, zero tokens.
+                            next.extend(app.update(UiEvent::Agent(AgentUiEvent::Failed(e))));
+                        }
                     }
-                    Effect::ApprovalDecision { .. } => {
-                        // Part 2 bridge delivers this to the gate;
-                        // part 1 has no approval producer.
+                    Effect::CancelTask => backend.cancel(),
+                    Effect::Action(action) => {
+                        let event = match backend.action(action) {
+                            Ok(outcome) => UiEvent::ActionDone {
+                                notice: outcome.notice,
+                                refresh: outcome.refresh,
+                                session_id: outcome.session_id,
+                                is_error: false,
+                            },
+                            Err(e) => UiEvent::ActionDone {
+                                notice: e,
+                                refresh: None,
+                                session_id: None,
+                                is_error: true,
+                            },
+                        };
+                        next.extend(app.update(event));
+                    }
+                    Effect::ApprovalDecision { id, decision } => {
+                        if let Some(reply) = approval_replies.remove(&id) {
+                            // Late decision after timeout: receiver
+                            // dropped, send fails, discarded.
+                            let _ = reply.send(decision);
+                        }
                     }
                 }
             }
@@ -321,8 +421,8 @@ fn refresh_patch(loader: &Loader, app: &App, screen: Screen) -> DataPatch {
         },
         Screen::Agent => DataPatch::Dashboard(loader.load_dashboard().unwrap_or_default()),
         Screen::Scope => {
-            // Scope file is operator-authored; reload is a no-op in
-            // part 1 (restart to pick up edits, like config).
+            // Scope file is operator-authored; reload is a no-op
+            // (restart to pick up edits, like config).
             DataPatch::Notice(
                 "scope is read at startup; restart to pick up scope file edits".to_string(),
             )
