@@ -49,6 +49,14 @@ pub struct ExternalSettings {
     pub auth: Option<std::sync::Arc<crate::auth::AuthMaterial>>,
     /// System Chrome for katana headless opt-in (DX-6).
     pub chrome_path: Option<PathBuf>,
+    /// Operator-supplied local ffuf wordlist (DX-7); never
+    /// model-settable, never downloaded.
+    pub ffuf_wordlist: Option<PathBuf>,
+    /// ffuf wordlist entry cap (<= 100_000, DX-7).
+    pub ffuf_max_wordlist_entries: u64,
+    /// Operator-provisioned trivy cache dir (offline DB, DX-10);
+    /// `None` = ~/.cache/trivy, still passed explicitly.
+    pub trivy_cache_dir: Option<PathBuf>,
     /// Test seam only (fake-binary fixtures): pretend the process
     /// is privileged so nmap syn/udp/os argv can be snapshot-tested
     /// unprivileged. Operator config never sets this.
@@ -68,6 +76,9 @@ impl Default for ExternalSettings {
             rate_per_second: 10,
             auth: None,
             chrome_path: None,
+            ffuf_wordlist: None,
+            ffuf_max_wordlist_entries: 100_000,
+            trivy_cache_dir: None,
             assume_privileged: false,
         }
     }
@@ -176,6 +187,33 @@ const DEFS: &[AdapterDef] = &[
         risk_class: RiskClass::NetworkActive,
         cache_class: "active-network",
         install_hint: "install nmap yourself and ensure it is on PATH or set tools.nmap_path; RustySec never bundles nmap (NPSL)",
+    },
+    AdapterDef {
+        tool: "ffuf_discover",
+        binary: "ffuf",
+        version_args: &["-V"],
+        min_version: (2, 0, 0),
+        risk_class: RiskClass::NetworkActive,
+        cache_class: "active-network",
+        install_hint: "install ffuf yourself and ensure it is on PATH or set tools.ffuf_path; set tools.ffuf_wordlist to an operator-supplied local wordlist (never downloaded)",
+    },
+    AdapterDef {
+        tool: "whatweb_fingerprint",
+        binary: "whatweb",
+        version_args: &["--version"],
+        min_version: (0, 5, 0),
+        risk_class: RiskClass::NetworkActive,
+        cache_class: "active-network",
+        install_hint: "install WhatWeb yourself (Ruby runtime required) and ensure it is on PATH or set tools.whatweb_path; RustySec never bundles WhatWeb (GPL-2.0)",
+    },
+    AdapterDef {
+        tool: "trivy_scan",
+        binary: "trivy",
+        version_args: &["--version"],
+        min_version: (0, 50, 0),
+        risk_class: RiskClass::ReadOnly,
+        cache_class: "local-content",
+        install_hint: "install trivy yourself and provision its vulnerability DB offline (separate operator step); set tools.trivy_path / tools.trivy_cache_dir as needed — RustySec never downloads the DB during a scan",
     },
     AdapterDef {
         tool: "katana_crawl",
@@ -289,7 +327,18 @@ pub fn detect(settings: &ExternalSettings, tool: &str) -> Availability {
                 String::from_utf8_lossy(&out.stdout),
                 String::from_utf8_lossy(&out.stderr)
             );
-            match parse_version(&text) {
+            // ffuf source builds print a git hash beside the
+            // release tag; anchor on the "ffuf version:" label so a
+            // hash digit-run is never read as the version (plan §6.1).
+            let version_text = if def.tool == "ffuf_discover" {
+                text.split("ffuf version:")
+                    .nth(1)
+                    .map(|rest| rest.trim_start().to_string())
+                    .unwrap_or_else(|| text.clone())
+            } else {
+                text.clone()
+            };
+            match parse_version(&version_text) {
                 Some(v) if v >= def.min_version => Availability::Available {
                     version: format!("{}.{}.{}", v.0, v.1, v.2),
                     path,
@@ -675,7 +724,7 @@ pub(crate) fn parse_jsonl(bytes: &[u8], max_records: usize) -> (Vec<Value>, usiz
     (records, malformed, capped)
 }
 
-fn severity_counts<'a>(items: impl Iterator<Item = &'a str>) -> Value {
+pub(crate) fn severity_counts<'a>(items: impl Iterator<Item = &'a str>) -> Value {
     let mut map = BTreeMap::new();
     for item in items {
         *map.entry(item.to_string()).or_insert(0u64) += 1;
@@ -683,7 +732,7 @@ fn severity_counts<'a>(items: impl Iterator<Item = &'a str>) -> Value {
     json!(map)
 }
 
-fn validate_target(raw: &str) -> Result<String, ToolError> {
+pub(crate) fn validate_target(raw: &str) -> Result<String, ToolError> {
     if raw.len() > 2048 {
         return Err(ToolError::validation(format!(
             "invalid target '{raw}': targets are hostnames, IPs, host:port, or http(s) URLs without flags or whitespace"
@@ -2028,7 +2077,7 @@ pub fn parse_nuclei(
 }
 
 /// Register all adapters: Phase 5 five + Phase 10 Wave A
-/// nmap/katana (detection runs once here).
+/// nmap/katana + Wave B ffuf/whatweb/trivy (detection runs once).
 pub fn register_adapters(registry: &mut crate::Registry, settings: &ExternalSettings) {
     registry.register(Box::new(GitleaksScan(Adapter::new(
         "gitleaks_scan",
@@ -2045,6 +2094,7 @@ pub fn register_adapters(registry: &mut crate::Registry, settings: &ExternalSett
     registry.register(Box::new(HttpxProbe(Adapter::new("httpx_probe", settings))));
     registry.register(Box::new(NucleiScan(Adapter::new("nuclei_scan", settings))));
     crate::wave_a::register_wave_a(registry, settings);
+    crate::wave_b::register_wave_b(registry, settings);
 }
 
 #[cfg(test)]

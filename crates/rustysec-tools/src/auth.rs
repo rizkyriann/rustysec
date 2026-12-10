@@ -291,9 +291,6 @@ impl AuthMaterial {
     /// ffuf/dalfox). Crate-private on purpose: argv use must redact
     /// the values from audit/evidence/envelope (DX-13) and scrub
     /// tool output with [`AuthMaterial::scrub`].
-    // Reason: Wave B/C adapters (ffuf/dalfox) are the consumers;
-    // Wave A tools all have a header-file channel.
-    #[allow(dead_code)]
     pub(crate) fn header_pairs(&self) -> Vec<(&str, &str)> {
         self.stored
             .headers

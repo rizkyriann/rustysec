@@ -123,6 +123,9 @@ never auto-installed or downloaded:
 | nuclei | network-active | OAST off, tag allowlist, templates user-installed |
 | nmap | network-active | `-sT` connect + version-light by default (no root); SYN/UDP/OS/NSE profiles are intrusive, approve-each; NSE allowlist only; never bundled (NPSL) |
 | katana | network-active | fqdn scope forced, raw/body omitted, endpoint inventory only (query parameter names, never values); JS/known-files/form/headless opt-ins are intrusive, approve-each; headless uses your system Chrome only |
+| ffuf | network-active | GET content discovery over your operator wordlist only (never downloaded; volume estimate in the approval prompt); param/body/header fuzzing is intrusive, approve-each; credential fuzzing refused |
+| whatweb | network-active | `-a 1` fingerprinting of one in-scope URL, threads=1; `-a 3` is intrusive/approve-each, `-a 4` denied; never bundled (GPL-2.0) |
+| trivy | read-only (local) | local `fs`/`config` SCA + misconfig with mandatory offline-DB profile; DB age disclosed, DB provisioned by you as a separate step and never downloaded during a scan |
 
 Injected policy flags always apply: rate cap 10 req/s (scope may lower),
 no redirect following, no OAST/interactsh, intrusive template classes
@@ -151,8 +154,12 @@ rustysec auth forget dvwa-lab
   Header names/values never enter model context, logs, findings,
   reports, or the audit chain (label + hash prefix only).
 - Injection is a `0600` header file passed by path to httpx/nuclei/
-  katana (`-H <file>`); nmap has no safe header channel, so auth is
-  disclosed as unused there. Results disclose the profile used and a
+  katana (`-H <file>`). ffuf has no header-file channel, so auth goes
+  via argv (`-b`/`-H`) — disclosed in the approval prompt and
+  envelope, redacted from audit/evidence/model context, but visible
+  in the local process list while ffuf runs. nmap/whatweb/trivy do
+  not inject auth (no safe/verified channel, or local-only) and
+  disclose that instead of guessing. Results disclose the profile used and a
   heuristic session-lost flag (login redirect/401) so an expired
   session is never mistaken for "nothing found".
 - At-rest protection is file permissions + your disk encryption (no
@@ -200,7 +207,9 @@ has a 300 ms arming delay, and Enter/Space/paste/mouse can never approve.
 - An **OpenAI-compatible provider API key**, supplied only via environment
   variable.
 - Optional, only for the adapters you use: gitleaks, semgrep (plus local
-  rules), subfinder, httpx, nuclei (plus templates) — installed by you.
+  rules), subfinder, httpx, nuclei (plus templates), nmap, katana, ffuf
+  (plus your wordlist), whatweb, trivy (plus its offline DB) — installed
+  and provisioned by you.
 
 ## Install
 
@@ -285,6 +294,14 @@ printf 'PHPSESSID=...; security=low\n' | \
   rustysec --scope lab-scope.toml auth add dvwa-lab
 rustysec --scope lab-scope.toml scan 127.0.0.1:8080 \
   --tool katana_crawl --auth dvwa-lab --approve-class network-active
+
+# Phase 10 Wave B: discovery + fingerprint + local SCA/misconfig
+# (set tools.ffuf_wordlist to your local wordlist first)
+rustysec --scope lab-scope.toml scan 127.0.0.1:8080 \
+  --tool ffuf_discover --auth dvwa-lab --approve-class network-active
+rustysec --scope lab-scope.toml scan 127.0.0.1:8080 \
+  --tool whatweb_fingerprint --approve-class network-active
+rustysec audit ./my-project --tool trivy_scan
 
 # Your skills, native or Claude-style compat
 rustysec skills validate --skills-dir ~/my-skills

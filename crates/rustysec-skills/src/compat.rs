@@ -32,6 +32,10 @@ const REGISTRY_TOOLS: &[(&str, &str)] = &[
     // Phase 10 Wave A adapters.
     ("nmap", "nmap_scan"),
     ("katana", "katana_crawl"),
+    // Phase 10 Wave B adapters.
+    ("ffuf", "ffuf_discover"),
+    ("whatweb", "whatweb_fingerprint"),
+    ("trivy", "trivy_scan"),
 ];
 
 /// Tools with no RustySec adapter: recorded as provenance only (DC-7).
@@ -51,7 +55,6 @@ const UNMAPPED_TOOLS: &[&str] = &[
     "dalfox",
     "detect-secrets",
     "dirsearch",
-    "ffuf",
     "frida",
     "gau",
     "gobuster",
@@ -1715,6 +1718,30 @@ mod tests {
                 .unmapped_tool_mentions
                 .contains(&"katana".to_string())
         );
+    }
+
+    #[test]
+    fn wave_b_tools_derive_as_required_tools() {
+        // Phase 10 Wave B: ffuf/whatweb/trivy mentions in a tools
+        // context map to the new adapters; no longer unmapped.
+        let d = derive_from(
+            "name: recon-content\ndescription: Use when discovering content and fingerprinting a target.\n",
+            "# Recon\n\n## Tools\n\n```\nffuf -u https://example.com/FUZZ -w words.txt\nwhatweb https://example.com\ntrivy fs .\n```\n",
+            "recon/recon-content/SKILL.md",
+            "recon-content",
+        );
+        let meta = d.metadata.expect("compat metadata");
+        // Derivation caps required at the top-2 mentions; the
+        // third mapped adapter lands in optional_tools.
+        assert_eq!(meta.required_tools, vec!["ffuf_discover", "trivy_scan"]);
+        assert_eq!(meta.optional_tools, vec!["whatweb_fingerprint"]);
+        let compat = d.compat.unwrap();
+        for tool in ["ffuf", "whatweb", "trivy"] {
+            assert!(
+                !compat.unmapped_tool_mentions.contains(&tool.to_string()),
+                "{tool} still unmapped"
+            );
+        }
     }
 
     #[test]

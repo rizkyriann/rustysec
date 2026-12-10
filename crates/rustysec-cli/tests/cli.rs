@@ -108,6 +108,9 @@ fn phase5_tools_and_scan_exit_codes() {
             "nuclei_scan",
             "nmap_scan",
             "katana_crawl",
+            "ffuf_discover",
+            "whatweb_fingerprint",
+            "trivy_scan",
         ] {
             assert!(text.contains(tool), "{args:?} missing {tool}: {text}");
         }
@@ -164,6 +167,47 @@ fn phase5_tools_and_scan_exit_codes() {
         "{}",
         stderr(&out)
     );
+}
+
+#[test]
+fn phase10_wave_b_doctor_and_guided_pins() {
+    let dir = tempfile::tempdir().unwrap();
+    // Doctor discloses wordlist/DB provisioning state (offline).
+    let out = run(dir.path(), &["tools", "doctor"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("ffuf wordlist: not configured"), "{text}");
+    assert!(text.contains("trivy DB: not provisioned"), "{text}");
+    let out = run(dir.path(), &["--json", "tools", "list"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("\"ffuf_wordlist\""), "{text}");
+    assert!(text.contains("\"trivy_db\""), "{text}");
+    // Pinned missing Wave B scanners: exit 6 with hint (hermetic PATH).
+    let scope = dir.path().join("scope.toml");
+    std::fs::write(&scope, "allowlist=[\"127.0.0.1:8080\"]\n").unwrap();
+    let scope_arg = scope.to_string_lossy().to_string();
+    for tool in ["ffuf_discover", "whatweb_fingerprint"] {
+        let out = run(
+            dir.path(),
+            &[
+                "--scope",
+                &scope_arg,
+                "scan",
+                "127.0.0.1:8080",
+                "--tool",
+                tool,
+            ],
+            &[],
+        );
+        assert_eq!(out.status.code(), Some(6), "{tool}: {}", stderr(&out));
+        assert!(stderr(&out).contains(tool), "{tool}: {}", stderr(&out));
+    }
+    // Unknown audit scanner still exit 2; trivy_scan is a known pin
+    // (fails later on the missing provider key, never as unknown).
+    let out = run(dir.path(), &["audit", ".", "--tool", "bogus_scan"], &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("trivy_scan"), "{}", stderr(&out));
 }
 
 #[test]

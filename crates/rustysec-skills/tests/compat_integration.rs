@@ -18,6 +18,11 @@ fn tools() -> HashSet<String> {
         "subfinder_enum",
         "httpx_probe",
         "nuclei_scan",
+        "nmap_scan",
+        "katana_crawl",
+        "ffuf_discover",
+        "whatweb_fingerprint",
+        "trivy_scan",
     ]
     .iter()
     .map(|s| s.to_string())

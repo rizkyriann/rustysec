@@ -233,6 +233,24 @@ pub struct Tools {
     /// System Chrome for katana headless opt-in (DX-6); never downloaded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chrome_path: Option<String>,
+    // Phase 10 Wave B adapters (DX-7..DX-10).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ffuf_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub whatweb_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trivy_path: Option<String>,
+    /// Operator-supplied local ffuf wordlist (DX-7). The model can
+    /// never set or override it; RustySec never downloads wordlists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ffuf_wordlist: Option<String>,
+    /// ffuf wordlist entry cap; config may only lower the 100k
+    /// ceiling (DX-7).
+    pub ffuf_max_wordlist_entries: u64,
+    /// Operator-provisioned trivy cache dir holding the offline DB
+    /// (DX-10). Unset = trivy's own ~/.cache/trivy, passed explicitly.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trivy_cache_dir: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gitleaks_config: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -279,6 +297,12 @@ impl Default for Tools {
             nmap_path: None,
             katana_path: None,
             chrome_path: None,
+            ffuf_path: None,
+            whatweb_path: None,
+            trivy_path: None,
+            ffuf_wordlist: None,
+            ffuf_max_wordlist_entries: 100_000,
+            trivy_cache_dir: None,
             gitleaks_config: None,
             semgrep_rules_dir: None,
             semgrep_registry_opt_in: false,
@@ -702,6 +726,9 @@ impl Config {
                     | "nuclei_scan"
                     | "nmap_scan"
                     | "katana_crawl"
+                    | "ffuf_discover"
+                    | "whatweb_fingerprint"
+                    | "trivy_scan"
             ) {
                 errors.push(format!(
                     "tools.disabled_tools entry '{name}' is not a known external adapter"
@@ -717,6 +744,11 @@ impl Config {
             ("nmap_path", &self.tools.nmap_path),
             ("katana_path", &self.tools.katana_path),
             ("chrome_path", &self.tools.chrome_path),
+            ("ffuf_path", &self.tools.ffuf_path),
+            ("whatweb_path", &self.tools.whatweb_path),
+            ("trivy_path", &self.tools.trivy_path),
+            ("ffuf_wordlist", &self.tools.ffuf_wordlist),
+            ("trivy_cache_dir", &self.tools.trivy_cache_dir),
             ("gitleaks_config", &self.tools.gitleaks_config),
             ("semgrep_rules_dir", &self.tools.semgrep_rules_dir),
             ("nuclei_templates_dir", &self.tools.nuclei_templates_dir),
@@ -734,6 +766,20 @@ impl Config {
             {
                 errors.push(format!("tools.{name} must be a non-empty path when set"));
             }
+        }
+        if !(1..=100_000).contains(&self.tools.ffuf_max_wordlist_entries) {
+            errors.push(
+                "tools.ffuf_max_wordlist_entries must be in 1..=100000 (config may only lower the DX-7 ceiling)"
+                    .into(),
+            );
+        }
+        if let Some(wordlist) = &self.tools.ffuf_wordlist
+            && wordlist.contains("://")
+        {
+            errors.push(
+                "tools.ffuf_wordlist must be a local operator-supplied file path, never a URL (no wordlist downloads, DX-7)"
+                    .into(),
+            );
         }
         for root in &self.scope.roots {
             if root.trim().is_empty() || root.contains('\0') {
@@ -1033,6 +1079,31 @@ mod tests {
         ] {
             assert!(e.iter().any(|m| m.contains(needle)), "{needle}: {e:?}");
         }
+    }
+
+    #[test]
+    fn phase10_wave_b_config_defaults_and_validation() {
+        let c = Config::default();
+        assert_eq!(c.tools.ffuf_max_wordlist_entries, 100_000);
+        assert!(c.tools.ffuf_wordlist.is_none());
+        assert!(c.validate().0.is_empty(), "{:?}", c.validate().0);
+
+        let mut c = Config::default();
+        c.tools.ffuf_max_wordlist_entries = 100_001;
+        c.tools.ffuf_wordlist = Some("https://example.com/words.txt".into());
+        c.tools.disabled_tools = vec!["ffuf_discover".into(), "bogus_scan".into()];
+        let (e, _) = c.validate();
+        for needle in ["ffuf_max_wordlist_entries", "ffuf_wordlist", "bogus_scan"] {
+            assert!(e.iter().any(|m| m.contains(needle)), "{needle}: {e:?}");
+        }
+        // Wave B adapter names are valid disabled_tools entries.
+        let mut c = Config::default();
+        c.tools.disabled_tools = vec![
+            "ffuf_discover".into(),
+            "whatweb_fingerprint".into(),
+            "trivy_scan".into(),
+        ];
+        assert!(c.validate().0.is_empty(), "{:?}", c.validate().0);
     }
 
     #[test]

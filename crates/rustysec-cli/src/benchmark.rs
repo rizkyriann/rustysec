@@ -172,6 +172,7 @@ fn scanner_envelopes() -> Vec<ScannerEnvelope> {
     use rustysec_tools::external::{parse_httpx, parse_nuclei, parse_subfinder};
     use rustysec_tools::scope::NetworkScope;
     use rustysec_tools::wave_a::{parse_katana, parse_nmap};
+    use rustysec_tools::wave_b::{parse_ffuf, parse_trivy, parse_whatweb};
     let scope = NetworkScope::parse(
         "allowlist=[\"example.com\",\"*.example.com\"]\nexclusions=[\"admin.example.com\"]\n",
     )
@@ -180,6 +181,9 @@ fn scanner_envelopes() -> Vec<ScannerEnvelope> {
     let mut httpx = String::new();
     let mut nuclei = String::new();
     let mut katana = String::new();
+    let mut ffuf = String::new();
+    let mut whatweb_plugins = String::new();
+    let mut trivy_results = String::new();
     let mut nmap = String::from("<nmaprun>");
     for i in 0..1000 {
         subfinder.push_str(&format!(
@@ -200,8 +204,30 @@ fn scanner_envelopes() -> Vec<ScannerEnvelope> {
             "{{\"request\":{{\"method\":\"GET\",\"endpoint\":\"https://h{}.example.com/item?id={i}\"}},\"response\":{{\"status_code\":200,\"technologies\":[\"nginx\"]}}}}\n",
             i % 100
         ));
+        ffuf.push_str(&format!(
+            "{{\"input\":{{\"FUZZ\":\"path{i}\"}},\"status\":200,\"length\":{},\"words\":10,\"lines\":5,\"content-type\":\"text/html\",\"url\":\"https://www.example.com/path{i}\"}}\n",
+            1000 + i
+        ));
+        if i < 100 {
+            if i > 0 {
+                whatweb_plugins.push(',');
+                trivy_results.push(',');
+            }
+            whatweb_plugins.push_str(&format!(
+                "\"Plugin{i}\":{{\"version\":[\"1.{i}\"],\"string\":[\"evidence {i}\"]}}"
+            ));
+            trivy_results.push_str(&format!(
+                "{{\"Target\":\"pkg{i}.lock\",\"Class\":\"lang-pkgs\",\"Vulnerabilities\":[{{\"VulnerabilityID\":\"CVE-2026-{i:04}\",\"PkgName\":\"pkg{i}\",\"InstalledVersion\":\"1.0\",\"FixedVersion\":\"1.1\",\"Severity\":\"HIGH\",\"Title\":\"Finding {i}\"}}]}}"
+            ));
+        }
     }
     nmap.push_str("</nmaprun>");
+    let whatweb = format!(
+        "[{{\"target\":\"https://www.example.com/\",\"http_status\":200,\"plugins\":{{{whatweb_plugins}}}}}]"
+    );
+    let trivy = format!(
+        "{{\"SchemaVersion\":2,\"ArtifactName\":\"fixture\",\"Results\":[{trivy_results}]}}"
+    );
     let measure = |tool: &str, raw: &str, outcome: rustysec_tools::ToolOutcome, cap: u64| {
         let envelope_est = mock_estimate(&outcome.data.to_string());
         ScannerEnvelope {
@@ -244,6 +270,25 @@ fn scanner_envelopes() -> Vec<ScannerEnvelope> {
             &katana,
             parse_katana(katana.as_bytes(), &scope).expect("parse"),
             1200,
+        ),
+        // Phase 10 Wave B (DX-18 caps, mock-measured).
+        measure(
+            "ffuf_discover",
+            &ffuf,
+            parse_ffuf(ffuf.as_bytes(), &scope).expect("parse"),
+            1000,
+        ),
+        measure(
+            "whatweb_fingerprint",
+            &whatweb,
+            parse_whatweb(whatweb.as_bytes(), &scope, "https://www.example.com/").expect("parse"),
+            600,
+        ),
+        measure(
+            "trivy_scan",
+            &trivy,
+            parse_trivy(trivy.as_bytes(), ".").expect("parse"),
+            1500,
         ),
     ]
 }
@@ -1238,7 +1283,7 @@ pub fn run_mock(runs: usize) -> Result<BenchmarkReport, String> {
             "Baseline still redacts secrets and enforces scope/approvals (plan §12.2); raw output is unfiltered-but-redacted and safety-capped, biasing baseline cheaper.".into(),
             "B3 fourth step is fs_hash instead of git history: the committed fixture is not a git repository and the harness does not spawn git.".into(),
             "Mock numbers measure context size and scripted call count only; live provider numbers require the gated live procedure.".into(),
-            "Scanner envelopes measured over generated fixture records (1000 hosts/endpoints, 100 findings/nmap hosts); raw baseline is unfiltered output size, mock only.".into(),
+            "Scanner envelopes measured over generated fixture records (1000 hosts/endpoints/ffuf results, 100 findings/nmap hosts/whatweb plugins/trivy results); raw baseline is unfiltered output size, mock only.".into(),
             "Phase 6 resume scenario: cold-start call count (3) is a script assumption (2 re-derivation steps + final); naive/resume are 1 call each. Input figures are assembled-message estimates, mock only.".into(),
         ],
         scanner_envelopes: scanner_envelopes(),
@@ -1334,7 +1379,7 @@ pub fn render_markdown(report: &BenchmarkReport) -> String {
          They are not a live claim; the live Groq run (fresh key via environment) is the \
          authoritative measurement and has not been run yet.\n",
     );
-    out.push_str("\n## Scanner envelopes (mock, Phase 5 + Phase 10 Wave A)\n\n");
+    out.push_str("\n## Scanner envelopes (mock, Phase 5 + Phase 10 Waves A+B)\n\n");
     out.push_str(
         "| Tool | Records | Raw est. tokens | Envelope est. tokens | Cap | Within cap |\n",
     );

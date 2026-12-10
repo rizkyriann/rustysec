@@ -100,7 +100,13 @@ impl CacheSettings {
         // Phase 5 classes (D5-12): active network 2h, passive/local 24h.
         if matches!(
             tool,
-            "shell_template" | "httpx_probe" | "nuclei_scan" | "nmap_scan" | "katana_crawl"
+            "shell_template"
+                | "httpx_probe"
+                | "nuclei_scan"
+                | "nmap_scan"
+                | "katana_crawl"
+                | "ffuf_discover"
+                | "whatweb_fingerprint"
         ) {
             self.active_ttl_hours
         } else {
@@ -116,9 +122,21 @@ impl CacheSettings {
 pub fn cache_kind_for(tool: &str) -> Option<CacheKind> {
     match tool {
         "fs_hash" => Some(CacheKind::FileHash),
-        "fs_list" | "fs_read" | "fs_search" | "fs_diff" | "shell_template" | "gitleaks_scan"
-        | "semgrep_scan" | "subfinder_enum" | "httpx_probe" | "nuclei_scan" | "nmap_scan"
-        | "katana_crawl" => Some(CacheKind::ToolOutput),
+        "fs_list"
+        | "fs_read"
+        | "fs_search"
+        | "fs_diff"
+        | "shell_template"
+        | "gitleaks_scan"
+        | "semgrep_scan"
+        | "subfinder_enum"
+        | "httpx_probe"
+        | "nuclei_scan"
+        | "nmap_scan"
+        | "katana_crawl"
+        | "ffuf_discover"
+        | "whatweb_fingerprint"
+        | "trivy_scan" => Some(CacheKind::ToolOutput),
         _ => None,
     }
 }
@@ -264,7 +282,9 @@ pub fn content_hashes_for(
             let worktree = crate::shell::git_worktree_root(path, roots)?;
             Some(vec![git_state_hash(&worktree)?])
         }
-        "gitleaks_scan" | "semgrep_scan" => {
+        // Trivy is local-content like gitleaks/semgrep (DX-17);
+        // the DB version/age component arrives via extra_hashes.
+        "gitleaks_scan" | "semgrep_scan" | "trivy_scan" => {
             let path = resolved_paths.first()?;
             if path.is_file() {
                 Some(vec![file_content_hash(path)?])
@@ -274,7 +294,13 @@ pub fn content_hashes_for(
         }
         // Network adapters: version/scope/template hashes arrive via
         // extra_hashes; no local content dependency.
-        "subfinder_enum" | "httpx_probe" | "nuclei_scan" => Some(Vec::new()),
+        "subfinder_enum"
+        | "httpx_probe"
+        | "nuclei_scan"
+        | "nmap_scan"
+        | "katana_crawl"
+        | "ffuf_discover"
+        | "whatweb_fingerprint" => Some(Vec::new()),
         _ => None,
     }
 }
@@ -678,6 +704,41 @@ mod tests {
         );
         assert_ne!(nuclei.key, nuclei2.key, "template hash invalidates");
         assert_eq!(nuclei.ttl_hours, 2);
+        // Phase 10 Wave B classes (DX-17): ffuf/whatweb active
+        // network 2h; trivy local-content 24h + DB component key.
+        for tool in ["ffuf_discover", "whatweb_fingerprint"] {
+            let plan = plan(tool, &[format!("{tool}@1.0.0")]);
+            assert_eq!(plan.ttl_hours, 2, "{tool} active-network TTL");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("go.mod");
+        std::fs::write(&file, "module fixture\n").unwrap();
+        let trivy_plan = |db: &str| {
+            plan_for_call_extra(
+                &settings,
+                "trivy_scan",
+                &serde_json::json!({"path": "go.mod"}),
+                Some("go.mod"),
+                "scopehash",
+                std::slice::from_ref(&file),
+                std::slice::from_ref(&dir.path().to_path_buf()),
+                &["trivy@0.58.1".to_string(), db.to_string()],
+            )
+            .expect("cacheable")
+        };
+        assert_eq!(trivy_plan("trivy-db@a@1").ttl_hours, 24);
+        assert_ne!(
+            trivy_plan("trivy-db@a@1").key,
+            trivy_plan("trivy-db@b@2").key,
+            "DB version/age change invalidates"
+        );
+        let before = trivy_plan("trivy-db@a@1").key;
+        std::fs::write(&file, "module fixture\nrequire example v1.0\n").unwrap();
+        assert_ne!(
+            before,
+            trivy_plan("trivy-db@a@1").key,
+            "local content change invalidates"
+        );
     }
 
     #[test]

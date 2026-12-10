@@ -19,6 +19,7 @@ pub mod registry;
 pub mod scope;
 pub mod shell;
 pub mod wave_a;
+pub mod wave_b;
 
 use rustysec_core::{Mode, RiskClass};
 use serde_json::Value;

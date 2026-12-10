@@ -91,7 +91,7 @@ skills (no catalog is shipped), enforced token budgets with soft warnings and ha
 budgeted context assembly with deterministic compression, a persistent tool-output cache \
 with age disclosure, evidence-slice retrieval, approval prompts, scope enforcement, a basic \
 guided audit command, configuration management, and token/cost usage reporting by phase/task \
-with cache and estimator statistics. Phase 6 adds session list/show/resume/delete/export/import, a durable findings store, explicit long-term memory, and data status/check/prune/backup/restore/audit-verify (offline). Phase 5 adds external adapters (gitleaks, semgrep, subfinder, httpx, nuclei; user-installed only), a guided scan command, and tools list|doctor. Phase 10 Wave A adds nmap/katana adapters and an auth-session vault (auth add|list|show|forget; scan/chat --auth <profile>, header values never model-visible).\n\n\
+with cache and estimator statistics. Phase 6 adds session list/show/resume/delete/export/import, a durable findings store, explicit long-term memory, and data status/check/prune/backup/restore/audit-verify (offline). Phase 5 adds external adapters (gitleaks, semgrep, subfinder, httpx, nuclei; user-installed only), a guided scan command, and tools list|doctor. Phase 10 Wave A adds nmap/katana adapters and an auth-session vault (auth add|list|show|forget; scan/chat --auth <profile>, header values never model-visible). Wave B adds ffuf/whatweb/trivy adapters (operator wordlist + volume estimate, aggression-gated fingerprinting, offline-DB local SCA/misconfig).\n\n\
 Exit codes: 0 success · 1 general error · 2 usage/config/not-found error · \
 3 policy/scope block · 4 budget/context hard stop · 5 provider error · \
 6 tool/no-progress/limit · 130 user interrupt · 141 broken pipe (SIGPIPE).\n\n\
@@ -242,7 +242,7 @@ enum Command {
     Scan {
         /// Target domain/host/URL (must be in the scope file)
         target: String,
-        /// Pin a scanner step (repeatable, executed deterministically by Rust before synthesis): subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl
+        /// Pin a scanner step (repeatable, executed deterministically by Rust before synthesis): subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl|ffuf_discover|whatweb_fingerprint
         #[arg(long = "tool")]
         tools: Vec<String>,
         /// Pre-approve a risk class for this run (repeatable)
@@ -324,7 +324,7 @@ enum Command {
         /// Force a reference slice: <skill>:<file> (repeatable, debugging)
         #[arg(long = "reference")]
         references: Vec<String>,
-        /// Pin a local scanner step (repeatable, executed deterministically by Rust before synthesis): gitleaks_scan|semgrep_scan
+        /// Pin a local scanner step (repeatable, executed deterministically by Rust before synthesis): gitleaks_scan|semgrep_scan|trivy_scan
         #[arg(long = "tool")]
         tools: Vec<String>,
         /// Resume an existing session by id/prefix (Phase 6)
@@ -796,10 +796,15 @@ fn run(cli: &Cli) -> CliResult<u8> {
                 ));
             }
             for tool in tools {
-                if !matches!(tool.as_str(), "gitleaks_scan" | "semgrep_scan") {
+                if !matches!(
+                    tool.as_str(),
+                    "gitleaks_scan" | "semgrep_scan" | "trivy_scan"
+                ) {
                     return Err(CliError::new(
                         2,
-                        format!("unknown local scanner tool '{tool}' (gitleaks_scan|semgrep_scan)"),
+                        format!(
+                            "unknown local scanner tool '{tool}' (gitleaks_scan|semgrep_scan|trivy_scan)"
+                        ),
                     ));
                 }
             }
@@ -1214,6 +1219,9 @@ fn external_settings_from_config(cfg: &rustysec_core::Config) -> ExternalSetting
         ("nuclei_scan", &cfg.tools.nuclei_path),
         ("nmap_scan", &cfg.tools.nmap_path),
         ("katana_crawl", &cfg.tools.katana_path),
+        ("ffuf_discover", &cfg.tools.ffuf_path),
+        ("whatweb_fingerprint", &cfg.tools.whatweb_path),
+        ("trivy_scan", &cfg.tools.trivy_path),
     ] {
         if let Some(path) = path {
             settings
@@ -1249,6 +1257,17 @@ fn external_settings_from_config(cfg: &rustysec_core::Config) -> ExternalSetting
     settings.chrome_path = cfg
         .tools
         .chrome_path
+        .as_ref()
+        .map(|p| config_load::expand_home(p));
+    settings.ffuf_wordlist = cfg
+        .tools
+        .ffuf_wordlist
+        .as_ref()
+        .map(|p| config_load::expand_home(p));
+    settings.ffuf_max_wordlist_entries = cfg.tools.ffuf_max_wordlist_entries;
+    settings.trivy_cache_dir = cfg
+        .tools
+        .trivy_cache_dir
         .as_ref()
         .map(|p| config_load::expand_home(p));
     settings
@@ -1306,6 +1325,8 @@ fn tools_command(cli: &Cli, action: &ToolsAction) -> CliResult<u8> {
                     "label": m.label, "kind": m.kind.as_str(),
                     "expired": m.expired(rustysec_tools::cache::now_epoch_seconds()),
                 })).collect::<Vec<_>>(),
+                "ffuf_wordlist": rustysec_tools::wave_b::ffuf_wordlist_status(&settings),
+                "trivy_db": rustysec_tools::wave_b::trivy_db_status(&settings),
             }))
             .unwrap()
         );
@@ -1339,6 +1360,46 @@ fn tools_command(cli: &Cli, action: &ToolsAction) -> CliResult<u8> {
                     rustysec_tools::auth::expiry_phrase(meta.expires_at_epoch, now)
                 );
             }
+        }
+        let wordlist = rustysec_tools::wave_b::ffuf_wordlist_status(&settings);
+        if wordlist["configured"].as_bool() == Some(true) {
+            if wordlist["ok"].as_bool() == Some(true) {
+                println!(
+                    "ffuf wordlist: {} ({} entries, operator-supplied)",
+                    wordlist["wordlist"]["name"].as_str().unwrap_or("?"),
+                    wordlist["wordlist"]["entries"].as_u64().unwrap_or(0)
+                );
+            } else {
+                println!(
+                    "ffuf wordlist: configured but invalid: {}",
+                    wordlist["error"].as_str().unwrap_or("unknown error")
+                );
+            }
+        } else {
+            println!(
+                "ffuf wordlist: not configured (set tools.ffuf_wordlist to an operator-supplied local wordlist; never downloaded)"
+            );
+        }
+        let trivy_db = rustysec_tools::wave_b::trivy_db_status(&settings);
+        if trivy_db["present"].as_bool() == Some(true) {
+            println!(
+                "trivy DB: present in {} (age {} day(s){}; offline profile, never downloaded in scan)",
+                trivy_db["cache_dir"].as_str().unwrap_or("?"),
+                trivy_db["age_days"]
+                    .as_u64()
+                    .map(|d| d.to_string())
+                    .unwrap_or_else(|| "unknown".into()),
+                if trivy_db["stale"].as_bool() == Some(true) {
+                    ", STALE"
+                } else {
+                    ""
+                }
+            );
+        } else {
+            println!(
+                "trivy DB: not provisioned in {} (provision as a separate explicit operator step; RustySec never downloads it during a scan)",
+                trivy_db["cache_dir"].as_str().unwrap_or("?")
+            );
         }
         println!(
             "rate cap: {} req/s injected (scope may lower); nuclei templates: {}; semgrep rules: {}",
@@ -1454,12 +1515,18 @@ pub(crate) fn guided_scan_plan_auth(
     for tool in tools {
         if !matches!(
             tool.as_str(),
-            "subfinder_enum" | "httpx_probe" | "nuclei_scan" | "nmap_scan" | "katana_crawl"
+            "subfinder_enum"
+                | "httpx_probe"
+                | "nuclei_scan"
+                | "nmap_scan"
+                | "katana_crawl"
+                | "ffuf_discover"
+                | "whatweb_fingerprint"
         ) {
             return Err(CliError::new(
                 2,
                 format!(
-                    "unknown scanner tool '{tool}' (subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl)"
+                    "unknown scanner tool '{tool}' (subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl|ffuf_discover|whatweb_fingerprint)"
                 ),
             ));
         }
@@ -1468,7 +1535,7 @@ pub(crate) fn guided_scan_plan_auth(
                 return Err(CliError::new(
                     2,
                     format!(
-                        "unknown scanner tool '{tool}' (subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl)"
+                        "unknown scanner tool '{tool}' (subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl|ffuf_discover|whatweb_fingerprint)"
                     ),
                 ));
             }
@@ -1483,6 +1550,26 @@ pub(crate) fn guided_scan_plan_auth(
                 ));
             }
             _ => {}
+        }
+    }
+    // ffuf pin pre-check (DX-7): operator wordlist must exist and
+    // pass pre-flight before any provider call.
+    if tools.iter().any(|t| t == "ffuf_discover") {
+        let status = rustysec_tools::wave_b::ffuf_wordlist_status(&settings);
+        if status["configured"].as_bool() != Some(true) {
+            return Err(CliError::new(
+                2,
+                "ffuf_discover requires tools.ffuf_wordlist set to an operator-supplied local wordlist (never downloaded); run `rustysec tools doctor`",
+            ));
+        }
+        if status["ok"].as_bool() != Some(true) {
+            return Err(CliError::new(
+                2,
+                format!(
+                    "ffuf wordlist pre-flight failed: {}",
+                    status["error"].as_str().unwrap_or("unknown error")
+                ),
+            ));
         }
     }
     // Deterministic guided pipeline (decision 0007): pinned steps in
@@ -1547,6 +1634,26 @@ pub(crate) fn guided_scan_plan_auth(
                 "httpx_probe" | "katana_crawl" => serde_json::json!({"targets": [target]}),
                 "nmap_scan" => {
                     serde_json::json!({"targets": [target], "profile": "connect"})
+                }
+                // Single-target adapters: literal scan target, no
+                // hand-off list replacement. ffuf discovers under
+                // the target (operator may pass a FUZZ template).
+                "ffuf_discover" => {
+                    let template = if target.contains("FUZZ") {
+                        target.to_string()
+                    } else if target.contains("://") {
+                        format!("{}/FUZZ", target.trim_end_matches('/'))
+                    } else if target.ends_with(":443") {
+                        format!("https://{target}/FUZZ")
+                    } else if target.contains(':') {
+                        format!("http://{target}/FUZZ")
+                    } else {
+                        format!("https://{target}/FUZZ")
+                    };
+                    serde_json::json!({"target": template, "mode": "discover"})
+                }
+                "whatweb_fingerprint" => {
+                    serde_json::json!({"target": target, "aggression": 1})
                 }
                 _ => serde_json::json!({"targets": [target], "profile": "default"}),
             };
