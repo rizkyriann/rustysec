@@ -2017,6 +2017,7 @@ fn skills_command(cli: &Cli, action: &SkillsAction) -> CliResult<u8> {
                     allow_missing_tools: *allow_missing_tools,
                     max_skills: loaded.config.context.max_skills_per_task as usize,
                     has_scope: cli.scope.is_some() || loaded.config.scope.scope_file.is_some(),
+                    guided_synthesis: false,
                 },
             );
             if *with_model && decision.ambiguous && decision.error.is_none() {
@@ -3163,9 +3164,11 @@ pub(crate) fn prepare_chat(
         None => None,
     };
     let scope_summary = match (&scope_path, &network_scope) {
-        (Some(path), Some(scope)) => format!(
-            "scope file {} (hash {}…, in the configured scope; allowed risk classes: {})",
-            path.display(),
+        (Some(_path), Some(scope)) => format!(
+            // No scope file path in model context (live DVWA finding:
+            // the model echoed it); name + hash identify the scope.
+            "scope {} (hash {}…, in the configured scope; allowed risk classes: {})",
+            scope.name.as_deref().unwrap_or("unnamed"),
             &scope.hash[..12.min(scope.hash.len())],
             if scope.allowed_risk_classes.is_empty() {
                 "all".to_string()
@@ -3328,6 +3331,7 @@ pub(crate) fn prepare_chat(
                     allow_missing_tools: options.allow_missing_tools,
                     max_skills: cfg.context.max_skills_per_task as usize,
                     has_scope: network_scope.is_some(),
+                    guided_synthesis: false,
                 },
             );
             if let Some(error) = check.error {
@@ -4487,6 +4491,7 @@ fn plain_context(
                 allow_missing_tools: ctx.options.allow_missing_tools,
                 max_skills: ctx.loaded.config.context.max_skills_per_task as usize,
                 has_scope: ctx.has_scope,
+                guided_synthesis: false,
             },
         );
         let mut loaded_entries = Vec::new();

@@ -134,13 +134,14 @@ pub struct ScopeFile {
 
 #[derive(Debug, Clone)]
 enum Entry {
-    Domain(String),
-    Wildcard(String), // suffix without "*.", matches subdomains, not apex
-    Ip(IpAddr),
-    Cidr(IpAddr, u8),
+    Domain(String, Option<u16>),
+    Wildcard(String, Option<u16>), // suffix without "*.", subdomains, not apex
+    Ip(IpAddr, Option<u16>),
+    Cidr(IpAddr, u8, Option<u16>),
     UrlPrefix {
         scheme: Option<String>,
         host: String,
+        port: Option<u16>,
         path_prefix: String,
     },
 }
@@ -158,21 +159,64 @@ pub struct NetworkScope {
     pub hash: String,
 }
 
+/// Split `host[:port]`, `[ipv6][:port]`, or a bare IPv6 literal (no
+/// port). Invalid/zero/out-of-range ports are an error: ambiguity
+/// about which service is in scope fails closed.
+fn split_host_port(s: &str) -> Result<(String, Option<u16>), String> {
+    let parse_port = |raw: &str| -> Result<u16, String> {
+        let port: u32 = raw.parse().map_err(|_| format!("invalid port in '{s}'"))?;
+        if port == 0 || port > 65535 {
+            return Err(format!("port out of range in '{s}'"));
+        }
+        Ok(port as u16)
+    };
+    if let Some(rest) = s.strip_prefix('[') {
+        let (host, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| format!("unterminated IPv6 literal in '{s}'"))?;
+        if host.parse::<IpAddr>().is_err() {
+            return Err(format!("invalid IPv6 literal in '{s}'"));
+        }
+        let port = match tail {
+            "" => None,
+            _ => Some(parse_port(tail.strip_prefix(':').ok_or_else(|| {
+                format!("invalid suffix after IPv6 literal in '{s}'")
+            })?)?),
+        };
+        return Ok((host.to_ascii_lowercase(), port));
+    }
+    if s.parse::<IpAddr>().is_ok() {
+        return Ok((s.to_ascii_lowercase(), None));
+    }
+    match s.rsplit_once(':') {
+        Some((host, raw_port)) if !host.contains(':') => Ok((
+            host.trim_end_matches('.').to_ascii_lowercase(),
+            Some(parse_port(raw_port)?),
+        )),
+        _ => Ok((s.trim_end_matches('.').to_ascii_lowercase(), None)),
+    }
+}
+
 fn parse_entry(raw: &str) -> Result<Entry, String> {
     let s = raw.trim();
     if s.is_empty() {
         return Err("empty scope entry".into());
     }
     if let Some(rest) = s.strip_prefix("*.") {
-        let domain = rest.trim_end_matches('.').to_ascii_lowercase();
+        let (domain, port) = split_host_port(rest)?;
         validate_domain(&domain)?;
-        return Ok(Entry::Wildcard(domain));
+        return Ok(Entry::Wildcard(domain, port));
     }
     if s.contains("://") {
         // handled below; checked first so URL slashes are not read as CIDR
     } else if let Some((addr, prefix)) = s.split_once('/') {
         if let Ok(ip) = addr.parse::<IpAddr>() {
-            let bits: u8 = prefix
+            // CIDR, optionally port-scoped: 10.0.0.0/8:8080
+            let (bits_raw, port) = match prefix.split_once(':') {
+                Some((b, p)) => (b, Some(split_host_port(&format!("x:{p}"))?.1.unwrap())),
+                None => (prefix, None),
+            };
+            let bits: u8 = bits_raw
                 .parse()
                 .map_err(|_| format!("invalid CIDR prefix in scope entry '{s}'"))?;
             let max = if ip.is_ipv4() { 32 } else { 128 };
@@ -181,14 +225,15 @@ fn parse_entry(raw: &str) -> Result<Entry, String> {
                     "CIDR prefix /{bits} too large in scope entry '{s}'"
                 ));
             }
-            return Ok(Entry::Cidr(ip, bits));
+            return Ok(Entry::Cidr(ip, bits, port));
         }
-        // host/path prefix without scheme
-        let host = addr.trim_end_matches('.').to_ascii_lowercase();
+        // host[:port]/path prefix without scheme
+        let (host, port) = split_host_port(addr)?;
         validate_domain_or_ip(&host)?;
         return Ok(Entry::UrlPrefix {
             scheme: None,
             host,
+            port,
             path_prefix: format!("/{prefix}"),
         });
     }
@@ -197,25 +242,24 @@ fn parse_entry(raw: &str) -> Result<Entry, String> {
             Some((h, p)) => (h, format!("/{p}")),
             None => (rest, "/".to_string()),
         };
-        let host = hostport
-            .split(':')
-            .next()
-            .unwrap_or("")
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
+        if hostport.contains('@') {
+            return Err(format!("userinfo not allowed in scope entry '{s}'"));
+        }
+        let (host, port) = split_host_port(hostport)?;
         validate_domain_or_ip(&host)?;
         return Ok(Entry::UrlPrefix {
             scheme: Some(scheme.to_ascii_lowercase()),
             host,
+            port,
             path_prefix: path,
         });
     }
-    if let Ok(ip) = s.parse::<IpAddr>() {
-        return Ok(Entry::Ip(ip));
+    let (host, port) = split_host_port(s)?;
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(Entry::Ip(ip, port));
     }
-    let domain = s.trim_end_matches('.').to_ascii_lowercase();
-    validate_domain(&domain)?;
-    Ok(Entry::Domain(domain))
+    validate_domain(&host)?;
+    Ok(Entry::Domain(host, port))
 }
 
 fn validate_domain(domain: &str) -> Result<(), String> {
@@ -246,39 +290,105 @@ fn validate_domain_or_ip(host: &str) -> Result<(), String> {
 struct ParsedTarget {
     scheme: Option<String>,
     host: String,
+    port: Option<u16>,
     path: String,
+}
+
+impl ParsedTarget {
+    /// Explicit port, else the scheme default (http 80 / https 443).
+    /// A bare host has no effective port: a port-scoped scope entry
+    /// must not match it, because which service would be probed is
+    /// exactly what the entry restricts.
+    fn effective_port(&self) -> Option<u16> {
+        self.port.or(match self.scheme.as_deref() {
+            Some("http") => Some(80),
+            Some("https") => Some(443),
+            _ => None,
+        })
+    }
 }
 
 fn parse_target(raw: &str) -> Option<ParsedTarget> {
     let s = raw.trim();
-    if s.is_empty() || s.contains(char::is_whitespace) || s.contains('\0') {
+    if s.is_empty()
+        || s.contains(char::is_whitespace)
+        || s.contains('\0')
+        || s.contains('\\')
+        || s.starts_with('-')
+    {
         return None;
     }
     let (scheme, rest) = match s.split_once("://") {
-        Some((sch, rest)) => (Some(sch.to_ascii_lowercase()), rest),
+        Some((sch, rest)) => {
+            let sch = sch.to_ascii_lowercase();
+            if !matches!(sch.as_str(), "http" | "https") {
+                return None;
+            }
+            (Some(sch), rest)
+        }
         None => (None, s),
     };
-    // Strip any userinfo; ambiguity about the real host fails closed below
-    // because the remaining host must still validate.
-    let rest = match rest.rsplit_once('@') {
-        Some((_, after)) => after,
-        None => rest,
-    };
+    // Userinfo makes the real host ambiguous to a casual reader and
+    // has no place in a scan target: fail closed.
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.contains('@') {
+        return None;
+    }
     let (hostport, path) = match rest.split_once('/') {
         Some((h, p)) => (h, format!("/{p}")),
         None => (rest, "/".to_string()),
     };
-    let host = if let Some(stripped) = hostport.strip_prefix('[') {
-        // IPv6 literal [::1]:443
-        stripped.split(']').next().unwrap_or("").to_string()
-    } else {
-        hostport.split(':').next().unwrap_or("").to_string()
-    };
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let (host, port) = split_host_port(hostport).ok()?;
     if validate_domain_or_ip(&host).is_err() {
         return None;
     }
-    Some(ParsedTarget { scheme, host, path })
+    Some(ParsedTarget {
+        scheme,
+        host,
+        port,
+        path,
+    })
+}
+
+/// Canonical scan target: `host`, `host:port`, `[ipv6]:port`, or
+/// `http(s)://host[:port][/path]`. Scheme/host lowercased, trailing
+/// host dot and default scheme port dropped, bare `/` path dropped,
+/// so equivalent spellings share one cache key. Flag-like values,
+/// userinfo, invalid ports, and non-http(s) schemes are rejected —
+/// a target can never smuggle tool flags.
+pub fn normalize_target(raw: &str) -> Option<String> {
+    let parsed = parse_target(raw)?;
+    let host = if parsed.host.contains(':') {
+        format!("[{}]", parsed.host)
+    } else {
+        parsed.host.clone()
+    };
+    let port = match (parsed.scheme.as_deref(), parsed.port) {
+        (Some("http"), Some(80)) | (Some("https"), Some(443)) => None,
+        (_, port) => port,
+    };
+    let authority = match port {
+        Some(port) => format!("{host}:{port}"),
+        None => host,
+    };
+    match &parsed.scheme {
+        Some(scheme) => {
+            let path = if parsed.path == "/" {
+                String::new()
+            } else {
+                parsed.path.clone()
+            };
+            Some(format!("{scheme}://{authority}{path}"))
+        }
+        None => {
+            if parsed.path != "/" {
+                // host/path without a scheme is a scope prefix, not a
+                // concrete probe target.
+                return None;
+            }
+            Some(authority)
+        }
+    }
 }
 
 fn ip_in_cidr(ip: IpAddr, network: IpAddr, bits: u8) -> bool {
@@ -301,23 +411,36 @@ fn ip_in_cidr(ip: IpAddr, network: IpAddr, bits: u8) -> bool {
     }
 }
 
+fn port_matches(entry_port: Option<u16>, target: &ParsedTarget) -> bool {
+    // No port in the scope entry = any port (back-compatible). A
+    // port-scoped entry matches only that effective port.
+    entry_port.is_none() || entry_port == target.effective_port()
+}
+
 fn entry_matches(entry: &Entry, target: &ParsedTarget) -> bool {
     match entry {
-        Entry::Domain(d) => target.host == *d,
-        Entry::Wildcard(suffix) => {
+        Entry::Domain(d, port) => target.host == *d && port_matches(*port, target),
+        Entry::Wildcard(suffix, port) => {
             target.host.len() > suffix.len() + 1
                 && target.host.ends_with(suffix)
                 && target.host.as_bytes()[target.host.len() - suffix.len() - 1] == b'.'
+                && port_matches(*port, target)
         }
-        Entry::Ip(ip) => target.host.parse::<IpAddr>().ok() == Some(*ip),
-        Entry::Cidr(net, bits) => target
-            .host
-            .parse::<IpAddr>()
-            .map(|ip| ip_in_cidr(ip, *net, *bits))
-            .unwrap_or(false),
+        Entry::Ip(ip, port) => {
+            target.host.parse::<IpAddr>().ok() == Some(*ip) && port_matches(*port, target)
+        }
+        Entry::Cidr(net, bits, port) => {
+            target
+                .host
+                .parse::<IpAddr>()
+                .map(|ip| ip_in_cidr(ip, *net, *bits))
+                .unwrap_or(false)
+                && port_matches(*port, target)
+        }
         Entry::UrlPrefix {
             scheme,
             host,
+            port,
             path_prefix,
         } => {
             if let Some(sch) = scheme {
@@ -325,7 +448,9 @@ fn entry_matches(entry: &Entry, target: &ParsedTarget) -> bool {
                     return false;
                 }
             }
-            target.host == *host && target.path.starts_with(path_prefix.as_str())
+            target.host == *host
+                && port_matches(*port, target)
+                && target.path.starts_with(path_prefix.as_str())
         }
     }
 }
@@ -433,12 +558,13 @@ impl NetworkScope {
         let mut seen = std::collections::BTreeSet::new();
         let mut dropped = 0usize;
         for raw in intent {
-            let target = raw.trim().trim_end_matches('.').to_ascii_lowercase();
-            if target.is_empty() || target.starts_with('-') || target.contains(char::is_whitespace)
-            {
+            // Canonical form keeps host:port / URL targets intact and
+            // deduplicates equivalent spellings (default ports, case,
+            // trailing dot/slash) before they reach a tool or cache.
+            let Some(target) = normalize_target(raw) else {
                 dropped += 1;
                 continue;
-            }
+            };
             if self.verdict(&target).allowed() {
                 seen.insert(target);
             } else {
@@ -455,7 +581,10 @@ impl NetworkScope {
         let mut kept = Vec::new();
         let mut dropped = 0usize;
         for raw in results {
-            let host = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+            let Some(host) = normalize_target(raw) else {
+                dropped += 1;
+                continue;
+            };
             if self.verdict(&host).allowed() {
                 if !kept.contains(&host) {
                     kept.push(host);
@@ -587,6 +716,93 @@ rate_limit_per_target_per_minute = 30
         assert_eq!(dropped, 2);
         assert_eq!(s.effective_rate_per_second(10), 5);
         assert_eq!(s.effective_rate_per_second(2), 2);
+    }
+
+    #[test]
+    fn port_scoped_entries_and_target_normalization() {
+        // DVWA lab shape: host entry without port allows any port;
+        // a port-scoped entry allows only that service.
+        let any = NetworkScope::parse("allowlist=[\"127.0.0.1\",\"localhost\"]").unwrap();
+        assert_eq!(any.verdict("127.0.0.1:8080"), ScopeVerdict::InScope);
+        assert_eq!(any.verdict("http://127.0.0.1:8080/"), ScopeVerdict::InScope);
+        let lab = NetworkScope::parse(
+            "allowlist=[\"127.0.0.1:8080\",\"localhost:8080\",\"*.lab.example.com:8443\",\"https://app.example.com:8443/api\"]\nexclusions=[\"127.0.0.1:22\"]",
+        )
+        .unwrap();
+        assert_eq!(lab.verdict("127.0.0.1:8080"), ScopeVerdict::InScope);
+        assert_eq!(
+            lab.verdict("http://127.0.0.1:8080/login.php"),
+            ScopeVerdict::InScope
+        );
+        // Bare host / other ports do not match a port-scoped entry.
+        assert_eq!(lab.verdict("127.0.0.1"), ScopeVerdict::OutOfScope);
+        assert_eq!(lab.verdict("127.0.0.1:80"), ScopeVerdict::OutOfScope);
+        assert_eq!(lab.verdict("http://127.0.0.1/"), ScopeVerdict::OutOfScope);
+        assert_eq!(lab.verdict("a.lab.example.com:8443"), ScopeVerdict::InScope);
+        assert_eq!(lab.verdict("a.lab.example.com"), ScopeVerdict::OutOfScope);
+        // Scheme default port satisfies a port-scoped URL entry only
+        // when it is the entry's port.
+        assert_eq!(
+            lab.verdict("https://app.example.com:8443/api/x"),
+            ScopeVerdict::InScope
+        );
+        assert_eq!(
+            lab.verdict("https://app.example.com/api/x"),
+            ScopeVerdict::OutOfScope
+        );
+        // Port-scoped exclusion blocks only that port.
+        let excl = NetworkScope::parse("allowlist=[\"127.0.0.1\"]\nexclusions=[\"127.0.0.1:22\"]")
+            .unwrap();
+        assert_eq!(excl.verdict("127.0.0.1:22"), ScopeVerdict::Excluded);
+        assert_eq!(excl.verdict("127.0.0.1:8080"), ScopeVerdict::InScope);
+        // Invalid ports / userinfo / flag-like targets fail closed.
+        for bad in [
+            "127.0.0.1:0",
+            "127.0.0.1:99999",
+            "127.0.0.1:abc",
+            "http://user@127.0.0.1:8080/",
+            "-oProxyCommand=x",
+            "ftp://127.0.0.1:8080/",
+        ] {
+            assert_eq!(lab.verdict(bad), ScopeVerdict::OutOfScope, "{bad}");
+            assert!(normalize_target(bad).is_none(), "{bad}");
+        }
+        assert!(NetworkScope::parse("allowlist=[\"127.0.0.1:99999\"]").is_err());
+        assert!(NetworkScope::parse("allowlist=[\"127.0.0.1:abc\"]").is_err());
+        // Canonical forms share cache keys.
+        assert_eq!(
+            normalize_target("HTTP://LOCALHOST.:8080/").as_deref(),
+            Some("http://localhost:8080")
+        );
+        assert_eq!(
+            normalize_target("http://example.com:80/").as_deref(),
+            Some("http://example.com")
+        );
+        assert_eq!(
+            normalize_target("127.0.0.1:8080").as_deref(),
+            Some("127.0.0.1:8080")
+        );
+        assert_eq!(
+            normalize_target("[::1]:8080").as_deref(),
+            Some("[::1]:8080")
+        );
+        // Generation deduplicates equivalent spellings, keeps ports.
+        let (targets, dropped, _) = lab.generate_targets(
+            &[
+                "127.0.0.1:8080".into(),
+                "http://127.0.0.1:8080/".into(),
+                "127.0.0.1:22".into(),
+            ],
+            256,
+        );
+        assert_eq!(
+            targets,
+            vec![
+                "127.0.0.1:8080".to_string(),
+                "http://127.0.0.1:8080".to_string()
+            ]
+        );
+        assert_eq!(dropped, 1);
     }
 
     #[test]

@@ -287,6 +287,11 @@ rustysec tools doctor          # version probes, paths, install hints
 rustysec --scope scope.toml scan example.com
 rustysec --scope scope.toml scan example.com --tool httpx_probe --approve-class network-active
 rustysec audit ./my-project --tool gitleaks_scan --tool semgrep_scan
+# Localhost lab with a non-standard port (e.g. DVWA): scope entry
+# "127.0.0.1:8080" allows only that service; target may be host:port
+# or a URL. Bare "127.0.0.1" would probe default ports instead.
+rustysec --scope dvwa-scope.toml scan 127.0.0.1:8080 --tool httpx_probe --approve-class network-active
+rustysec --scope dvwa-scope.toml scan http://127.0.0.1:8080/ --tool nuclei_scan --approve-class network-active
 ```
 
 Guided forms are deterministic (decision 0007): `scan --tool …` and

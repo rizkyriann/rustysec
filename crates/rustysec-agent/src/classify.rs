@@ -6,7 +6,7 @@ use rustysec_core::Mode;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Classification {
-    /// learn | audit | recon-scope | general
+    /// learn | audit | recon-scope | vuln-hunt | general
     pub category: String,
     pub needs_tools: bool,
     pub reason: String,
@@ -95,6 +95,52 @@ pub fn classify_rules(prompt: &str, mode: Mode) -> Classification {
             ambiguous: false,
         };
     }
+    // A named vulnerability class is a hunt task, not recon: without
+    // this, "SSRF plan for DVWA at 127.0.0.1:8080" classified
+    // recon-scope and routing forced recon triage skills.
+    let vuln_markers = [
+        "ssrf",
+        "idor",
+        "xss",
+        "sqli",
+        "sql injection",
+        "rce",
+        "remote code execution",
+        "lfi",
+        "xxe",
+        "csrf",
+        "ssti",
+        "path traversal",
+        "auth bypass",
+        "access control",
+        "race condition",
+        "open redirect",
+        "jwt",
+        "oauth",
+        "saml",
+        "graphql",
+        "prototype pollution",
+        "deserialization",
+        "file upload",
+        "command injection",
+    ];
+    let learn_shaped = learn_markers.iter().any(|m| lower.contains(m));
+    if mode != Mode::Learn && vuln_markers.iter().any(|m| lower.contains(m)) {
+        return Classification {
+            category: "vuln-hunt".into(),
+            needs_tools: true,
+            reason: "classify:rules:vuln-markers".into(),
+            ambiguous: false,
+        };
+    }
+    if learn_shaped && mode == Mode::Learn {
+        return Classification {
+            category: "learn".into(),
+            needs_tools: false,
+            reason: "classify:rules:learn-markers".into(),
+            ambiguous: false,
+        };
+    }
     if audit_markers.iter().any(|m| lower.contains(m)) || looks_like_path(prompt) {
         return Classification {
             category: "audit".into(),
@@ -108,14 +154,6 @@ pub fn classify_rules(prompt: &str, mode: Mode) -> Classification {
             category: "recon-scope".into(),
             needs_tools: true,
             reason: "classify:rules:network-target".into(),
-            ambiguous: false,
-        };
-    }
-    if learn_markers.iter().any(|m| lower.contains(m)) && mode == Mode::Learn {
-        return Classification {
-            category: "learn".into(),
-            needs_tools: false,
-            reason: "classify:rules:learn-markers".into(),
             ambiguous: false,
         };
     }
@@ -159,7 +197,10 @@ pub fn parse_fallback(text: &str) -> Option<Classification> {
     let end = text.rfind('}')?;
     let value: serde_json::Value = serde_json::from_str(&text[start..=end]).ok()?;
     let category = value.get("category")?.as_str()?;
-    if !matches!(category, "learn" | "audit" | "recon-scope" | "general") {
+    if !matches!(
+        category,
+        "learn" | "audit" | "recon-scope" | "vuln-hunt" | "general"
+    ) {
         return None;
     }
     let needs_tools = value.get("needs_tools")?.as_bool()?;
@@ -172,9 +213,9 @@ pub fn parse_fallback(text: &str) -> Option<Classification> {
 }
 
 pub const FALLBACK_SYSTEM: &str = "Classify the user task for a cybersecurity CLI agent. \
-Reply with ONLY a JSON object: {\"category\":\"learn|audit|recon-scope|general\",\"needs_tools\":true|false}. \
+Reply with ONLY a JSON object: {\"category\":\"learn|audit|recon-scope|vuln-hunt|general\",\"needs_tools\":true|false}. \
 learn = explain concepts, no local files needed. audit = inspect local code/files. \
-recon-scope = network target work. general = anything else. needs_tools=false only for pure explanation.";
+recon-scope = network target work. vuln-hunt = named vulnerability class testing. general = anything else. needs_tools=false only for pure explanation.";
 
 #[cfg(test)]
 mod tests {
@@ -188,6 +229,13 @@ mod tests {
         let c = classify_rules("audit ./my-repo for hardcoded secrets", Mode::Learn);
         assert_eq!(c.category, "audit");
         assert!(c.needs_tools);
+        let c = classify_rules(
+            "buat rencana pengujian SSRF untuk DVWA di 127.0.0.1:8080",
+            Mode::BugBounty,
+        );
+        assert_eq!(c.category, "vuln-hunt");
+        let c = classify_rules("explain SSRF briefly", Mode::Learn);
+        assert_eq!(c.category, "learn");
         let c = classify_rules("check scope for app.example.com", Mode::BugBounty);
         assert_eq!(c.category, "recon-scope");
         let c = classify_rules("list files here", Mode::Learn);

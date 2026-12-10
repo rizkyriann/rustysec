@@ -586,25 +586,16 @@ fn severity_counts<'a>(items: impl Iterator<Item = &'a str>) -> Value {
 }
 
 fn validate_target(raw: &str) -> Result<String, ToolError> {
-    let target = raw.trim().to_ascii_lowercase();
-    if target.is_empty()
-        || target.starts_with('-')
-        || target.contains(char::is_whitespace)
-        || target.contains('\0')
-        || target.len() > 2048
-    {
+    if raw.len() > 2048 {
         return Err(ToolError::validation(format!(
-            "invalid target '{raw}': targets are hostnames, IPs, or http(s) URLs without flags or whitespace"
+            "invalid target '{raw}': targets are hostnames, IPs, host:port, or http(s) URLs without flags or whitespace"
         )));
     }
-    if let Some((scheme, _)) = target.split_once("://")
-        && !matches!(scheme, "http" | "https")
-    {
-        return Err(ToolError::validation(format!(
-            "invalid target '{raw}': only http/https URLs are accepted"
-        )));
-    }
-    Ok(target)
+    crate::scope::normalize_target(raw).ok_or_else(|| {
+        ToolError::validation(format!(
+            "invalid target '{raw}': targets are hostnames, IPs, host:port, or http(s) URLs without flags, userinfo, or whitespace"
+        ))
+    })
 }
 
 fn validate_targets(raw: &[String]) -> Result<Vec<String>, ToolError> {
@@ -617,7 +608,15 @@ fn validate_targets(raw: &[String]) -> Result<Vec<String>, ToolError> {
             raw.len()
         )));
     }
-    raw.iter().map(|t| validate_target(t)).collect()
+    // Canonical, sorted, deduplicated: equivalent spellings of the
+    // same host:port/URL share one cache key and one probe.
+    let mut targets: Vec<String> = raw
+        .iter()
+        .map(|t| validate_target(t))
+        .collect::<Result<_, _>>()?;
+    targets.sort();
+    targets.dedup();
+    Ok(targets)
 }
 
 // --------------------------------------------------------------- gitleaks
@@ -1338,7 +1337,7 @@ impl Tool for HttpxProbe {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "httpx_probe",
-            description: "Probe in-scope hosts with httpx (status, title, tech, TLS); redirects not followed.",
+            description: "Probe in-scope hosts (host, host:port, or URL targets) with httpx; redirects not followed.",
             parameters: json!({"type":"object","properties":{
                 "targets":{"type":"array","items":{"type":"string"},"maxItems":256},
                 "revalidate":{"type":"boolean","default":false}},
@@ -1589,7 +1588,7 @@ impl Tool for NucleiScan {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "nuclei_scan",
-            description: "Run nuclei detection templates (allowlisted tags, no OAST) against in-scope targets.",
+            description: "Run nuclei templates (allowlisted tags, no OAST) against in-scope host/host:port/URL targets.",
             parameters: json!({"type":"object","properties":{
                 "targets":{"type":"array","items":{"type":"string"},"maxItems":256},
                 "profile":{"type":"string","enum":["default","custom"],"default":"default"},
@@ -2203,5 +2202,92 @@ mod tests {
             assert!(argv_log.contains(flag), "missing {flag}: {argv_log}");
         }
         assert!(!argv_log.contains("-update"), "no template download path");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn httpx_nuclei_port_targets_reach_target_file() {
+        // DVWA lab regression: 127.0.0.1:8080 must reach httpx as a
+        // host:port target (not bare host probing default ports), and
+        // equivalent URL spelling canonicalizes to one probe.
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = ExternalSettings::default();
+        for (tool, binary, version) in [
+            ("httpx_probe", "httpx", "1.6.0"),
+            ("nuclei_scan", "nuclei", "3.3.0"),
+        ] {
+            // Echo the -l target file into argv.log, emit one record.
+            let body = format!(
+                "prev=\"\"; for a in \"$@\"; do if [ \"$prev\" = \"-l\" ]; then cat \"$a\" >> \"{}/argv.log\"; fi; prev=\"$a\"; done; echo '{{\"url\":\"http://127.0.0.1:8080\",\"host\":\"127.0.0.1\",\"status_code\":302,\"template-id\":\"t\",\"info\":{{\"severity\":\"info\",\"name\":\"x\"}},\"host\":\"http://127.0.0.1:8080\"}}'",
+                dir.path().display()
+            );
+            let path = fake_binary(dir.path(), binary, version, &body);
+            settings.binary_paths.insert(tool.into(), path);
+        }
+        let registry: Registry = crate::registry::phase5_registry(&settings);
+        let mut permissions = BTreeMap::new();
+        permissions.insert("network-active".to_string(), "approval".to_string());
+        let lab = NetworkScope::parse(
+            "name=\"dvwa\"\nallowlist=[\"127.0.0.1:8080\",\"localhost:8080\"]\nrate_limit_per_target_per_minute=300\n",
+        )
+        .unwrap();
+        let mut gate = PolicyGate::new(
+            registry,
+            GateConfig {
+                mode: Mode::Lab,
+                autonomy: rustysec_core::Autonomy::Assisted,
+                permissions,
+                roots: vec![dir.path().to_path_buf()],
+                scope: Some(lab),
+                require_scope_for_network_active: true,
+                default_timeout: Duration::from_secs(120),
+                max_timeout: Duration::from_secs(900),
+                capture_cap_bytes: 16 * 1024 * 1024,
+                rate_limit_per_target_per_minute: 600,
+                rate_limit_global_per_minute: 6000,
+                session_id: "sess_test".into(),
+                preapproved_classes: vec![],
+            },
+            Box::new(MemoryAuditSink::default()),
+            Box::new(MemoryAuditSink::default()),
+        );
+        // Bare host is out of the port-scoped lab scope.
+        let out = gate.process(
+            "httpx_probe",
+            r#"{"targets":["127.0.0.1"]}"#,
+            &mut ApproveOnce,
+            0,
+        );
+        assert_eq!(out.envelope.error_code, Some(ErrorCode::Scope));
+        let out = gate.process(
+            "httpx_probe",
+            r#"{"targets":["127.0.0.1:8080","HTTP://127.0.0.1:8080/"]}"#,
+            &mut ApproveOnce,
+            0,
+        );
+        assert_eq!(
+            out.envelope.status,
+            crate::envelope::Status::Ok,
+            "{}",
+            out.envelope.summary
+        );
+        assert_eq!(out.envelope.counts.total, 1);
+        let out = gate.process(
+            "nuclei_scan",
+            r#"{"targets":["http://127.0.0.1:8080/"]}"#,
+            &mut ApproveOnce,
+            0,
+        );
+        assert_eq!(out.envelope.status, crate::envelope::Status::Ok);
+        let argv_log = std::fs::read_to_string(dir.path().join("argv.log")).unwrap();
+        assert!(argv_log.contains("127.0.0.1:8080"), "{argv_log}");
+        assert!(argv_log.contains("http://127.0.0.1:8080"), "{argv_log}");
+        // Flag injection through a port target is still validation.
+        let out = gate.process(
+            "httpx_probe",
+            r#"{"targets":["127.0.0.1:8080 -oJ"]}"#,
+            &mut ApproveOnce,
+            0,
+        );
+        assert_eq!(out.envelope.error_code, Some(ErrorCode::Validation));
     }
 }

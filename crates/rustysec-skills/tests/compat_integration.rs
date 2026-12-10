@@ -67,6 +67,7 @@ fn input(prompt: &str) -> RoutingInput {
         allow_missing_tools: false,
         max_skills: 2,
         has_scope: true,
+        guided_synthesis: false,
     }
 }
 
@@ -153,6 +154,75 @@ fn foreign_collection_derives_and_routes() {
     assert_eq!(slices.len(), 1);
     assert!(slices[0].text.contains("DNS rebinding"));
     assert_eq!(slices[0].priority, 7);
+}
+
+#[test]
+fn routing_precision_triage_payload_and_guided() {
+    // DVWA live regression fixtures: triage + payload + irrelevant
+    // network skill must not outrank the hunt playbook.
+    let dir = tempfile::tempdir().unwrap();
+    collection(dir.path());
+    write(
+        dir.path(),
+        "core/recon-scope-triage/SKILL.md",
+        "---\nname: recon-scope-triage\ndescription: Use at the START of any engagement on receiving an ASM recon OSINT dataset, before testing.\n---\n## Workflow\n\nTriage scope.\n",
+    );
+    write(
+        dir.path(),
+        "playbooks/payload-ssrf/SKILL.md",
+        "---\nname: payload-ssrf\ndescription: SSRF payload library for internal targets and protocol abuse.\n---\n## Payloads\n\nInternal URLs.\n",
+    );
+    write(
+        dir.path(),
+        "optional/m365-entra-attack/SKILL.md",
+        "---\nname: m365-entra-attack\ndescription: Use for M365 Entra credential attack and password spray scenarios.\n---\n## Methodology\n\nSpray.\n",
+    );
+    let index = scan_roots(&[compat_root(dir.path())], &tools()).unwrap();
+
+    // Indonesian plan prompt, negated payload, IP:port present.
+    let mut inp = input(
+        "buat rencana pengujian SSRF yang aman dan ter-scope untuk DVWA di 127.0.0.1:8080. Jangan eksekusi payload, cukup rencana dan langkah validasi.",
+    );
+    inp.classification = "vuln-hunt".into();
+    let d = route(&index, &inp);
+    assert_eq!(
+        d.selected.first().map(|s| s.as_str()),
+        Some("hunt-ssrf"),
+        "{:?}",
+        d.candidates.iter().take(4).collect::<Vec<_>>()
+    );
+    assert!(!d.selected.contains(&"recon-scope-triage".to_string()));
+    assert!(!d.selected.contains(&"payload-ssrf".to_string()));
+
+    // Explicit payload request may load the payload skill.
+    let mut inp = input("show payload list for SSRF internal targets");
+    inp.classification = "vuln-hunt".into();
+    let d = route(&index, &inp);
+    assert!(
+        d.selected.contains(&"payload-ssrf".to_string()),
+        "{:?}",
+        d.candidates.iter().take(4).collect::<Vec<_>>()
+    );
+
+    // Triage prompt still routes triage.
+    let mut inp = input("triage this ASM dataset at the start of the engagement");
+    inp.classification = "recon-scope".into();
+    let d = route(&index, &inp);
+    assert_eq!(
+        d.selected.first().map(|s| s.as_str()),
+        Some("recon-scope-triage"),
+        "{:?}",
+        d.candidates.iter().take(4).collect::<Vec<_>>()
+    );
+
+    // Guided synthesis prompt: no auto-routing at all.
+    let mut inp = input(
+        "Summarize the deterministic scanner results for the in-scope target 127.0.0.1 (steps: httpx_probe). Cite evidence IDs, disclose errors, blocked steps, and cache status.",
+    );
+    inp.classification = "recon-scope".into();
+    inp.guided_synthesis = true;
+    let d = route(&index, &inp);
+    assert!(d.selected.is_empty(), "{:?}", d.selected);
 }
 
 #[test]
@@ -330,6 +400,51 @@ fn corpus_compat() {
     }
     let d = route(&index, &input("hunt SSRF on a cloud target"));
     assert_eq!(d.selected.first().map(|s| s.as_str()), Some("hunt-ssrf"));
+    // Routing precision on the real corpus (DVWA live regression).
+    let mut inp = input(
+        "buat rencana pengujian SSRF yang aman dan ter-scope untuk DVWA di 127.0.0.1:8080. Jangan eksekusi payload, cukup rencana dan langkah validasi.",
+    );
+    inp.classification = "vuln-hunt".into();
+    let d = route(&index, &inp);
+    assert_eq!(
+        d.selected.first().map(|s| s.as_str()),
+        Some("hunt-ssrf"),
+        "{:?}",
+        d.candidates.iter().take(4).collect::<Vec<_>>()
+    );
+    assert!(!d.selected.contains(&"recon-scope-triage".to_string()));
+    let mut inp = input("test IDOR in the API");
+    inp.classification = "vuln-hunt".into();
+    let d = route(&index, &inp);
+    assert!(
+        d.selected.contains(&"hunt-idor".to_string()),
+        "{:?}",
+        d.candidates.iter().take(4).collect::<Vec<_>>()
+    );
+    let mut inp = input("enumerate subdomains for the in-scope target");
+    inp.classification = "recon-scope".into();
+    let d = route(&index, &inp);
+    assert!(
+        d.selected
+            .iter()
+            .any(|n| n.contains("subdomain") || n.contains("recon")),
+        "{:?}",
+        d.candidates.iter().take(4).collect::<Vec<_>>()
+    );
+    assert!(!d.selected.contains(&"m365-entra-attack".to_string()));
+    let d = route(&index, &input("write the report with CVSS scoring"));
+    assert!(
+        d.selected.iter().any(|n| n.contains("report")),
+        "{:?}",
+        d.candidates.iter().take(4).collect::<Vec<_>>()
+    );
+    let mut inp = input(
+        "Summarize the deterministic scanner results for the in-scope target 127.0.0.1 (steps: httpx_probe). Cite evidence IDs, disclose errors, blocked steps, and cache status.",
+    );
+    inp.classification = "recon-scope".into();
+    inp.guided_synthesis = true;
+    let d = route(&index, &inp);
+    assert!(d.selected.is_empty(), "guided: {:?}", d.selected);
     let d = route(&index, &input("what should I do next on a new program"));
     assert_eq!(
         d.selected.first().map(|s| s.as_str()),

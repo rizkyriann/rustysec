@@ -258,13 +258,13 @@ impl ContextAssembler {
         };
         let mode_summary = if self.guided_synthesis {
             format!(
-                "Mode {}. Autonomy {}. Guided deterministic run: pinned tools were executed by Rust through the policy gate before this synthesis; scope and approvals are already enforced by Rust. Do not read any scope file, do not re-confirm the allowlist, and do not request tools. Synthesize only from the tool envelopes and evidence IDs provided; disclose errors, blocked steps, and cache status; never invent results (never say 'authorized').",
+                "Mode {}. Autonomy {}. Guided deterministic run: pinned tools were executed by Rust through the policy gate before this synthesis; scope and approvals are already enforced by Rust. Do not read any scope file, do not re-confirm the allowlist, and do not request tools. Synthesize only from the tool envelopes and evidence IDs provided; disclose errors, blocked steps, and cache status; never invent results or evidence IDs (cite only IDs provided in envelopes; if none, say none; never placeholder IDs), never mention any scope file path, and never propose OAST/interactsh/collaborator callbacks — OAST is disabled by policy (never say 'authorized').",
                 self.mode, self.autonomy
             )
         } else {
             format!(
                 "Mode {}. Autonomy {}. Roots: {}. {}. Tools: {}. \
-Stay in the configured scope (never say 'authorized'). Rust policy gate decides every tool call; blocked is final.",
+Stay in the configured scope (never say 'authorized'). Rust policy gate decides every tool call; blocked is final. Cite only evidence IDs actually provided by tool envelopes — never invent or placeholder evidence IDs; if none exist, say none. Never mention any scope file path. Never propose OAST/interactsh/collaborator callbacks; OAST is disabled by policy.",
                 self.mode,
                 self.autonomy,
                 self.roots.join(", "),

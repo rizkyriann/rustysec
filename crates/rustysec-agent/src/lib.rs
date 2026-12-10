@@ -390,6 +390,44 @@ fn extract_handoff_hosts(envelope: &CompactToolResult) -> Vec<String> {
     hosts
 }
 
+/// Deterministic grounding post-check (live DVWA finding): model text
+/// citing evidence IDs that no envelope provided, or proposing
+/// OAST/interactsh callbacks that policy disables, gets an explicit
+/// disclosure appended — never silently presented as grounded.
+fn grounding_warning(final_text: &str, known_evidence: &[String]) -> Option<String> {
+    let mut invented: Vec<String> = Vec::new();
+    for token in final_text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')) {
+        if token.starts_with("ev_")
+            && token.len() > 6
+            && !known_evidence.iter().any(|k| k == token)
+            && !invented.contains(&token.to_string())
+        {
+            invented.push(token.to_string());
+        }
+    }
+    let lower = final_text.to_ascii_lowercase();
+    let oast = ["interactsh", "collaborator", "oast"]
+        .iter()
+        .any(|m| lower.contains(m));
+    if invented.is_empty() && !oast {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if !invented.is_empty() {
+        parts.push(format!(
+            "evidence ID(s) {} were not provided by any tool envelope and must be treated as invented placeholders, not evidence",
+            invented.join(", ")
+        ));
+    }
+    if oast {
+        parts.push(
+            "OAST/interactsh/collaborator callbacks are disabled by policy and must not be used"
+                .to_string(),
+        );
+    }
+    Some(format!("\n\n[grounding warning: {}]", parts.join("; ")))
+}
+
 /// Deterministic hard-stop outcome before the loop starts (state
 /// summary for resume, AC-9): no model-generated text.
 #[allow(clippy::too_many_arguments)]
@@ -654,6 +692,7 @@ impl<'a> Agent<'a> {
                     allow_missing_tools: engine.allow_missing_tools,
                     max_skills: engine.max_skills,
                     has_scope,
+                    guided_synthesis: guided,
                 },
             );
             if decision.error.is_none()
@@ -1594,6 +1633,11 @@ impl<'a> Agent<'a> {
                 budget.session_used,
                 budget.session_limit
             );
+        }
+        if termination == TerminationReason::Completed {
+            if let Some(warning) = grounding_warning(&final_text, &memory.evidence_ids) {
+                final_text.push_str(&warning);
+            }
         }
         TaskOutcome {
             final_text,
@@ -2610,6 +2654,44 @@ mod tests {
             "{}",
             out.final_text
         );
+    }
+
+    #[tokio::test]
+    async fn invented_evidence_and_oast_get_grounding_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut gate, config) = setup(dir.path(), 24);
+        let provider = MockProvider {
+            script: Mutex::new(Script::Queue(VecDeque::from(vec![outcome(
+                "Plan ready. Evidence ev_soft404_001; use interactsh for blind checks.",
+                vec![],
+            )]))),
+            classify_reply: None,
+            captured: Default::default(),
+        };
+        let mut agent = Agent::new(config, &mut gate);
+        let mut recorder = TestRecorder::default();
+        let mut deny = DenyAll;
+        let out = agent
+            .run_task(
+                &provider,
+                "plan SSRF testing",
+                &[],
+                &mut deny,
+                &mut recorder,
+                &events(),
+                0,
+            )
+            .await;
+        assert!(
+            out.final_text.contains("[grounding warning:"),
+            "{}",
+            out.final_text
+        );
+        assert!(out.final_text.contains("ev_soft404_001"));
+        assert!(out.final_text.contains("disabled by policy"));
+        // Known evidence IDs and clean text produce no warning.
+        assert!(grounding_warning("see ev_real123", &["ev_real123".to_string()]).is_none());
+        assert!(grounding_warning("plain answer", &[]).is_none());
     }
 
     #[tokio::test]

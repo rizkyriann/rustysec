@@ -20,6 +20,10 @@ pub struct RoutingInput {
     pub allow_missing_tools: bool,
     pub max_skills: usize,
     pub has_scope: bool,
+    /// Guided deterministic synthesis: pinned skills only, no
+    /// auto-routing (the synthesis prompt is Rust-generated, so
+    /// routing on it selects irrelevant skills and bloats context).
+    pub guided_synthesis: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -58,7 +62,12 @@ pub fn keywords(prompt: &str) -> Vec<String> {
         .to_ascii_lowercase()
         .split(|c: char| !c.is_ascii_alphanumeric())
     {
-        if word.len() >= 3 && !STOPWORDS.contains(&word) && !out.contains(&word.to_string()) {
+        // Pure-numeric tokens (IP octets, ports) never match skills.
+        if word.len() >= 3
+            && !word.chars().all(|c| c.is_ascii_digit())
+            && !STOPWORDS.contains(&word)
+            && !out.contains(&word.to_string())
+        {
             out.push(word.to_string());
         }
     }
@@ -69,6 +78,7 @@ fn category_match(classification: &str, mode: Mode, category: &str) -> bool {
     match classification {
         "audit" => category == "source-code-security",
         "recon-scope" => matches!(category, "reconnaissance" | "network-security"),
+        "vuln-hunt" => matches!(category, "web-security" | "vulnerability-research"),
         "learn" => category == "learning",
         _ => mode == Mode::Audit && category == "source-code-security",
     }
@@ -110,6 +120,95 @@ fn methodology_shaped(prompt_lower: &str) -> bool {
     .iter()
     .any(|p| prompt_lower.contains(p))
 }
+
+fn triage_shaped(prompt_lower: &str) -> bool {
+    [
+        "triage",
+        "dataset",
+        "asm data",
+        "osint data",
+        "start of",
+        "awal engagement",
+        "new engagement",
+        "scope triage",
+    ]
+    .iter()
+    .any(|p| prompt_lower.contains(p))
+}
+
+/// Payload skills load only on an explicit payload request — the word
+/// "payload" in a negated instruction ("jangan eksekusi payload") or a
+/// plan prompt must not outrank the hunt playbook.
+fn payload_explicit(prompt_lower: &str) -> bool {
+    if [
+        "jangan",
+        "don't",
+        "do not",
+        "tanpa payload",
+        "no payload",
+        "not execute",
+        "tidak eksekusi",
+    ]
+    .iter()
+    .any(|p| prompt_lower.contains(p))
+    {
+        return false;
+    }
+    [
+        "payload for",
+        "payloads for",
+        "payload untuk",
+        "payload list",
+        "list payload",
+        "give me payload",
+        "show payload",
+        "contoh payload",
+        "beri payload",
+        "payload-",
+        "payloads",
+    ]
+    .iter()
+    .any(|p| prompt_lower.contains(p))
+}
+
+/// Prompt words that describe the harness/synthesis, not a skill topic.
+const ROUTING_GENERIC: &[&str] = &[
+    "scope",
+    "scanner",
+    "summarize",
+    "deterministic",
+    "results",
+    "result",
+    "blocked",
+    "cache",
+    "status",
+    "evidence",
+    "ids",
+    "steps",
+    "step",
+    "in-scope",
+    "disclose",
+    "errors",
+    "error",
+    "invent",
+    "widen",
+    "cite",
+    "never",
+    "guided",
+    "synthesis",
+    "route",
+    "routed",
+    "berdasarkan",
+    "rencana",
+    "pengujian",
+    "validasi",
+    "langkah",
+    "cukup",
+    "jangan",
+    "eksekusi",
+    "aman",
+    "buat",
+];
 
 pub fn route(index: &SkillIndex, input: &RoutingInput) -> RoutingDecision {
     let prompt_keywords: Vec<String> = keywords(&input.prompt)
@@ -285,16 +384,22 @@ pub fn route(index: &SkillIndex, input: &RoutingInput) -> RoutingDecision {
 
         // bb-methodology is an orchestrator: the router routes (plan §9).
         // It auto-routes only for methodology-shaped prompts; pin wins.
-        if excluded.is_none()
-            && !pinned
-            && entry.name == "bb-methodology"
-            && entry.compat.is_some()
-            && !methodology_shaped(&prompt_lower)
-        {
-            excluded = Some(
-                "orchestrator skill: loads only when pinned or for methodology-shaped prompts"
-                    .into(),
-            );
+        if excluded.is_none() && !pinned && entry.compat.is_some() {
+            if entry.name == "bb-methodology" && !methodology_shaped(&prompt_lower) {
+                excluded = Some(
+                    "orchestrator skill: loads only when pinned or for methodology-shaped prompts"
+                        .into(),
+                );
+            } else if entry.name == "recon-scope-triage" && !triage_shaped(&prompt_lower) {
+                // Live DVWA regression: recon-scope classification
+                // forced triage over the actual vuln playbook.
+                excluded = Some(
+                    "triage skill: loads only when pinned or for triage/dataset prompts".into(),
+                );
+            }
+        }
+        if excluded.is_none() && !pinned && input.guided_synthesis {
+            excluded = Some("guided synthesis: pinned skills only, no auto-routing".into());
         }
 
         let category = category_match(&input.classification, input.mode, &meta.category);
@@ -332,7 +437,10 @@ pub fn route(index: &SkillIndex, input: &RoutingInput) -> RoutingDecision {
         let matched: Vec<&String> = prompt_keywords
             .iter()
             .filter(|k| {
-                haystack.contains(*k) && !crate::compat::GENERIC_STOPLIST.contains(&k.as_str())
+                haystack.contains(*k)
+                    && !crate::compat::GENERIC_STOPLIST.contains(&k.as_str())
+                    && !ROUTING_GENERIC.contains(&k.as_str())
+                    && !(k.as_str() == "payload" && !payload_explicit(&prompt_lower))
             })
             .collect();
         let keyword_matches = matched.len();
@@ -350,7 +458,9 @@ pub fn route(index: &SkillIndex, input: &RoutingInput) -> RoutingDecision {
         let name_matched: Vec<&String> = prompt_keywords
             .iter()
             .filter(|k| {
-                name_tokens.contains(*k) && !crate::compat::GENERIC_STOPLIST.contains(&k.as_str())
+                name_tokens.contains(*k)
+                    && !crate::compat::GENERIC_STOPLIST.contains(&k.as_str())
+                    && !ROUTING_GENERIC.contains(&k.as_str())
             })
             .collect();
         if !name_matched.is_empty() {
@@ -373,14 +483,52 @@ pub fn route(index: &SkillIndex, input: &RoutingInput) -> RoutingDecision {
                     .join(", ")
             ));
         }
+        if category && keyword_matches == 0 && name_matched.is_empty() && !pinned {
+            // Category alone (e.g. network-security for a scanner
+            // synthesis prompt) must not qualify an irrelevant skill.
+            score -= 50;
+            reasons.push("category match without topic match (+0)".into());
+        }
         if prompt_lower.contains(&meta.name.replace('-', " ")) || prompt_lower.contains(&meta.name)
         {
             score += 30;
             reasons.push("name mentioned in prompt".into());
         }
         if entry.compat.is_some() && entry.name.starts_with("hunt-") {
-            score += 5;
-            reasons.push("hunt-* playbook (primary hunting skill)".into());
+            if name_matched.is_empty() {
+                score += 5;
+                reasons.push("hunt-* playbook (primary hunting skill)".into());
+            } else {
+                score += 30;
+                reasons.push("hunt-* playbook is primary for hunt/test prompts".into());
+            }
+        }
+        if entry.compat.is_some() && entry.name.starts_with("payload-") {
+            if payload_explicit(&prompt_lower) {
+                score += 20;
+                reasons.push("payload-* requested explicitly".into());
+            } else {
+                score -= 35;
+                reasons.push("payload-* only on explicit payload request (-35)".into());
+                if excluded.is_none() && !pinned {
+                    excluded = Some(
+                        "payload skill: loads only when pinned or payloads are explicitly requested"
+                            .into(),
+                    );
+                }
+            }
+        }
+        if entry.compat.is_some() && entry.name.starts_with("vuln-") && !name_matched.is_empty() {
+            score += 10;
+            reasons.push("vuln-* reference for named class".into());
+        }
+        if entry.name == "bb-methodology" && methodology_shaped(&prompt_lower) {
+            score += 60;
+            reasons.push("methodology-shaped prompt".into());
+        }
+        if entry.name == "recon-scope-triage" && triage_shaped(&prompt_lower) {
+            score += 60;
+            reasons.push("triage-shaped prompt".into());
         }
         if meta.safety.requires_scope && !input.has_scope && excluded.is_none() {
             score -= 20;
@@ -407,7 +555,8 @@ pub fn route(index: &SkillIndex, input: &RoutingInput) -> RoutingDecision {
         .filter(|s| {
             s.excluded.is_none()
                 && (input.pinned.contains(&s.entry.name)
-                    || s.category
+                    || (s.category
+                        && (s.keyword_matches >= 1 || s.name_token_matches >= 1 || s.score >= 60))
                     || s.keyword_matches >= 2
                     || s.name_token_matches >= 1)
         })
@@ -461,6 +610,7 @@ pub fn route(index: &SkillIndex, input: &RoutingInput) -> RoutingDecision {
         // they enter via expansion below).
         if !chosen.is_empty()
             && s.keyword_matches < 2
+            && s.name_token_matches == 0
             && !s.reasons.iter().any(|r| r == "name mentioned in prompt")
         {
             continue;
@@ -533,7 +683,11 @@ pub fn route(index: &SkillIndex, input: &RoutingInput) -> RoutingDecision {
             excluded: s.excluded.clone().or_else(|| {
                 if selected_set.contains(&s.entry.name) {
                     None
-                } else if !(s.category || s.keyword_matches >= 2 || s.name_token_matches >= 1) {
+                } else if !((s.category
+                    && (s.keyword_matches >= 1 || s.name_token_matches >= 1 || s.score >= 60))
+                    || s.keyword_matches >= 2
+                    || s.name_token_matches >= 1)
+                {
                     Some(
                         "below routing threshold (no category match, <2 keywords, no name token)"
                             .into(),
@@ -689,6 +843,7 @@ mod tests {
             allow_missing_tools: false,
             max_skills: 2,
             has_scope: false,
+            guided_synthesis: false,
         }
     }
 

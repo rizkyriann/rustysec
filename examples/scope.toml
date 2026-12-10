@@ -16,11 +16,16 @@ allowlist = [
   "192.0.2.0/24",       # CIDR (TEST-NET-1, fictional)
   "2001:db8::/32",      # IPv6 CIDR (documentation prefix)
   "https://example.com/app/", # URL prefix
+  # Port-scoped entries match only that service (any-port otherwise):
+  # "127.0.0.1:8080",        # DVWA-style localhost lab on 8080 only
+  # "localhost:8080",
+  # "*.lab.example.com:8443",
 ]
 
 exclusions = [
   "admin.example.com",
   "192.0.2.1",
+  # "127.0.0.1:22",  # port-scoped exclusion blocks only that port
 ]
 
 # Risk classes allowed against this scope. Empty/absent = all classes
