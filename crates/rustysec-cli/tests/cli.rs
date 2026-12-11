@@ -2809,7 +2809,7 @@ fn phase11_wave_b_hunt_loop_fake_tools_resume_budget() {
     std::fs::write(
         &cfg,
         format!(
-            "[provider]\nbase_url=\"https://provider.invalid/v1\"\n[models]\ncheap=\"mock-cheap\"\nstandard=\"mock-standard\"\nstrong=\"mock-strong\"\n[agent]\nmode=\"bug-bounty\"\nautonomy=\"assisted\"\n[tools]\nsubfinder_path=\"{}\"\nhttpx_path=\"{}\"\nkatana_path=\"{}\"\nnuclei_path=\"{}\"\ndalfox_path=\"{}\"\n",
+            "[provider]\nbase_url=\"https://provider.invalid/v1\"\n[models]\ncheap=\"mock-cheap\"\nstandard=\"mock-standard\"\nstrong=\"mock-strong\"\n[agent]\nmode=\"bug-bounty\"\nautonomy=\"assisted\"\n[tools]\nsubfinder_path=\"{}\"\nhttpx_path=\"{}\"\nkatana_path=\"{}\"\nnuclei_path=\"{}\"\ndalfox_path=\"{}\"\ndisabled_tools=[\"archive_urls\",\"cert_mining\",\"dns_resolve\",\"js_analyze\",\"param_discover\"]\n",
             subfinder.display(), httpx.display(), katana.display(), nuclei.display(), dalfox.display()
         ),
     )
@@ -3324,4 +3324,104 @@ fn phase11_wave_c_proxy_proof_retester_e2e() {
     assert!(stdout(&out).contains("Proof:"), "{}", stdout(&out));
     assert!(stdout(&out).contains("proof-quote-123"), "{}", stdout(&out));
     assert!(!stdout(&out).contains("synthetic-e2e-session"));
+}
+
+#[test]
+fn phase11_wave_d_deep_recon_doctor_and_pins() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    // tools doctor: deep-recon adapters listed; built-ins available
+    // offline, gau/dnsx missing with hints (hermetic PATH), jsluice
+    // optional-unavailable disclosed.
+    let out = run(home, &["--json", "tools", "list"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let tools = v["tools"].as_array().unwrap();
+    let find = |name: &str| {
+        tools
+            .iter()
+            .find(|t| t["tool"] == name)
+            .unwrap_or_else(|| panic!("{name} in tools list: {v}"))
+            .clone()
+    };
+    for name in ["cert_mining", "js_analyze", "param_discover"] {
+        assert_eq!(find(name)["available"], true, "{name} built-in");
+        assert_eq!(find(name)["availability"], "built-in");
+    }
+    for name in ["archive_urls", "dns_resolve"] {
+        assert_eq!(
+            find(name)["available"],
+            false,
+            "{name} missing on hermetic PATH"
+        );
+    }
+    assert_eq!(find("archive_urls")["risk_class"], "network-passive");
+    assert_eq!(find("archive_urls")["cache_class"], "passive-network");
+    assert_eq!(find("js_analyze")["cache_class"], "active-network");
+    assert_eq!(v["jsluice"]["available"], false);
+
+    // Scan pins: unknown deep-recon target shapes fail usage (2)
+    // before any provider call; missing gau pin exits 6.
+    let scope = home.join("scope.toml");
+    std::fs::write(
+        &scope,
+        "name=\"lab\"\nallowlist=[\"example.com\",\"*.example.com\",\"127.0.0.1:8080\"]\nexclusions=[\"admin.example.com\"]\n",
+    )
+    .unwrap();
+    let scope_arg = scope.to_str().unwrap().to_string();
+    let out = run(
+        home,
+        &[
+            "--scope",
+            &scope_arg,
+            "scan",
+            "example.com",
+            "--tool",
+            "archive_urls",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(6), "{}", stderr(&out));
+    assert!(stderr(&out).contains("archive_urls"), "{}", stderr(&out));
+    let out = run(
+        home,
+        &[
+            "--scope",
+            &scope_arg,
+            "scan",
+            "https://www.example.com/",
+            "--tool",
+            "cert_mining",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("bare domain"), "{}", stderr(&out));
+    let out = run(
+        home,
+        &[
+            "--scope",
+            &scope_arg,
+            "scan",
+            "www.example.com",
+            "--tool",
+            "js_analyze",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    // Out-of-scope deep-recon target exits 3.
+    let out = run(
+        home,
+        &[
+            "--scope",
+            &scope_arg,
+            "scan",
+            "admin.example.com",
+            "--tool",
+            "cert_mining",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
 }

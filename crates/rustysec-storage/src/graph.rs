@@ -38,6 +38,14 @@ pub const INTENT_KINDS: &[&str] = &[
     "validate",
     "chain",
     "report",
+    // Phase 11 Wave D deep-recon intents (plan §7): distinct kinds
+    // so dedup does not coalesce archive/cert/dns/js/param work
+    // with enumerate/crawl on the same asset.
+    "archive",
+    "certs",
+    "dns",
+    "js",
+    "params",
 ];
 pub const INTENT_STATUSES: &[&str] = &[
     "proposed", "approved", "claimed", "running", "done", "failed", "blocked", "skipped",
@@ -1060,7 +1068,7 @@ impl Store {
                     "SELECT {INTENT_COLS}, i.created_at FROM intents i
                      LEFT JOIN assets a ON a.id = i.asset_id
                      WHERE i.dedup_key = ?1
-                       AND i.status IN ('proposed','approved','claimed','running','blocked','done')
+                       AND i.status IN ('proposed','approved','claimed','running','blocked','done','failed')
                      ORDER BY i.created_at DESC LIMIT 1"
                 ),
                 params![dedup_key],
@@ -1077,7 +1085,13 @@ impl Store {
                 "proposed" | "approved" | "claimed" | "running" | "blocked"
             );
             let fresh = epoch_seconds(&now) - epoch_seconds(&created) <= INTENT_DEDUP_TTL_SECONDS;
-            if open || (intent.status == "done" && fresh) {
+            // Fresh done intents coalesce (no duplicate execution);
+            // so do finally-failed intents (attempt cap reached):
+            // without this the planner re-proposes a failing intent
+            // every round (live-found: crt.sh egress failure retried
+            // 4x in one hunt). After the TTL a retry is allowed.
+            let finally_failed = intent.status == "failed" && intent.attempts >= 2;
+            if open || ((intent.status == "done" || finally_failed) && fresh) {
                 return Ok((intent, true));
             }
         }
@@ -2300,6 +2314,12 @@ mod tests {
             !store.requeue_failed_intent(&intr.id, 2).unwrap(),
             "attempt cap"
         );
+        // Finally-failed intents coalesce on re-proposal within the
+        // dedup TTL (planner must not retry every round).
+        let (reproposed, deduped) = store
+            .propose_intent(&eng.id, &mk("validate", "intrusive", 99, Some("xss")))
+            .unwrap();
+        assert!(deduped && reproposed.id == intr.id && reproposed.status == "failed");
         assert_eq!(store.engagement_usage_tokens(&eng.id).unwrap(), 0);
         let updated = store
             .update_engagement_run(&eng.id, Some("autonomous"), Some(5000))

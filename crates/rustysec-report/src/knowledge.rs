@@ -620,8 +620,25 @@ pub struct CoverageReport {
 const PHASES: &[(&str, &[&str], &str)] = &[
     (
         "recon",
-        &["subfinder_enum", "nmap_scan"],
-        "no recon tool executed yet (subfinder_enum/nmap_scan)",
+        &[
+            "subfinder_enum",
+            "nmap_scan",
+            "archive_urls",
+            "cert_mining",
+            "dns_resolve",
+        ],
+        "no recon tool executed yet (subfinder_enum/nmap_scan/archive_urls/cert_mining/dns_resolve)",
+    ),
+    (
+        "deep-recon",
+        &[
+            "archive_urls",
+            "cert_mining",
+            "dns_resolve",
+            "js_analyze",
+            "param_discover",
+        ],
+        "no deep recon executed yet (archive_urls/cert_mining/dns_resolve/js_analyze/param_discover); historical/JS/param surface may be undiscovered",
     ),
     (
         "fingerprint",
@@ -630,13 +647,13 @@ const PHASES: &[(&str, &[&str], &str)] = &[
     ),
     (
         "crawl",
-        &["katana_crawl"],
-        "no crawl executed yet (katana_crawl); parameterized surface may be undiscovered",
+        &["katana_crawl", "js_analyze"],
+        "no crawl executed yet (katana_crawl/js_analyze); parameterized surface may be undiscovered",
     ),
     (
         "discovery",
-        &["ffuf_discover"],
-        "no content discovery executed yet (ffuf_discover)",
+        &["ffuf_discover", "param_discover"],
+        "no content discovery executed yet (ffuf_discover/param_discover)",
     ),
     (
         "vuln-scan",

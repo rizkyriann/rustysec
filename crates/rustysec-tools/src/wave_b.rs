@@ -43,7 +43,7 @@ pub const FFUF_MAX_REQUESTS: u64 = 100_000;
 const FFUF_MAX_WORDLIST_BYTES: u64 = 32 * 1024 * 1024;
 const FFUF_MAXTIME_CAP_SECONDS: u64 = 600;
 const FFUF_MATCH_STATUS: &str = "200,204,301,302,307,401,403,405,500";
-const FFUF_MODES: &[&str] = &["discover", "param", "body", "header"];
+const FFUF_MODES: &[&str] = &["discover", "param", "body", "header", "vhost"];
 
 /// Bounded pre-flight over the operator wordlist (DX-7): entry
 /// count, byte size, and content hash, computed before approval so
@@ -203,6 +203,10 @@ struct FfufArgs {
     /// Header name to fuzz (header mode only).
     #[serde(default)]
     header_name: Option<String>,
+    /// Apex domain for vhost mode: candidates are
+    /// `<wordlist-entry>.<vhost_domain>` in the Host header.
+    #[serde(default)]
+    vhost_domain: Option<String>,
     /// Extensions appended per entry, e.g. [".php"] (discover only).
     #[serde(default)]
     extensions: Vec<String>,
@@ -245,7 +249,7 @@ struct ValidatedFfuf {
 fn validate_ffuf(args: FfufArgs) -> Result<ValidatedFfuf, ToolError> {
     if !FFUF_MODES.contains(&args.mode.as_str()) {
         return Err(ToolError::validation(
-            "mode must be discover|param|body|header",
+            "mode must be discover|param|body|header|vhost",
         ));
     }
     let target = args.target.trim().to_string();
@@ -445,6 +449,42 @@ fn validate_ffuf(args: FfufArgs) -> Result<ValidatedFfuf, ToolError> {
                 ));
             }
         }
+        "vhost" => {
+            // Wave D vhost profile (plan §7.6): FUZZ lives in the
+            // Host header as <entry>.<vhost_domain>; the URL is a
+            // plain in-scope service. Intrusive, approve-each.
+            if fuzz_count != 0 {
+                return Err(ToolError::validation(
+                    "vhost mode target must not contain FUZZ (the keyword lives in the Host header)",
+                ));
+            }
+            let Some(domain) = &args.vhost_domain else {
+                return Err(ToolError::validation(
+                    "vhost mode requires vhost_domain (apex for <entry>.<domain> candidates)",
+                ));
+            };
+            let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+            let valid_domain = domain.contains('.')
+                && domain.len() <= 253
+                && domain
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+                && !domain.starts_with(['-', '.'])
+                && !domain.contains("..");
+            if !valid_domain {
+                return Err(ToolError::validation(
+                    "vhost_domain must be a bare domain (not a URL, host:port, or IP)",
+                ));
+            }
+            if method != "GET" {
+                return Err(ToolError::validation("vhost mode is GET only"));
+            }
+            if args.data.is_some() || args.header_name.is_some() || !extensions.is_empty() {
+                return Err(ToolError::validation(
+                    "data/header_name/extensions are not accepted in vhost mode",
+                ));
+            }
+        }
         _ => unreachable!("mode validated"),
     }
     let probe_url = target.replacen("FUZZ", "rustysec-probe", 1);
@@ -464,13 +504,14 @@ impl Tool for FfufDiscover {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "ffuf_discover",
-            description: "Content discovery with ffuf over an operator wordlist (GET default; param/body/header fuzzing intrusive).",
+            description: "Content discovery with ffuf over an operator wordlist (GET default; param/body/header/vhost fuzzing intrusive).",
             parameters: json!({"type":"object","properties":{
                 "target":{"type":"string"},
-                "mode":{"type":"string","enum":["discover","param","body","header"],"default":"discover"},
+                "mode":{"type":"string","enum":["discover","param","body","header","vhost"],"default":"discover"},
                 "method":{"type":"string","enum":["GET","POST","PUT","PATCH"]},
                 "data":{"type":"string"},
                 "header_name":{"type":"string"},
+                "vhost_domain":{"type":"string"},
                 "extensions":{"type":"array","items":{"type":"string"},"maxItems":8},
                 "revalidate":{"type":"boolean","default":false}},
                 "required":["target"],"additionalProperties":false}),
@@ -534,6 +575,16 @@ impl Tool for FfufDiscover {
         if validated.args.mode == "header" {
             normalized["header_name"] = json!(validated.args.header_name);
         }
+        if validated.args.mode == "vhost" {
+            normalized["vhost_domain"] = json!(validated.args.vhost_domain);
+            normalized["vhost_disclosure"] = json!(
+                "Host-header vhost discovery: candidates <entry>.<vhost_domain> against the target service, redirects off, wildcard-baseline clustering, candidates scope post-filtered (exclusions win)"
+            );
+            // Wordlist entries become DNS labels; refuse path-like
+            // entries before approval so the approved volume is
+            // the executed volume.
+            validate_vhost_wordlist(wordlist_path).map_err(ToolError::validation)?;
+        }
         if adapter.settings.auth.is_some() {
             // DX-13 disclosure in the approval prompt itself.
             normalized["auth_injection"] = json!(
@@ -588,6 +639,15 @@ fn run_ffuf(
     };
     if !scope.verdict(&validated.base_url).allowed() {
         return ToolOutcome::error(ErrorCode::Scope, "ffuf target is out of scope or excluded");
+    }
+    if validated.args.mode == "vhost" {
+        let domain = validated.args.vhost_domain.as_deref().unwrap_or("");
+        if !scope.domain_query_verdict(domain).allowed() {
+            return ToolOutcome::error(
+                ErrorCode::Scope,
+                "ffuf vhost_domain is out of scope or excluded (apex or wildcard must be allowlisted)",
+            );
+        }
     }
     // The approved volume must be the executed volume.
     let current = match preflight_wordlist(
@@ -668,6 +728,14 @@ fn run_ffuf(
         argv.push("-H".into());
         argv.push(format!("{name}: FUZZ"));
     }
+    if validated.args.mode == "vhost"
+        && let Some(domain) = &validated.args.vhost_domain
+    {
+        // Redirects stay off (-r banned); baseline calibration is
+        // deterministic clustering in Rust, never -ac probes.
+        argv.push("-H".into());
+        argv.push(format!("Host: FUZZ.{domain}"));
+    }
     // DX-13 argv injection (disclosed in approval + envelope).
     if let Some(material) = &adapter.settings.auth {
         for (name, value) in material.header_pairs() {
@@ -717,7 +785,16 @@ fn run_ffuf(
         Some(material) => material.scrub_bytes(&out.stdout),
         None => out.stdout.clone(),
     };
-    match parse_ffuf(&stdout, scope) {
+    let parsed = if validated.args.mode == "vhost" {
+        parse_ffuf_vhost(
+            &stdout,
+            scope,
+            validated.args.vhost_domain.as_deref().unwrap_or(""),
+        )
+    } else {
+        parse_ffuf(&stdout, scope)
+    };
+    match parsed {
         Ok(mut outcome) => {
             outcome.exit_status = out.exit_status;
             outcome.raw_truncated = out.stdout_truncated;
@@ -1083,6 +1160,228 @@ pub fn parse_ffuf(bytes: &[u8], scope: &crate::scope::NetworkScope) -> Result<To
         outcome.warnings.push(format!(
             "{redirect_out_of_scope} redirect target(s) out of scope (not followed, not shown)"
         ));
+    }
+    Ok(outcome)
+}
+
+/// Vhost wordlist entries become DNS labels in the Host header:
+/// single-label entries only (no dots/paths), bounded read.
+pub fn validate_vhost_wordlist(path: &Path) -> Result<(), String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read ffuf wordlist for vhost validation: {e}"))?;
+    if text.len() > 32 * 1024 * 1024 {
+        return Err("ffuf wordlist over byte cap".into());
+    }
+    for line in text.lines() {
+        let entry = line.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let valid = entry.len() <= 63
+            && !entry.starts_with('-')
+            && !entry.ends_with('-')
+            && entry.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+        if !valid {
+            return Err(format!(
+                "vhost wordlist entry '{}' is not a single DNS label; vhost mode needs a subdomain-label wordlist",
+                crate::compact_summary(entry)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Parse ffuf vhost-mode JSONL: candidate host is
+/// `<input>.<vhost_domain>`, scope post-filtered (exclusions win;
+/// out-of-scope candidates counted, never shown). Identical
+/// status/length/words/lines clusters are wildcard-baseline
+/// suspects (deterministic calibration, disclosed not dropped).
+pub fn parse_ffuf_vhost(
+    bytes: &[u8],
+    scope: &crate::scope::NetworkScope,
+    vhost_domain: &str,
+) -> Result<ToolOutcome, String> {
+    let text = String::from_utf8_lossy(bytes);
+    let trimmed = text.trim();
+    let (records, malformed, capped) = if trimmed.is_empty() {
+        (Vec::new(), 0, false)
+    } else if let Ok(whole) = serde_json::from_str::<Value>(trimmed) {
+        match whole.get("results").and_then(|v| v.as_array()) {
+            Some(results) => (
+                results
+                    .iter()
+                    .filter(|r| r.is_object())
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                0,
+                false,
+            ),
+            None => parse_jsonl(bytes, 50_000),
+        }
+    } else {
+        parse_jsonl(bytes, 50_000)
+    };
+    if records.is_empty() && malformed > 0 {
+        return Err(format!(
+            "no parseable ffuf JSON records ({malformed} malformed line(s))"
+        ));
+    }
+    #[derive(Clone)]
+    struct VRow {
+        host: String,
+        status: u64,
+        length: u64,
+        words: u64,
+        lines: u64,
+        redirect: String,
+    }
+    let mut rows: Vec<VRow> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out_of_scope = 0usize;
+    for record in &records {
+        let input = record
+            .get("input")
+            .and_then(|i| {
+                i.get("FUZZ")
+                    .cloned()
+                    .or_else(|| i.as_object().and_then(|obj| obj.values().next().cloned()))
+            })
+            .map(|v| clean_field(Some(&v), 63).to_ascii_lowercase())
+            .unwrap_or_default();
+        if input.is_empty() || !input.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            out_of_scope += 1;
+            continue;
+        }
+        let host = format!("{input}.{vhost_domain}");
+        if !scope.verdict(&host).allowed() {
+            out_of_scope += 1;
+            continue;
+        }
+        if !seen.insert(host.clone()) {
+            continue;
+        }
+        let redirect_raw = clean_field(record.get("redirectlocation"), 500);
+        let redirect = if !redirect_raw.is_empty() && scope.verdict(&redirect_raw).allowed() {
+            strip_query_values(&redirect_raw)
+        } else {
+            String::new()
+        };
+        rows.push(VRow {
+            host,
+            status: record.get("status").and_then(|v| v.as_u64()).unwrap_or(0),
+            length: record.get("length").and_then(|v| v.as_u64()).unwrap_or(0),
+            words: record.get("words").and_then(|v| v.as_u64()).unwrap_or(0),
+            lines: record.get("lines").and_then(|v| v.as_u64()).unwrap_or(0),
+            redirect,
+        });
+    }
+    // Wildcard-baseline clustering: the default vhost answers
+    // identically for unknown labels.
+    let mut clusters: BTreeMap<String, u64> = BTreeMap::new();
+    for row in &rows {
+        *clusters
+            .entry(format!(
+                "{}|{}|{}|{}",
+                row.status, row.length, row.words, row.lines
+            ))
+            .or_insert(0) += 1;
+    }
+    let suspect = |row: &VRow| -> bool {
+        clusters
+            .get(&format!(
+                "{}|{}|{}|{}",
+                row.status, row.length, row.words, row.lines
+            ))
+            .copied()
+            .unwrap_or(0)
+            >= 5
+    };
+    let baseline_suspects = rows.iter().filter(|r| suspect(r)).count() as u64;
+    let mut observations = obs::Observations::default();
+    for row in &rows {
+        if let Some(asset) = obs::host_asset(&row.host) {
+            let parent = obs::parent_domain(&asset);
+            observations.asset(
+                asset,
+                parent,
+                json!({
+                    "source": "ffuf_vhost", "status": row.status,
+                    "wildcard_baseline_suspect": suspect(row),
+                }),
+            );
+        }
+    }
+    let total = rows.len() as u64;
+    let mut shown_rows = rows.clone();
+    shown_rows.sort_by(|a, b| {
+        suspect(a)
+            .cmp(&suspect(b))
+            .then_with(|| a.host.cmp(&b.host))
+    });
+    let shown: Vec<Value> = shown_rows
+        .iter()
+        .take(40)
+        .map(|row| {
+            let mut value = json!({
+                "host": row.host, "status": row.status,
+                "length": row.length, "words": row.words, "lines": row.lines,
+                "wildcard_baseline_suspect": suspect(row),
+            });
+            if !row.redirect.is_empty()
+                && let Some(obj) = value.as_object_mut()
+            {
+                obj.insert("redirect_target".into(), json!(row.redirect));
+            }
+            value
+        })
+        .collect();
+    let shown_count = shown.len() as u64;
+    let handoff: Vec<String> = shown_rows
+        .iter()
+        .filter(|r| !suspect(r))
+        .map(|r| r.host.clone())
+        .take(50)
+        .collect();
+    let data = cap_data(
+        json!({
+            "results": shown,
+            "findings": [],
+            "handoff_targets": handoff,
+            "counts_detail": {
+                "vhosts_in_scope": total,
+                "wildcard_baseline_suspects": baseline_suspects,
+                "out_of_scope_results": out_of_scope,
+                "malformed_lines": malformed,
+                "records_capped": capped,
+            },
+            "note": "vhost candidates are Host-header responses, not DNS-confirmed; wildcard-baseline suspects flagged by identical response clusters; redirects not followed",
+        }),
+        850,
+        &["results", "handoff_targets"],
+    );
+    let evidence_rows: Vec<Value> = rows
+        .iter()
+        .take(5000)
+        .map(|row| {
+            json!({
+                "host": row.host, "status": row.status, "length": row.length,
+                "wildcard_baseline_suspect": suspect(row),
+            })
+        })
+        .collect();
+    let mut outcome = ToolOutcome::ok(
+        format!(
+            "ffuf vhost: {total} in-scope candidate(s), {baseline_suspects} wildcard-baseline suspect(s), {out_of_scope} out-of-scope excluded"
+        ),
+        data,
+        Counts::new(total, shown_count),
+        serde_json::to_vec(&json!({"results": evidence_rows})).unwrap_or_default(),
+    );
+    outcome.observations = observations;
+    if malformed > 0 {
+        outcome
+            .warnings
+            .push(format!("{malformed} malformed output line(s) skipped"));
     }
     Ok(outcome)
 }

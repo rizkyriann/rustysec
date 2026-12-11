@@ -136,6 +136,12 @@ never auto-installed or downloaded:
 | whatweb | network-active | `-a 1` fingerprinting of one in-scope URL, threads=1; `-a 3` is intrusive/approve-each, `-a 4` denied; never bundled (GPL-2.0) |
 | trivy | read-only (local) | local `fs`/`config` SCA + misconfig with mandatory offline-DB profile; DB age disclosed, DB provisioned by you as a separate step and never downloaded during a scan |
 | dalfox | intrusive | dalfox **v3 required** (v2 refused); reflected-only default on one parameterized in-scope URL with pinned params, volume preflight in the approval prompt, rate ≤10/s, TLS verification forced on; blind/OOB, remote payloads/wordlists, WAF evasion, custom payload files, and parameter mining have no argv path; stored profile is a separate approve-each run; **no cache** — every run re-executes and re-approves; findings land `unverified` |
+| gau (`archive_urls`) | network-passive | historical URLs, wayback+commoncrawl default (otx/urlscan opt-in, disclosed); bodies never fetched; query values stripped incl. evidence |
+| crt.sh (`cert_mining`, native) | network-passive | one cached CT query per domain; SAN candidates scope post-filtered; wildcards disclosed, never expanded |
+| dnsx (`dns_resolve`) | network-passive | A/AAAA/CNAME/MX/TXT/NS with wildcard filtering; dangling-CNAME takeover candidates via fingerprint table (unverified findings; claiming is a non-goal) |
+| `js_analyze` (native + optional jsluice) | network-active | fetch in-scope JS, analyze locally: endpoints/routes/params/sourcemaps; secret values hashed pre-persist, never shown; jsluice runs offline only |
+| `param_discover` (native) | network-active / intrusive POST | typed differential hidden-parameter probe, volume estimate in approval, credential names never probed |
+| ffuf `vhost` mode / katana `jsluice` opt-in | intrusive | Host-header vhost discovery with wildcard-baseline clustering; katana `-jsluice` AST endpoints during crawl |
 
 Injected policy flags always apply: rate cap 10 req/s (scope may lower),
 no redirect following, no OAST/interactsh, intrusive template classes
@@ -240,8 +246,7 @@ rustysec auth forget dvwa-lab
 - Typed **intents** (`rustysec intent list|show|approve|skip|propose`)
   are validated and dedup-coalesced in Rust; approving an intent
   never pre-approves tool calls (intrusive stays approve-each).
-  Deep-recon/active probes are Waves D–E (plan only). See
-  [docs/graph.md](docs/graph.md).
+  See [docs/graph.md](docs/graph.md).
 - **Planner–worker hunt loop (Wave B):**
   `rustysec hunt --scope scope.toml --engagement <name>` runs a
   deterministic coverage-driven planner (**zero LLM tokens** for
@@ -264,6 +269,15 @@ rustysec auth forget dvwa-lab
   `findings retest` replays the recorded request (intrusive
   approve-each, auth re-supplied from the vault) and diffs
   deterministically. See [docs/proxy.md](docs/proxy.md).
+- **Deep recon (Wave D):** archive URLs (gau), certificate mining
+  (crt.sh native), DNS + takeover candidates (dnsx), JS analysis
+  (typed fetch + Rust extractor + optional offline jsluice;
+  katana `-jsluice` opt-in), hidden-parameter discovery (typed
+  differential probe), and ffuf vhost mode — all typed adapters
+  through the policy gate with scope post-filter, pre-cap graph
+  observations, and hunt-planner integration (`archive|certs|dns|
+  js|params` intents). Active validation is Wave E (plan only).
+  See [docs/deep-recon.md](docs/deep-recon.md).
 
 ### Reporting
 
@@ -548,9 +562,9 @@ rate limits, budgets, and tool advertisement are Rust code.
 - [Benchmarks](docs/benchmark/) — mock reports and live measurements
 - [Phase 10 expansion plan](docs/expansion-plan.md) (Waves A–D) and
   [decision 0013](docs/decisions/0013-phase-10-expansion.md)
-- [Phase 11 deep-hunting plan](docs/deep-hunting-plan.md) (Waves A–C
-  built; D–F planned), [hunt guide](docs/hunt.md),
-  [proxy/proof guide](docs/proxy.md),
+- [Phase 11 deep-hunting plan](docs/deep-hunting-plan.md) (Waves A–D
+  built; E–F planned), [hunt guide](docs/hunt.md),
+  [proxy/proof guide](docs/proxy.md), [deep-recon guide](docs/deep-recon.md),
   [decision 0014](docs/decisions/0014-phase-11-deep-hunting.md),
   and the [engagement graph guide](docs/graph.md)
 - Live-smoke procedures: [Phase 4](docs/live-smoke-phase-4.md) ·

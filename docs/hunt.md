@@ -29,7 +29,12 @@ summary (`hunt-summary/v1` with `--json`) and a resumable state.
 
 - **Deterministic planner (DH-3, default).** Priority order:
   unverified findings → validation; untested surface →
-  enumerate (passive) / fingerprint / crawl; adapter-backed
+  enumerate (passive) / fingerprint / crawl; Wave D deep recon
+  adds archive + certs on domains (passive), dns
+  (subdomain-takeover) on subdomains/hosts, js (secrets) on JS
+  endpoints, and GET params on other endpoints (intent kinds
+  `archive|certs|dns|js|params`, see `docs/deep-recon.md`);
+  adapter-backed
   coverage gaps → vuln-class intents (skill-routed `hunt-*` when
   present in `--skills-compat`, names only, files never modified);
   stale assets → re-enumeration. Routine next-step decisions cost
@@ -50,7 +55,8 @@ summary (`hunt-summary/v1` with `--json`) and a resumable state.
   (under-classified proposals never execute). `chain` intents have
   no executor until Wave F; `report` intents are deterministic
   summaries. Coverage is marked tested-clean by completion only
-  for class-precise adapters (dalfox→xss, gitleaks→secrets); a
+  for class-precise adapters (dalfox→xss, gitleaks/js_analyze→
+  secrets, dns_resolve→subdomain-takeover); a
   nuclei default-profile run never marks a class tested, and gap
   classes without an adapter yet (idor/csrf/ssrf/…, Wave E) are
   disclosed, never fake-tested.
@@ -78,7 +84,8 @@ summary (`hunt-summary/v1` with `--json`) and a resumable state.
 - **Resume.** `hunt resume` re-validates the scope hash (mismatch
   exits 3, zero provider calls), requeues claimed/running intents
   from a dead run, and builds a fresh gate — approvals are never
-  carried. Done intents coalesce within the 24h freshness TTL, so
+  carried. Done and finally-failed intents coalesce within the
+  24h freshness TTL, so
   resume does not re-execute finished work. Failed intents retry
   at most twice (attempt cap, disclosed).
 - **Auth.** `--auth <profile>` binds the vault profile; intents

@@ -107,6 +107,8 @@ impl CacheSettings {
                 | "katana_crawl"
                 | "ffuf_discover"
                 | "whatweb_fingerprint"
+                | "js_analyze"
+                | "param_discover"
         ) {
             self.active_ttl_hours
         } else {
@@ -136,7 +138,12 @@ pub fn cache_kind_for(tool: &str) -> Option<CacheKind> {
         | "katana_crawl"
         | "ffuf_discover"
         | "whatweb_fingerprint"
-        | "trivy_scan" => Some(CacheKind::ToolOutput),
+        | "trivy_scan"
+        | "archive_urls"
+        | "cert_mining"
+        | "dns_resolve"
+        | "js_analyze"
+        | "param_discover" => Some(CacheKind::ToolOutput),
         _ => None,
     }
 }

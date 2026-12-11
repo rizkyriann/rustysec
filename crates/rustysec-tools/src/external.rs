@@ -62,6 +62,18 @@ pub struct ExternalSettings {
     /// is privileged so nmap syn/udp/os argv can be snapshot-tested
     /// unprivileged. Operator config never sets this.
     pub assume_privileged: bool,
+    /// Phase 11 Wave D: optional offline jsluice binary for
+    /// `js_analyze` (operator-installed; absence is typed
+    /// unavailable and the Rust extractor still runs).
+    pub jsluice_path: Option<PathBuf>,
+    /// Phase 11 Wave D: operator-supplied local parameter-name
+    /// wordlist for `param_discover`; never downloaded. `None` =
+    /// built-in candidate table.
+    pub param_wordlist: Option<PathBuf>,
+    /// Test seam only: crt.sh base URL override so `cert_mining`
+    /// can run against a local fixture server. Operator config
+    /// never sets this; production is always https://crt.sh.
+    pub crtsh_base_url: Option<String>,
 }
 impl Default for ExternalSettings {
     fn default() -> Self {
@@ -81,6 +93,9 @@ impl Default for ExternalSettings {
             ffuf_max_wordlist_entries: 100_000,
             trivy_cache_dir: None,
             assume_privileged: false,
+            jsluice_path: None,
+            param_wordlist: None,
+            crtsh_base_url: None,
         }
     }
 }
@@ -235,7 +250,58 @@ const DEFS: &[AdapterDef] = &[
         cache_class: "active-network",
         install_hint: "install katana yourself and ensure it is on PATH or set tools.katana_path",
     },
+    // Phase 11 Wave D deep recon (plan §7, DH-11..DH-13).
+    AdapterDef {
+        tool: "archive_urls",
+        binary: "gau",
+        version_args: &["--version"],
+        min_version: (2, 0, 0),
+        risk_class: RiskClass::NetworkPassive,
+        cache_class: "passive-network",
+        install_hint: "install gau yourself (https://github.com/lc/gau) and ensure it is on PATH or set tools.gau_path",
+    },
+    AdapterDef {
+        tool: "cert_mining",
+        binary: "crt.sh (native)",
+        version_args: &[],
+        min_version: (0, 0, 0),
+        risk_class: RiskClass::NetworkPassive,
+        cache_class: "passive-network",
+        install_hint: "built-in typed crt.sh query; no binary required",
+    },
+    AdapterDef {
+        tool: "dns_resolve",
+        binary: "dnsx",
+        version_args: &["-version"],
+        min_version: (1, 0, 0),
+        risk_class: RiskClass::NetworkPassive,
+        cache_class: "passive-network",
+        install_hint: "install dnsx yourself (https://github.com/projectdiscovery/dnsx) and ensure it is on PATH or set tools.dnsx_path",
+    },
+    AdapterDef {
+        tool: "js_analyze",
+        binary: "jsluice (optional)",
+        version_args: &[],
+        min_version: (0, 0, 0),
+        risk_class: RiskClass::NetworkActive,
+        cache_class: "active-network",
+        install_hint: "built-in JS fetch + Rust extractor; optionally install jsluice (https://github.com/BishopFox/jsluice) and set tools.jsluice_path for offline AST analysis",
+    },
+    AdapterDef {
+        tool: "param_discover",
+        binary: "typed probe (native)",
+        version_args: &[],
+        min_version: (0, 0, 0),
+        risk_class: RiskClass::NetworkActive,
+        cache_class: "active-network",
+        install_hint: "built-in typed parameter probe; no binary required (optional tools.param_wordlist)",
+    },
 ];
+
+/// Wave D adapters implemented in Rust (typed probes / native
+/// sources); no external binary is required, so detection is
+/// `BuiltIn` unless the operator disabled the tool.
+pub const BUILTIN_ADAPTERS: &[&str] = &["cert_mining", "js_analyze", "param_discover"];
 
 pub fn adapter_defs() -> Vec<(&'static str, &'static str)> {
     DEFS.iter().map(|d| (d.tool, d.binary)).collect()
@@ -306,6 +372,9 @@ pub fn detect(settings: &ExternalSettings, tool: &str) -> Availability {
     if settings.disabled.iter().any(|d| d == tool) {
         return Availability::Disabled;
     }
+    if BUILTIN_ADAPTERS.contains(&tool) {
+        return Availability::BuiltIn;
+    }
     let path = match settings.binary_paths.get(tool) {
         Some(p) => {
             if is_executable(p) {
@@ -375,10 +444,11 @@ pub fn adapter_presence(settings: &ExternalSettings) -> Vec<(&'static str, bool)
     DEFS.iter()
         .map(|d| {
             let present = !settings.disabled.iter().any(|x| x == d.tool)
-                && match settings.binary_paths.get(d.tool) {
-                    Some(path) => is_executable(path),
-                    None => find_on_path(d.binary).is_some(),
-                };
+                && (BUILTIN_ADAPTERS.contains(&d.tool)
+                    || match settings.binary_paths.get(d.tool) {
+                        Some(path) => is_executable(path),
+                        None => find_on_path(d.binary).is_some(),
+                    });
             (d.tool, present)
         })
         .collect()
@@ -2256,6 +2326,7 @@ pub fn register_adapters(registry: &mut crate::Registry, settings: &ExternalSett
     crate::wave_a::register_wave_a(registry, settings);
     crate::wave_b::register_wave_b(registry, settings);
     crate::wave_c::register_wave_c(registry, settings);
+    crate::deep_recon::register_deep_recon(registry, settings);
 }
 
 #[cfg(test)]

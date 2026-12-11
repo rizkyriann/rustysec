@@ -97,7 +97,7 @@ skills (no catalog is shipped), enforced token budgets with soft warnings and ha
 budgeted context assembly with deterministic compression, a persistent tool-output cache \
 with age disclosure, evidence-slice retrieval, approval prompts, scope enforcement, a basic \
 guided audit command, configuration management, and token/cost usage reporting by phase/task \
-with cache and estimator statistics. Phase 6 adds session list/show/resume/delete/export/import, a durable findings store, explicit long-term memory, and data status/check/prune/backup/restore/audit-verify (offline). Phase 5 adds external adapters (gitleaks, semgrep, subfinder, httpx, nuclei; user-installed only), a guided scan command, and tools list|doctor. Phase 10 Wave A adds nmap/katana adapters and an auth-session vault (auth add|list|show|forget; scan/chat --auth <profile>, header values never model-visible). Wave B adds ffuf/whatweb/trivy adapters (operator wordlist + volume estimate, aggression-gated fingerprinting, offline-DB local SCA/misconfig). Wave C adds the dalfox_xss adapter (dalfox v3, reflected-only default, intrusive approve-each, no cache) and the findings validation engine (findings validate: safe deterministic re-probes, promotion only with probe evidence, zero LLM calls). Wave D adds the knowledge layer: skill reference indexing/slicing (skills show/explain, --reference <skill>:<file>#<section>), deterministic CWE/CVE mapping, engagement prioritization (findings prioritize), and coverage-gap disclosure (findings coverage, scan/report), plus recon-full/web-authenticated/validate-findings workflows. Phase 11 adds the engagement graph/coverage/intents, planner-worker hunt loop, and Wave C recording proxy (loopback, scope-bound, operator CA never auto-installed) with proof binding (validated requires proof) and the replay-diff retester.\n\n\
+with cache and estimator statistics. Phase 6 adds session list/show/resume/delete/export/import, a durable findings store, explicit long-term memory, and data status/check/prune/backup/restore/audit-verify (offline). Phase 5 adds external adapters (gitleaks, semgrep, subfinder, httpx, nuclei; user-installed only), a guided scan command, and tools list|doctor. Phase 10 Wave A adds nmap/katana adapters and an auth-session vault (auth add|list|show|forget; scan/chat --auth <profile>, header values never model-visible). Wave B adds ffuf/whatweb/trivy adapters (operator wordlist + volume estimate, aggression-gated fingerprinting, offline-DB local SCA/misconfig). Wave C adds the dalfox_xss adapter (dalfox v3, reflected-only default, intrusive approve-each, no cache) and the findings validation engine (findings validate: safe deterministic re-probes, promotion only with probe evidence, zero LLM calls). Wave D adds the knowledge layer: skill reference indexing/slicing (skills show/explain, --reference <skill>:<file>#<section>), deterministic CWE/CVE mapping, engagement prioritization (findings prioritize), and coverage-gap disclosure (findings coverage, scan/report), plus recon-full/web-authenticated/validate-findings workflows. Phase 11 adds the engagement graph/coverage/intents, planner-worker hunt loop, Wave C recording proxy (loopback, scope-bound, operator CA never auto-installed) with proof binding (validated requires proof) and the replay-diff retester, and Wave D deep recon (archive_urls/gau, cert_mining/crt.sh native, dns_resolve/dnsx + takeover candidates, js_analyze + optional offline jsluice, param_discover typed probe, ffuf vhost mode).\n\n\
 Exit codes: 0 success · 1 general error · 2 usage/config/not-found error · \
 3 policy/scope block · 4 budget/context hard stop · 5 provider error · \
 6 tool/no-progress/limit · 130 user interrupt · 141 broken pipe (SIGPIPE).\n\n\
@@ -251,7 +251,7 @@ enum Command {
     Scan {
         /// Target domain/host/URL (must be in the scope file)
         target: String,
-        /// Pin a scanner step (repeatable, executed deterministically by Rust before synthesis): subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl|ffuf_discover|whatweb_fingerprint|dalfox_xss
+        /// Pin a scanner step (repeatable, executed deterministically by Rust before synthesis): subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl|ffuf_discover|whatweb_fingerprint|dalfox_xss|archive_urls|cert_mining|dns_resolve|js_analyze|param_discover
         #[arg(long = "tool")]
         tools: Vec<String>,
         /// Pre-approve a risk class for this run (repeatable)
@@ -1283,6 +1283,8 @@ pub(crate) fn external_settings_from_config(cfg: &rustysec_core::Config) -> Exte
         ("whatweb_fingerprint", &cfg.tools.whatweb_path),
         ("trivy_scan", &cfg.tools.trivy_path),
         ("dalfox_xss", &cfg.tools.dalfox_path),
+        ("archive_urls", &cfg.tools.gau_path),
+        ("dns_resolve", &cfg.tools.dnsx_path),
     ] {
         if let Some(path) = path {
             settings
@@ -1329,6 +1331,16 @@ pub(crate) fn external_settings_from_config(cfg: &rustysec_core::Config) -> Exte
     settings.trivy_cache_dir = cfg
         .tools
         .trivy_cache_dir
+        .as_ref()
+        .map(|p| config_load::expand_home(p));
+    settings.jsluice_path = cfg
+        .tools
+        .jsluice_path
+        .as_ref()
+        .map(|p| config_load::expand_home(p));
+    settings.param_wordlist = cfg
+        .tools
+        .param_wordlist
         .as_ref()
         .map(|p| config_load::expand_home(p));
     settings
@@ -1388,6 +1400,7 @@ fn tools_command(cli: &Cli, action: &ToolsAction) -> CliResult<u8> {
                 })).collect::<Vec<_>>(),
                 "ffuf_wordlist": rustysec_tools::wave_b::ffuf_wordlist_status(&settings),
                 "trivy_db": rustysec_tools::wave_b::trivy_db_status(&settings),
+                "jsluice": rustysec_tools::deep_recon::jsluice_status(&settings),
             }))
             .unwrap()
         );
@@ -1460,6 +1473,17 @@ fn tools_command(cli: &Cli, action: &ToolsAction) -> CliResult<u8> {
             println!(
                 "trivy DB: not provisioned in {} (provision as a separate explicit operator step; RustySec never downloads it during a scan)",
                 trivy_db["cache_dir"].as_str().unwrap_or("?")
+            );
+        }
+        let jsluice = rustysec_tools::deep_recon::jsluice_status(&settings);
+        if jsluice["available"].as_bool() == Some(true) {
+            println!(
+                "jsluice: available ({}, offline JS analysis for js_analyze)",
+                jsluice["path"].as_str().unwrap_or("jsluice")
+            );
+        } else {
+            println!(
+                "jsluice: not installed (optional; js_analyze Rust extractor still runs; set tools.jsluice_path)"
             );
         }
         println!(
@@ -1575,11 +1599,16 @@ pub(crate) fn guided_scan_plan_auth(
                 | "ffuf_discover"
                 | "whatweb_fingerprint"
                 | "dalfox_xss"
+                | "archive_urls"
+                | "cert_mining"
+                | "dns_resolve"
+                | "js_analyze"
+                | "param_discover"
         ) {
             return Err(CliError::new(
                 2,
                 format!(
-                    "unknown scanner tool '{tool}' (subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl|ffuf_discover|whatweb_fingerprint|dalfox_xss)"
+                    "unknown scanner tool '{tool}' (subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl|ffuf_discover|whatweb_fingerprint|dalfox_xss|archive_urls|cert_mining|dns_resolve|js_analyze|param_discover)"
                 ),
             ));
         }
@@ -1588,7 +1617,7 @@ pub(crate) fn guided_scan_plan_auth(
                 return Err(CliError::new(
                     2,
                     format!(
-                        "unknown scanner tool '{tool}' (subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl|ffuf_discover|whatweb_fingerprint|dalfox_xss)"
+                        "unknown scanner tool '{tool}' (subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl|ffuf_discover|whatweb_fingerprint|dalfox_xss|archive_urls|cert_mining|dns_resolve|js_analyze|param_discover)"
                     ),
                 ));
             }
@@ -1707,6 +1736,52 @@ pub(crate) fn guided_scan_plan_auth(
                 }
                 "whatweb_fingerprint" => {
                     serde_json::json!({"target": target, "aggression": 1})
+                }
+                // Wave D deep-recon pins (plan §7).
+                "archive_urls" => {
+                    if !bare_domain {
+                        return Err(CliError::new(
+                            2,
+                            "archive_urls requires a bare domain target (not a URL, host:port, or IP)",
+                        ));
+                    }
+                    serde_json::json!({"domain": target, "include_subdomains": true})
+                }
+                "cert_mining" => {
+                    if !bare_domain {
+                        return Err(CliError::new(
+                            2,
+                            "cert_mining requires a bare domain target (not a URL, host:port, or IP)",
+                        ));
+                    }
+                    serde_json::json!({"domain": target})
+                }
+                "dns_resolve" => {
+                    if target.contains("://") || target.contains('/') || target.contains(':') {
+                        return Err(CliError::new(
+                            2,
+                            "dns_resolve requires a bare hostname target",
+                        ));
+                    }
+                    serde_json::json!({"targets": [target]})
+                }
+                "js_analyze" => {
+                    if !target.contains("://") {
+                        return Err(CliError::new(
+                            2,
+                            "js_analyze requires an http(s) JS URL target",
+                        ));
+                    }
+                    serde_json::json!({"targets": [target]})
+                }
+                "param_discover" => {
+                    if !target.contains("://") {
+                        return Err(CliError::new(
+                            2,
+                            "param_discover requires an http(s) URL target (GET profile via guided scan; POST is intrusive tool-call only)",
+                        ));
+                    }
+                    serde_json::json!({"target": target, "method": "GET"})
                 }
                 // Intrusive single-target pin: reflected profile
                 // only via guided scan; stored profile is a

@@ -254,6 +254,17 @@ pub struct Tools {
     // Phase 10 Wave C adapter (DX-11): dalfox v3 only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dalfox_path: Option<String>,
+    // Phase 11 Wave D deep recon (DH-11..DH-13): gau/dnsx are
+    // user-installed; jsluice optional offline; param wordlist is
+    // an operator-supplied local file, never downloaded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gau_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dnsx_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jsluice_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub param_wordlist: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gitleaks_config: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -307,6 +318,10 @@ impl Default for Tools {
             ffuf_max_wordlist_entries: 100_000,
             trivy_cache_dir: None,
             dalfox_path: None,
+            gau_path: None,
+            dnsx_path: None,
+            jsluice_path: None,
+            param_wordlist: None,
             gitleaks_config: None,
             semgrep_rules_dir: None,
             semgrep_registry_opt_in: false,
@@ -734,6 +749,11 @@ impl Config {
                     | "whatweb_fingerprint"
                     | "trivy_scan"
                     | "dalfox_xss"
+                    | "archive_urls"
+                    | "cert_mining"
+                    | "dns_resolve"
+                    | "js_analyze"
+                    | "param_discover"
             ) {
                 errors.push(format!(
                     "tools.disabled_tools entry '{name}' is not a known external adapter"
@@ -755,6 +775,10 @@ impl Config {
             ("ffuf_wordlist", &self.tools.ffuf_wordlist),
             ("trivy_cache_dir", &self.tools.trivy_cache_dir),
             ("dalfox_path", &self.tools.dalfox_path),
+            ("gau_path", &self.tools.gau_path),
+            ("dnsx_path", &self.tools.dnsx_path),
+            ("jsluice_path", &self.tools.jsluice_path),
+            ("param_wordlist", &self.tools.param_wordlist),
             ("gitleaks_config", &self.tools.gitleaks_config),
             ("semgrep_rules_dir", &self.tools.semgrep_rules_dir),
             ("nuclei_templates_dir", &self.tools.nuclei_templates_dir),
@@ -784,6 +808,14 @@ impl Config {
         {
             errors.push(
                 "tools.ffuf_wordlist must be a local operator-supplied file path, never a URL (no wordlist downloads, DX-7)"
+                    .into(),
+            );
+        }
+        if let Some(wordlist) = &self.tools.param_wordlist
+            && wordlist.contains("://")
+        {
+            errors.push(
+                "tools.param_wordlist must be a local operator-supplied file path, never a URL (no wordlist downloads, DH-13)"
                     .into(),
             );
         }

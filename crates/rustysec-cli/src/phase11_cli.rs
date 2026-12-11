@@ -112,7 +112,7 @@ pub enum IntentAction {
     Propose {
         #[arg(long)]
         engagement: String,
-        /// recon|enumerate|fingerprint|crawl|discover|validate|chain|report
+        /// recon|enumerate|fingerprint|crawl|discover|validate|chain|report|archive|certs|dns|js|params
         #[arg(long)]
         kind: String,
         /// Asset id in the engagement graph

@@ -316,3 +316,132 @@ proof/capture; 1 CLI e2e CA→proxy→capture→proof→validated→
 retest→report), clippy `-D warnings` clean, fmt clean,
 cargo-audit clean (318 lockfile deps, --deny warnings).
 Release binary 18.5 MiB (19,390,840 bytes).
+
+## Wave D — deep recon adapters (2026-12-11)
+
+Implemented plan §7 (step 11.8): archive URLs, certificate mining,
+DNS + takeover candidates, JS analysis, parameter discovery, ffuf
+vhost, katana `-jsluice`. Mock/fixture verified plus passive/
+localhost live checks (below); no provider key, zero LLM calls.
+Operator skill collection not modified. `docs/deep-recon.md` is
+the operator guide. Zero new dependencies (DH-19): typed HTTPS
+reuses the Wave C rustls stack.
+
+### Adapters
+
+- `archive_urls` (gau, network-passive, cap 1,200 tok): provider
+  allowlist wayback+commoncrawl default, otx/urlscan opt-in with
+  third-party disclosure in the approval prompt (DH-11); archived
+  bodies never fetched; query values stripped in envelope,
+  evidence, and observations; parameterized endpoints first;
+  controlled empty `--config`. Flag spellings verified against
+  gau 2.2.4 (Appendix A unverified item resolved: gau has no rate
+  flag — `--threads 1` + `--timeout 30` + `--retries 1` is the
+  pacing control).
+- `cert_mining` (native crt.sh, network-passive, cap 1,000):
+  one query/domain, `deduplicate=Y&exclude=expired`, hardcoded
+  host, same-host redirects only, DNS-rebinding guard, 24 h
+  passive cache, auth material never sent. SAN candidates only;
+  wildcards disclosed, never expanded.
+- `dns_resolve` (dnsx, network-passive, cap 1,200): always
+  `-duc`, explicit `-rl` ≤10 / `-t 5`, `-auto-wildcard` +
+  `-wt 5`, record-type allowlist (axfr/any/trace/bruteforce
+  unreachable; flags verified against dnsx 1.3.1). Takeover
+  candidates from a deterministic provider fingerprint table
+  (CNAME suffix + no address answer) → unverified findings +
+  `subdomain-takeover` coverage signals (finding / tested-clean /
+  inconclusive-unresolved). Claiming remains a non-goal; subzy
+  (GPL) not adopted — one path, the fingerprint table (Appendix A
+  "one path" resolved in favor of no extra subprocess).
+- `js_analyze` (network-active, cap 1,200): typed fetch (≤32 JS
+  URLs, 2 MiB each, rate-paced, no redirect following, rebinding
+  guard, vault auth in-process) + Rust extractor (endpoints,
+  routes, param names, sourcemap discovery-not-fetch, secret
+  patterns). Secret values are SHA-256-prefix hashed pre-persist
+  and never stored/shown (DH-12); findings unverified with
+  `secrets` coverage signals. Optional jsluice runs offline only
+  on the fetched file (`urls`/`secrets`; secret records reduced
+  to kind/severity/hash); absence is typed unavailable in
+  `tools doctor`, Rust extractor primary (Appendix C Q4 resolved:
+  both, Rust first). `katana_crawl` gains `jsluice: true`
+  (`-jsluice`, verified katana 1.9.0; intrusive like `js_crawl`)
+  extracting AST endpoints scope-post-filtered.
+- `param_discover` (GET network-active / POST intrusive
+  approve-each, cap 850): typed differential probe chosen over
+  Arjun (AGPL) / x8 (dormant) per DH-13 + Appendix C Q3 — no new
+  subprocess, deterministic, batch+bisect (16/batch), baseline +
+  random-control calibration (soft-404/catch-all/dynamic),
+  volume estimate in approval, hard cap 250 requests, rate ≤10/s,
+  credential-naming candidates never probed, built-in candidate
+  table or operator `tools.param_wordlist` (never downloaded).
+- ffuf `vhost` mode (intrusive approve-each, cap 850):
+  `Host: FUZZ.<vhost_domain>` against an in-scope service,
+  wordlist entries must be single DNS labels (validated before
+  approval), redirects off, wildcard-baseline clustering in Rust
+  (no `-ac`), candidates scope post-filtered (exclusions win),
+  apex/wildcard scope re-checked at execution. Chat/tool-call
+  only; the guided-scan pin has no vhost-domain input (disclosed).
+
+### Graph, coverage, planner
+
+- All five adapters emit pre-cap observations (endpoint/parameter
+  assets from archive/JS/params, host assets from cert/dns/vhost)
+  through the Wave A seam; blocked/cache-hit executions never
+  write. Cache classes: passive-network 24 h (archive/cert/dns),
+  active-network 2 h (js/param).
+- Coverage: `dns_resolve`→subdomain-takeover and
+  `js_analyze`→secrets are class-precise (parser signals +
+  intent-completion); archive/cert/param mark no vuln class.
+- Hunt: new intent kinds `archive|certs|dns|js|params` (dedup
+  must not coalesce them with enumerate/crawl); deterministic
+  planner emits the passive domain trio, dns on subdomains/hosts,
+  js on JS endpoints, GET params on other endpoints, and
+  takeover/secrets gap intents; LLM planner may propose the new
+  kinds under the same Rust validation. Secrets gaps off JS
+  endpoints are disclosed, never fake-tested with nuclei.
+- Guided-scan pins for all five tools (GET profile for params);
+  TUI scan-form parity; `tools doctor` shows gau/dnsx versions,
+  built-in adapters, and jsluice presence. Knowledge coverage
+  gains a `deep-recon` phase.
+
+### Tools installed on the VM (operator-approved Wave D install)
+
+gau 2.2.4 and dnsx 1.3.1 from official GitHub releases into
+`~/.local/bin`, SHA-256 verified against the release checksums
+files (gau `10e2e248…`, dnsx `438b9646…`). jsluice has no
+official release binaries and no Go toolchain is present, so it
+was not installed; the adapter reports typed unavailable and the
+Rust extractor covers JS analysis. RustySec itself still never
+auto-installs anything.
+
+### Deferred (disclosed, not faked)
+
+Sourcemap fetching/source extraction, ffuf vhost via guided-scan
+pin or hunt intent (needs a service+domain pair the intent model
+does not carry), multi-wordlist content-depth sequencing beyond
+planner re-runs, JS DOM-sink analysis (Wave E XSS depth),
+takeover provider claim-state checks. Waves E–F unchanged.
+
+### Wave D live verification (passive/localhost only, 2026-12-11)
+
+Deterministic hunt (0 planner tokens, no provider key) against a
+localhost fixture (`127.0.0.1:18099`: JS file + search endpoint)
+plus passive `example.com` domain: js/params/dns/archive/
+enumerate intents executed through the gate, graph grew to 12
+assets, secrets + subdomain-takeover coverage tested, envelope
+est. 3,512 tokens for the mixed run; localhost-only hunt: 6/6
+intents done, 11 assets, 2,770 envelope est. tokens. Two live
+defects found and fixed: (1) socket writes in the typed fetch
+now use `MSG_NOSIGNAL` — the CLI's deliberate SIGPIPE=SIG_DFL
+meant a reset crt.sh connection killed the whole hunt (exit
+141); now a typed failure. The same latent issue in the Wave
+B/C proxy/validation transports is a disclosed follow-up.
+(2) Finally-failed intents (attempt cap reached) now coalesce
+on re-proposal within the dedup TTL; previously the planner
+re-proposed a failing cert intent every round. VM egress
+limits disclosed: gau providers returned 0 URLs and direct
+crt.sh TLS was reset (curl via proxy env works; typed fetch
+deliberately ignores proxy env), so archive/cert live data
+remains fixture-verified, not live-proven. dns_resolve live
+against example.com completed. Release binary 19,855,864
+bytes (18.9 MiB, +0.44 MiB vs Wave C).

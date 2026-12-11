@@ -887,6 +887,10 @@ struct KatanaArgs {
     /// Opt-ins (intrusive, approve each run, DX-6/plan §5.3).
     #[serde(default)]
     js_crawl: bool,
+    /// Phase 11 Wave D: katana -jsluice AST parsing of crawled JS
+    /// (intrusive opt-in like js_crawl; memory intensive).
+    #[serde(default)]
+    jsluice: bool,
     #[serde(default)]
     known_files: bool,
     #[serde(default)]
@@ -910,6 +914,7 @@ impl Tool for KatanaCrawl {
                 "targets":{"type":"array","items":{"type":"string"},"maxItems":256},
                 "depth":{"type":"integer","minimum":1,"maximum":3,"default":3},
                 "js_crawl":{"type":"boolean","default":false},
+                "jsluice":{"type":"boolean","default":false},
                 "known_files":{"type":"boolean","default":false},
                 "headless":{"type":"boolean","default":false},
                 "form_extraction":{"type":"boolean","default":false},
@@ -938,7 +943,7 @@ impl Tool for KatanaCrawl {
         }
         let targets = validate_targets(&a.targets)?;
         let adapter = self.0.clone();
-        let intrusive = a.js_crawl || a.known_files || a.headless || a.form_extraction;
+        let intrusive = a.js_crawl || a.jsluice || a.known_files || a.headless || a.form_extraction;
         let risk = if intrusive {
             RiskClass::Intrusive
         } else {
@@ -947,7 +952,7 @@ impl Tool for KatanaCrawl {
         let normalized = with_auth_label(
             &adapter,
             json!({
-                "targets": targets, "depth": a.depth, "js_crawl": a.js_crawl,
+                "targets": targets, "depth": a.depth, "js_crawl": a.js_crawl, "jsluice": a.jsluice,
                 "known_files": a.known_files, "headless": a.headless,
                 "form_extraction": a.form_extraction, "revalidate": a.revalidate,
             }),
@@ -955,9 +960,10 @@ impl Tool for KatanaCrawl {
         let label = format!("{} target(s) depth={}", targets.len(), a.depth);
         let mut cache_extra = vec![format!("katana@{}", adapter.version())];
         cache_extra.extend(adapter.auth_cache_extra());
-        let (depth, js, known, headless, forms, revalidate) = (
+        let (depth, js, jsluice, known, headless, forms, revalidate) = (
             a.depth,
             a.js_crawl,
+            a.jsluice,
             a.known_files,
             a.headless,
             a.form_extraction,
@@ -976,7 +982,9 @@ impl Tool for KatanaCrawl {
             auth: adapter.auth_binding(&targets),
             requires_privilege: false,
             execute: Box::new(move |ctx, _resolved| {
-                run_katana(&adapter, &targets, depth, js, known, headless, forms, ctx)
+                run_katana(
+                    &adapter, &targets, depth, js, jsluice, known, headless, forms, ctx,
+                )
             }),
         })
     }
@@ -1016,6 +1024,7 @@ fn run_katana(
     intent: &[String],
     depth: u64,
     js_crawl: bool,
+    jsluice: bool,
     known_files: bool,
     headless: bool,
     form_extraction: bool,
@@ -1131,6 +1140,10 @@ fn run_katana(
     }
     if js_crawl {
         argv.push("-js-crawl".into());
+    }
+    if jsluice {
+        // Verified against katana 1.9.0 -h: -jsl, -jsluice.
+        argv.push("-jsluice".into());
     }
     if known_files {
         argv.push("-known-files".into());
@@ -1401,6 +1414,50 @@ pub fn parse_katana(
                 let tech = clean_field(Some(tech), 60);
                 if !tech.is_empty() && !technologies.contains(&tech) {
                     technologies.push(tech);
+                }
+            }
+        }
+        // Wave D katana -jsluice: AST-extracted endpoints nested in
+        // the record (shape defensive; only url/endpoint string
+        // fields are read, scope post-filtered, query values
+        // stripped by normalize_endpoint — secret-bearing sibling
+        // fields are dropped by construction).
+        if let Some(jsluice) = record.get("jsluice") {
+            let items: Vec<&Value> = match jsluice {
+                Value::Array(items) => items.iter().collect(),
+                Value::Object(_) => vec![jsluice],
+                _ => Vec::new(),
+            };
+            for item in items.into_iter().take(200) {
+                let raw = clean_field(item.get("url").or_else(|| item.get("endpoint")), 2048);
+                let resolved = if raw.starts_with('/') {
+                    // Resolve against the crawled endpoint origin.
+                    match normalized.split_once("://") {
+                        Some((scheme, rest)) => {
+                            let authority = rest.split('/').next().unwrap_or("");
+                            format!("{scheme}://{authority}{raw}")
+                        }
+                        None => raw.clone(),
+                    }
+                } else {
+                    raw.clone()
+                };
+                if let Some((js_normalized, js_params)) = normalize_endpoint(&resolved)
+                    && scope.verdict(&js_normalized).allowed()
+                {
+                    let js_key = format!("GET {js_normalized}?{}", js_params.join(","));
+                    by_key.entry(js_key).or_insert_with(|| {
+                        json!({
+                            "url": js_normalized,
+                            "method": "GET",
+                            "status": 0,
+                            "class": "js",
+                            "params": js_params,
+                            "source": "katana-jsluice",
+                        })
+                    });
+                } else if !raw.is_empty() {
+                    out_of_scope += 1;
                 }
             }
         }

@@ -701,7 +701,7 @@ fn loader_reads_usage_sessions_findings_report_tools() {
     );
     assert!(snapshot.report.redaction_gate.is_none());
     let tools = loader.load_tools();
-    assert_eq!(tools.len(), 11 + 7, "11 adapters + built-ins: {tools:?}");
+    assert_eq!(tools.len(), 16 + 7, "16 adapters + built-ins: {tools:?}");
     assert!(tools.iter().any(|t| t.tool == "fs_read" && t.available));
     assert!(
         tools

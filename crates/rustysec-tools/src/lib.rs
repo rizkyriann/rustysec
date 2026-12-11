@@ -9,6 +9,7 @@
 
 pub mod auth;
 pub mod cache;
+pub mod deep_recon;
 pub mod envelope;
 pub mod evidence;
 pub mod external;
