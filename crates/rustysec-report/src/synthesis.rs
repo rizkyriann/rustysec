@@ -122,6 +122,22 @@ pub struct ScoredIntent {
     pub reasons: Vec<String>,
 }
 
+/// One asset worth operator attention, scored deterministically
+/// from observed signals (canonical features + findings + gaps).
+/// Foundation for the interactive "interesting — continue testing?"
+/// pause: reasons are evidence-based, never model-asserted.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InterestingAsset {
+    pub asset_id: String,
+    pub asset: String,
+    pub kind: String,
+    /// 0–100 deterministic interest score.
+    pub score: i64,
+    pub reasons: Vec<String>,
+    /// Relevant untested vuln classes for this asset.
+    pub suggested_classes: Vec<String>,
+}
+
 /// Everything Wave F surfaces render for one engagement.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngagementSynthesis {
@@ -136,6 +152,8 @@ pub struct EngagementSynthesis {
     pub chains_validated: u64,
     pub chains_unverified: u64,
     pub prioritized_intents: Vec<ScoredIntent>,
+    #[serde(default)]
+    pub interesting_assets: Vec<InterestingAsset>,
     pub open_intents: u64,
     pub awaiting_approval: u64,
     pub budget_tokens: Option<u64>,
@@ -157,6 +175,7 @@ impl Default for EngagementSynthesis {
             chains_validated: 0,
             chains_unverified: 0,
             prioritized_intents: Vec::new(),
+            interesting_assets: Vec::new(),
             open_intents: 0,
             awaiting_approval: 0,
             budget_tokens: None,
@@ -727,6 +746,134 @@ pub fn score_intent_candidate(
     (score, components, estimated_cost_tokens, reasons)
 }
 
+/// Deterministic interest scoring: which assets deserve the
+/// operator's attention first, and why. Signals are observed
+/// canonical features, unverified findings, and untested relevant
+/// classes. Static assets are excluded; scores are disclosed with
+/// their reasons, never a black box.
+pub fn interesting_assets(
+    assets: &[AssetRow],
+    findings: &[SynthesisFinding],
+    gaps: &[CoverageGap],
+    limit: usize,
+) -> Vec<InterestingAsset> {
+    let mut gap_classes: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for gap in gaps {
+        gap_classes
+            .entry(gap.asset_id.as_str())
+            .or_default()
+            .insert(gap.vuln_class.as_str());
+    }
+    let mut findings_by_asset: BTreeMap<&str, Vec<&SynthesisFinding>> = BTreeMap::new();
+    for f in findings {
+        if let Some(id) = f.asset_id.as_deref() {
+            findings_by_asset.entry(id).or_default().push(f);
+        }
+    }
+    let mut out: Vec<InterestingAsset> = Vec::new();
+    for asset in assets {
+        if asset.kind == "endpoint" && rustysec_core::coverage::is_static_asset(&asset.canonical) {
+            continue;
+        }
+        let lower = asset.canonical.to_ascii_lowercase();
+        let mut score: i64 = 0;
+        let mut reasons: Vec<String> = Vec::new();
+        let asset_findings = findings_by_asset
+            .get(asset.id.as_str())
+            .cloned()
+            .unwrap_or_default();
+        let unverified: Vec<&&SynthesisFinding> = asset_findings
+            .iter()
+            .filter(|f| matches!(f.status.as_str(), "unverified" | "candidate"))
+            .collect();
+        if !unverified.is_empty() {
+            score += 35;
+            reasons.push(format!(
+                "{} unverified finding(s): {}",
+                unverified.len(),
+                redact(&unverified[0].title)
+                    .chars()
+                    .take(80)
+                    .collect::<String>()
+            ));
+        }
+        if asset_findings.iter().any(|f| f.status == "validated") {
+            score += 25;
+            reasons.push("validated finding on this asset".into());
+        }
+        for (markers, points, reason) in [
+            (
+                &[".git", ".env", "backup", ".sql", "config.php", "phpinfo"][..],
+                30,
+                "sensitive file exposure marker in path",
+            ),
+            (
+                &["admin", "dashboard", "manage", "console"][..],
+                20,
+                "administrative surface",
+            ),
+            (
+                &["login", "auth", "password", "reset", "register"][..],
+                15,
+                "authentication surface",
+            ),
+            (
+                &["upload", "import", "export", "download"][..],
+                15,
+                "file transfer surface",
+            ),
+            (&["api", "graphql", "v1/", "v2/"][..], 10, "API surface"),
+            (
+                &["payment", "billing", "checkout", "transfer", "order"][..],
+                15,
+                "transactional surface",
+            ),
+        ] {
+            if markers.iter().any(|m| lower.contains(m)) {
+                score += points;
+                reasons.push(reason.into());
+            }
+        }
+        if rustysec_core::coverage::is_parameterized(&asset.kind, &asset.canonical) {
+            score += 15;
+            reasons.push("parameterized endpoint (injection surface)".into());
+            if rustysec_core::coverage::class_applicable(&asset.kind, &asset.canonical, "idor") {
+                score += 10;
+                reasons.push("object-reference parameter (IDOR surface)".into());
+            }
+        }
+        if rustysec_core::coverage::is_js_asset(&asset.canonical) {
+            score += 10;
+            reasons.push("JavaScript bundle (endpoint/secret mining)".into());
+        }
+        let suggested: Vec<String> = gap_classes
+            .get(asset.id.as_str())
+            .map(|set| set.iter().map(|c| c.to_string()).collect())
+            .unwrap_or_default();
+        if !suggested.is_empty() && score > 0 {
+            score += (suggested.len() as i64).min(10);
+            reasons.push(format!(
+                "{} relevant class(es) untested: {}",
+                suggested.len(),
+                suggested.join(", ")
+            ));
+        }
+        if score >= 20 {
+            out.push(InterestingAsset {
+                asset_id: asset.id.clone(),
+                asset: redact(&asset.canonical),
+                kind: asset.kind.clone(),
+                score: score.min(100),
+                reasons,
+                suggested_classes: suggested,
+            });
+        }
+    }
+    out.sort_by(|a, b| b.score.cmp(&a.score).then(a.asset.cmp(&b.asset)));
+    out.truncate(limit);
+    out
+}
+
 pub fn coverage_summary(
     assets: &[AssetRow],
     cells: &[CoverageRow],
@@ -912,6 +1059,7 @@ pub fn from_store(
         chains_unverified: chains.iter().filter(|c| c.status != "validated").count() as u64,
         chains,
         prioritized_intents: scored,
+        interesting_assets: interesting_assets(&assets, &findings, &gaps, 10),
         open_intents,
         awaiting_approval: intents.iter().filter(|i| i.status == "proposed").count() as u64,
         budget_tokens: eng.budget_tokens,
@@ -988,6 +1136,36 @@ mod tests {
             source: "test".into(),
             attrs: serde_json::json!({}),
         }
+    }
+
+    #[test]
+    fn interesting_assets_rank_signals_and_exclude_static() {
+        let assets = vec![
+            asset("a_css", "endpoint", "https://h.example.com/main.css"),
+            asset(
+                "a_admin",
+                "endpoint",
+                "https://h.example.com/admin/login.php",
+            ),
+            asset("a_item", "endpoint", "https://h.example.com/api/item?id"),
+            asset("a_about", "endpoint", "https://h.example.com/about"),
+        ];
+        let gaps = vec![CoverageGap {
+            asset_id: "a_item".into(),
+            asset_kind: "endpoint".into(),
+            asset: "https://h.example.com/api/item?id".into(),
+            vuln_class: "idor".into(),
+            auth_state: "unauthenticated".into(),
+            state: "untested".into(),
+        }];
+        let out = interesting_assets(&assets, &[], &gaps, 10);
+        let names: Vec<&str> = out.iter().map(|a| a.asset.as_str()).collect();
+        assert!(!names.iter().any(|n| n.contains("main.css")), "{names:?}");
+        assert!(!names.iter().any(|n| n.contains("about")), "{names:?}");
+        assert_eq!(names.len(), 2, "only signal-bearing assets: {names:?}");
+        let item = out.iter().find(|a| a.asset.contains("item")).unwrap();
+        assert!(item.reasons.iter().any(|r| r.contains("IDOR")));
+        assert_eq!(item.suggested_classes, vec!["idor".to_string()]);
     }
 
     fn finding(id: &str, class: &str, asset: &str, proof: bool) -> SynthesisFinding {

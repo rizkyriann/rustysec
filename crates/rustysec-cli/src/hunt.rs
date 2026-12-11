@@ -2927,6 +2927,10 @@ pub fn hunt_command(cli: &Cli, args: &HuntArgs) -> CliResult<u8> {
                     "intent_id": i.intent_id, "kind": i.kind, "score": i.score,
                     "components": i.components,
                 })).collect::<Vec<_>>(),
+                "interesting_assets": syn.interesting_assets.iter().take(10).map(|a| serde_json::json!({
+                    "asset": a.asset, "kind": a.kind, "score": a.score,
+                    "reasons": a.reasons, "suggested_classes": a.suggested_classes,
+                })).collect::<Vec<_>>(),
             })),
         }),
         resume_hint: format!(
@@ -2995,6 +2999,16 @@ pub fn hunt_command(cli: &Cli, args: &HuntArgs) -> CliResult<u8> {
                 syn.proof.validated_findings,
                 syn.engagement_name
             );
+        }
+        if let Some(syn) = &synthesis {
+            for asset in syn.interesting_assets.iter().take(5) {
+                println!(
+                    "  interesting [{}] {} — {}",
+                    asset.score,
+                    asset.asset,
+                    asset.reasons.join("; ")
+                );
+            }
         }
         for note in &summary.stats.disclosures {
             println!("  note: {note}");
