@@ -72,6 +72,10 @@ fn redact_text(s: &str) -> String {
     rustysec_core::redact::redact(s)
 }
 
+pub(crate) fn redact_json_pub(v: &Value) -> Value {
+    redact_json(v)
+}
+
 fn redact_json(v: &Value) -> Value {
     match v {
         Value::String(s) => Value::String(redact_text(s)),
@@ -268,6 +272,9 @@ pub struct ProofRow {
     pub verbatim_quote: Option<String>,
     pub captured_at: String,
     pub source: String,
+    /// Recording-proxy capture this proof was bound from (Wave C).
+    #[serde(default)]
+    pub capture_id: Option<String>,
 }
 
 /// Storage-side graph ingest (mirrors tools::GraphWrite; storage
@@ -1527,11 +1534,11 @@ impl Store {
         Ok(())
     }
 
-    /// Record proof binding (Wave C fills this from the recording
-    /// proxy/retester; Wave A provides the table + API + audit).
-    /// Promotion to validated requires proof (DH-10) — enforced in
-    /// Wave C where proof capture exists.
-    #[allow(clippy::too_many_arguments)] // proof binding fields (Wave C caller)
+    /// Record proof binding. Promotion to validated requires a
+    /// proof row (DH-10, enforced in `set_finding_status`); the
+    /// checked path for proxy captures is
+    /// `capture::Store::bind_proof_checked` (verbatim-quote check).
+    #[allow(clippy::too_many_arguments)] // proof binding fields
     pub fn add_proof(
         &self,
         finding_id: &str,
@@ -1541,6 +1548,30 @@ impl Store {
         response_evidence_id: Option<&str>,
         verbatim_quote: Option<&str>,
         source: &str,
+    ) -> Result<ProofRow, StorageError> {
+        self.add_proof_with_capture(
+            finding_id,
+            engagement_id,
+            asset_id,
+            request_evidence_id,
+            response_evidence_id,
+            verbatim_quote,
+            source,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)] // proof binding fields
+    pub fn add_proof_with_capture(
+        &self,
+        finding_id: &str,
+        engagement_id: Option<&str>,
+        asset_id: Option<&str>,
+        request_evidence_id: Option<&str>,
+        response_evidence_id: Option<&str>,
+        verbatim_quote: Option<&str>,
+        source: &str,
+        capture_id: Option<&str>,
     ) -> Result<ProofRow, StorageError> {
         if !matches!(source, "proxy" | "validation" | "adapter") {
             return Err(validation(format!(
@@ -1559,8 +1590,8 @@ impl Store {
         let now = rustysec_core::now_rfc3339();
         self.conn.execute(
             "INSERT INTO proof(id, finding_id, engagement_id, asset_id, request_evidence_id,
-                response_evidence_id, verbatim_quote, captured_at, source)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                response_evidence_id, verbatim_quote, captured_at, source, capture_id)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             params![
                 id,
                 finding_id,
@@ -1570,12 +1601,13 @@ impl Store {
                 response_evidence_id,
                 verbatim_quote.map(|q| redact_text(q).chars().take(1000).collect::<String>()),
                 now,
-                source
+                source,
+                capture_id
             ],
         )?;
         self.audit_graph(
             "proof_bound",
-            serde_json::json!({"proof_id": id, "finding_id": finding_id, "source": source}),
+            serde_json::json!({"proof_id": id, "finding_id": finding_id, "source": source, "capture_id": capture_id}),
         )?;
         Ok(ProofRow {
             id,
@@ -1587,13 +1619,14 @@ impl Store {
             verbatim_quote: verbatim_quote.map(redact_text),
             captured_at: now,
             source: source.to_string(),
+            capture_id: capture_id.map(|s| s.to_string()),
         })
     }
 
     pub fn list_proof(&self, finding_id: &str) -> Result<Vec<ProofRow>, StorageError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, finding_id, engagement_id, asset_id, request_evidence_id,
-                    response_evidence_id, verbatim_quote, captured_at, source
+                    response_evidence_id, verbatim_quote, captured_at, source, capture_id
              FROM proof WHERE finding_id = ?1 ORDER BY captured_at, id",
         )?;
         let rows = stmt.query_map(params![finding_id], |row| {
@@ -1607,6 +1640,7 @@ impl Store {
                 verbatim_quote: row.get(6)?,
                 captured_at: row.get(7)?,
                 source: row.get(8)?,
+                capture_id: row.get(9)?,
             })
         })?;
         let mut out = Vec::new();
@@ -2137,18 +2171,22 @@ mod tests {
             store
                 .conn
                 .execute_batch(
-                    "DROP TABLE proof; DROP TABLE coverage; DROP TABLE exploration;
+                    "DROP TABLE retests; DROP TABLE captures;
+                     DROP TABLE proof; DROP TABLE coverage; DROP TABLE exploration;
                      DROP TABLE intents; DROP TABLE asset_edges; DROP TABLE assets;
                      DROP TABLE engagements;
                      ALTER TABLE sessions DROP COLUMN engagement_id;
                      ALTER TABLE findings DROP COLUMN engagement_id;
                      ALTER TABLE findings DROP COLUMN asset_id;
-                     DELETE FROM schema_migrations WHERE version = 5;",
+                     DELETE FROM schema_migrations WHERE version >= 5;",
                 )
                 .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(crate::current_version(&store.conn).unwrap(), 5);
+        assert_eq!(
+            crate::current_version(&store.conn).unwrap(),
+            crate::CURRENT_SCHEMA_VERSION
+        );
         assert!(store.get_session("sess_V4").is_ok(), "v4 data preserved");
         let backup = path.with_extension("db.bak-4");
         assert!(backup.exists(), "pre-migration backup at {backup:?}");
@@ -2160,7 +2198,10 @@ mod tests {
         // Idempotent reopen.
         drop(store);
         let store = Store::open(&path).unwrap();
-        assert_eq!(crate::current_version(&store.conn).unwrap(), 5);
+        assert_eq!(
+            crate::current_version(&store.conn).unwrap(),
+            crate::CURRENT_SCHEMA_VERSION
+        );
     }
 
     #[test]

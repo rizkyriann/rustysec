@@ -240,8 +240,8 @@ rustysec auth forget dvwa-lab
 - Typed **intents** (`rustysec intent list|show|approve|skip|propose`)
   are validated and dedup-coalesced in Rust; approving an intent
   never pre-approves tool calls (intrusive stays approve-each).
-  Recording proxy and deep-recon/active probes are Waves C–E
-  (plan only). See [docs/graph.md](docs/graph.md).
+  Deep-recon/active probes are Waves D–E (plan only). See
+  [docs/graph.md](docs/graph.md).
 - **Planner–worker hunt loop (Wave B):**
   `rustysec hunt --scope scope.toml --engagement <name>` runs a
   deterministic coverage-driven planner (**zero LLM tokens** for
@@ -253,6 +253,17 @@ rustysec auth forget dvwa-lab
   opt-in and budgeted; model proposals are validated by Rust and
   can never name tools or arguments. See
   [docs/hunt.md](docs/hunt.md).
+- **Recording proxy + proof + retester (Wave C):**
+  `rustysec proxy ca init` creates an operator CA (key 0600, never
+  auto-installed; per-tool CA flags only), `proxy run` is a
+  loopback-only, scope-bound HTTP/HTTPS recording proxy
+  (out-of-scope blocked + logged, recordings redacted before
+  persistence, upstream TLS always verified). Findings bind to
+  recorded request/response proof with a verbatim-quote check
+  (`proof bind`); promotion to `validated` requires proof.
+  `findings retest` replays the recorded request (intrusive
+  approve-each, auth re-supplied from the vault) and diffs
+  deterministically. See [docs/proxy.md](docs/proxy.md).
 
 ### Reporting
 
@@ -537,8 +548,10 @@ rate limits, budgets, and tool advertisement are Rust code.
 - [Benchmarks](docs/benchmark/) — mock reports and live measurements
 - [Phase 10 expansion plan](docs/expansion-plan.md) (Waves A–D) and
   [decision 0013](docs/decisions/0013-phase-10-expansion.md)
-- [Phase 11 deep-hunting plan](docs/deep-hunting-plan.md) (Waves A–B
-  built; C–F planned), [hunt guide](docs/hunt.md), [decision 0014](docs/decisions/0014-phase-11-deep-hunting.md),
+- [Phase 11 deep-hunting plan](docs/deep-hunting-plan.md) (Waves A–C
+  built; D–F planned), [hunt guide](docs/hunt.md),
+  [proxy/proof guide](docs/proxy.md),
+  [decision 0014](docs/decisions/0014-phase-11-deep-hunting.md),
   and the [engagement graph guide](docs/graph.md)
 - Live-smoke procedures: [Phase 4](docs/live-smoke-phase-4.md) ·
   [Phase 5](docs/live-smoke-phase-5.md) · [Phase 6](docs/live-smoke-phase-6.md) ·

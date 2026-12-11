@@ -1321,12 +1321,13 @@ fn phase6_offline_session_findings_memory_data_flow() {
         &[],
     );
     assert!(stdout(&out).contains("already existed"), "{}", stdout(&out));
-    // Illegal jump candidate -> reported refused; validated w/o evidence refused.
+    // Illegal jump candidate -> reported refused; validated w/o
+    // proof refused (DH-10, even with a bare evidence id).
     let out = run(home, &["findings", "status", &find_id, "reported"], &[]);
     assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
     let out = run(home, &["findings", "status", &find_id, "validated"], &[]);
     assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
-    assert!(stderr(&out).contains("evidence"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("proof"), "{}", stderr(&out));
     let out = run(
         home,
         &[
@@ -1339,6 +1340,10 @@ fn phase6_offline_session_findings_memory_data_flow() {
         ],
         &[],
     );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("proof bind"), "{}", stderr(&out));
+    // Candidate -> unverified is the legal non-proof transition.
+    let out = run(home, &["findings", "status", &find_id, "unverified"], &[]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     // Prefix addressing + JSON shapes.
     let prefix = &find_id[..12];
@@ -1346,8 +1351,9 @@ fn phase6_offline_session_findings_memory_data_flow() {
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(v["schema_version"], "finding-show/v1");
-    assert_eq!(v["finding"]["status"], "validated");
-    assert_eq!(v["finding"]["evidence_ids"][0], "ev_TEST1234");
+    assert_eq!(v["finding"]["status"], "unverified");
+    // The refused validated transition rolled back its evidence link.
+    assert_eq!(v["finding"]["evidence_ids"].as_array().unwrap().len(), 0);
     assert!(
         v["finding"].get("source_class").is_none(),
         "provenance outside finding/v1"
@@ -1355,7 +1361,6 @@ fn phase6_offline_session_findings_memory_data_flow() {
     assert_eq!(v["provenance"]["source_class"], "manual");
     let out = run(home, &["findings", "export", "--format", "md"], &[]);
     assert!(stdout(&out).contains(&find_id));
-    assert!(stdout(&out).contains("ev_TEST1234"));
     // Delete fails closed non-interactively without --yes.
     let out = run(home, &["findings", "delete", &find_id], &[]);
     assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
@@ -3004,4 +3009,319 @@ fn phase11_wave_b_hunt_loop_fake_tools_resume_budget() {
     let summary: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(summary["stop_reason"], "budget_exhausted", "{summary}");
     assert_eq!(summary["tokens"]["budget_tokens"], 10);
+}
+
+#[test]
+fn phase11_wave_c_proxy_proof_retester_e2e() {
+    use std::io::{Read, Write};
+    // Fixture upstream on loopback (mock/fixture only, no live target).
+    let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream_port = upstream.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in upstream.incoming() {
+            let Ok(mut stream) = stream else { break };
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = "SQL syntax error near 'proof-quote-123' for admin";
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nSet-Cookie: PHPSESSID=synthetic-e2e-session; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let scope = home.join("scope.toml");
+    std::fs::write(
+        &scope,
+        format!(
+            "name=\"lab\"\nallowlist=[\"127.0.0.1:{upstream_port}\"]\nallowed_risk_classes=[\"network-active\",\"intrusive\"]\n"
+        ),
+    )
+    .unwrap();
+    let scope_arg = scope.to_str().unwrap().to_string();
+    let out = run(
+        home,
+        &[
+            "engagement",
+            "new",
+            "--name",
+            "lab",
+            "--scope-file",
+            &scope_arg,
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    // CA init: key 0600, overwrite refused, never installed.
+    let ca_dir = home.join("ca");
+    let ca_arg = ca_dir.to_str().unwrap().to_string();
+    let out = run(home, &["proxy", "ca", "init", "--out-dir", &ca_arg], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("never installs"), "{}", stdout(&out));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(ca_dir.join("ca-key.pem"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let out = run(home, &["proxy", "ca", "init", "--out-dir", &ca_arg], &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+
+    // Non-loopback bind refused; unapproved run fails closed.
+    let out = run(
+        home,
+        &[
+            "--scope",
+            &scope_arg,
+            "proxy",
+            "run",
+            "--engagement",
+            "lab",
+            "--listen",
+            "0.0.0.0:18080",
+            "--yes",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("loopback only"), "{}", stderr(&out));
+    let out = run(
+        home,
+        &[
+            "--scope",
+            &scope_arg,
+            "proxy",
+            "run",
+            "--engagement",
+            "lab",
+            "--listen",
+            "127.0.0.1:0",
+            "--max-requests",
+            "1",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+
+    // Approved proxy run: 1 forwarded + 1 blocked, then stops.
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let listen = format!("127.0.0.1:{proxy_port}");
+    let child = Command::new(env!("CARGO_BIN_EXE_rustysec"))
+        .args([
+            "--scope",
+            &scope_arg,
+            "proxy",
+            "run",
+            "--engagement",
+            "lab",
+            "--listen",
+            &listen,
+            "--ca-dir",
+            &ca_arg,
+            "--max-requests",
+            "2",
+            "--yes",
+        ])
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("PATH", "/usr/bin:/bin")
+        .current_dir(home)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Wait for the listener, then send traffic through it.
+    let mut connected = false;
+    for _ in 0..100 {
+        if std::net::TcpStream::connect(("127.0.0.1", proxy_port)).is_ok() {
+            connected = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(connected, "proxy did not start listening");
+    let send = |request: String| -> String {
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut out = String::new();
+        let _ = stream.read_to_string(&mut out);
+        out
+    };
+    let resp = send(format!(
+        "GET http://127.0.0.1:{upstream_port}/vuln?id=1 HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\nCookie: PHPSESSID=synthetic-e2e-cookie\r\nConnection: close\r\n\r\n"
+    ));
+    assert!(resp.contains("proof-quote-123"), "{resp}");
+    let resp = send(
+        "GET http://127.0.0.1:9/admin HTTP/1.1\r\nHost: 127.0.0.1:9\r\nConnection: close\r\n\r\n"
+            .to_string(),
+    );
+    assert!(resp.contains("403"), "{resp}");
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("forwarded=1 blocked=1"),
+        "{}",
+        stdout(&out)
+    );
+
+    // Captures recorded, secrets redacted in evidence on disk.
+    let out = run(
+        home,
+        &["--json", "proxy", "captures", "--engagement", "lab"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let value: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let captures = value["captures"].as_array().unwrap();
+    assert_eq!(captures.len(), 2, "{value}");
+    let forwarded = captures
+        .iter()
+        .find(|c| c["outcome"] == "forwarded")
+        .unwrap();
+    let capture_id = forwarded["id"].as_str().unwrap().to_string();
+    assert!(!stdout(&out).contains("synthetic-e2e-cookie"));
+    assert!(!stdout(&out).contains("synthetic-e2e-session"));
+
+    // Finding + proof binding (wrong quote refused, right binds),
+    // promotion gate, retester, report citation.
+    let asset = format!("http://127.0.0.1:{upstream_port}/vuln?id");
+    let out = run(
+        home,
+        &[
+            "findings",
+            "add",
+            "--title",
+            "SQLi in id",
+            "--asset",
+            &asset,
+            "--severity",
+            "high",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let finding_id = stdout(&out).split_whitespace().nth(1).unwrap().to_string();
+    let out = run(
+        home,
+        &["findings", "status", &finding_id, "unverified"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let out = run(home, &["findings", "status", &finding_id, "validated"], &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("proof"), "{}", stderr(&out));
+    let out = run(
+        home,
+        &[
+            "proof",
+            "bind",
+            "--finding",
+            &finding_id,
+            "--capture",
+            &capture_id,
+            "--quote",
+            "not present in response",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    let out = run(
+        home,
+        &[
+            "proof",
+            "bind",
+            "--finding",
+            &finding_id,
+            "--capture",
+            &capture_id,
+            "--quote",
+            "proof-quote-123",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("verified verbatim"),
+        "{}",
+        stdout(&out)
+    );
+    let out = run(home, &["findings", "status", &finding_id, "validated"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    // Retest without approval fails closed; dry-run sends nothing;
+    // approved replay diffs still-vulnerable.
+    let out = run(
+        home,
+        &["--scope", &scope_arg, "findings", "retest", &finding_id],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    let out = run(
+        home,
+        &[
+            "--scope",
+            &scope_arg,
+            "findings",
+            "retest",
+            &finding_id,
+            "--dry-run",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("dry-run"), "{}", stdout(&out));
+    let out = run(
+        home,
+        &[
+            "--scope",
+            &scope_arg,
+            "findings",
+            "retest",
+            &finding_id,
+            "--yes",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("still-vulnerable"),
+        "{}",
+        stdout(&out)
+    );
+    let out = run(home, &["proof", "list", "--finding", &finding_id], &[]);
+    assert!(stdout(&out).contains("retest"), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("still-vulnerable"),
+        "{}",
+        stdout(&out)
+    );
+
+    // Report cites proof.
+    let out = run(
+        home,
+        &["report", "--type", "findings", "--format", "md"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("Proof:"), "{}", stdout(&out));
+    assert!(stdout(&out).contains("proof-quote-123"), "{}", stdout(&out));
+    assert!(!stdout(&out).contains("synthetic-e2e-session"));
 }

@@ -1652,6 +1652,15 @@ impl Store {
                 input.status
             )));
         }
+        // DH-10: a new finding can never be born validated/reported/
+        // resolved — promotion requires bound proof (existing rows
+        // keep their status on re-observation regardless).
+        if !matches!(input.status.as_str(), "candidate" | "unverified") {
+            return Err(validation(format!(
+                "initial finding status must be candidate|unverified, got {}; promotion to validated requires bound proof (DH-10)",
+                input.status
+            )));
+        }
         if input.title.trim().is_empty() || input.asset.trim().is_empty() {
             return Err(validation("finding title and asset must not be empty"));
         }
@@ -1908,9 +1917,11 @@ impl Store {
     }
 
     /// Status workflow (plan §5.3, D6-6). Illegal jumps are refused
-    /// unless `force` with a reason; `validated`/`reported`/
-    /// `resolved` require ≥1 evidence link; false-positive requires
-    /// notes. Every change is audit-logged.
+    /// unless `force` with a reason; `validated` requires a bound
+    /// proof row (DH-10: proxy proof with verbatim quote, or
+    /// validation-engine evidence — `force` does not bypass proof);
+    /// `reported`/`resolved` require ≥1 evidence link;
+    /// false-positive requires notes. Every change is audit-logged.
     #[allow(clippy::too_many_arguments)]
     pub fn set_finding_status(
         &self,
@@ -1952,6 +1963,19 @@ impl Store {
             )?;
         }
         let evidence_ids = self.finding_evidence_ids(&tx, &id)?;
+        if status == "validated" && old.status != "validated" {
+            let proof_count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM proof WHERE finding_id = ?1",
+                params![id],
+                |r| r.get(0),
+            )?;
+            if proof_count == 0 {
+                return Err(validation(
+                    "status validated requires bound proof (DH-10): bind recorded request/response proof with `rustysec proof bind --finding <id> --capture <id> --quote <verbatim>` or run `rustysec findings validate <id>` for validation-engine evidence; model/operator opinion and bare evidence ids never promote"
+                        .to_string(),
+                ));
+            }
+        }
         if matches!(status, "validated" | "reported" | "resolved") && evidence_ids.is_empty() {
             return Err(validation(format!(
                 "status {status} requires at least one linked evidence id"
@@ -2116,6 +2140,27 @@ impl Store {
                 regressed as i64
             ],
         )?;
+        if promote {
+            // DH-10: validation-engine evidence becomes a proof row
+            // so every validated finding is proof-bound.
+            let proof_id = rustysec_core::new_id("proof");
+            tx.execute(
+                "INSERT INTO proof(id, finding_id, engagement_id, asset_id,
+                    request_evidence_id, response_evidence_id, verbatim_quote,
+                    captured_at, source, capture_id)
+                 VALUES (?1, ?2, NULL, NULL, NULL, ?3, NULL, ?4, 'validation', NULL)",
+                params![proof_id, id, evidence_id, now],
+            )?;
+            audit(
+                &tx,
+                "proof_bound",
+                serde_json::json!({
+                    "proof_id": proof_id,
+                    "finding_id": id,
+                    "source": "validation",
+                }),
+            )?;
+        }
         audit(
             &tx,
             "finding_validation_recorded",
@@ -2165,6 +2210,16 @@ impl Store {
         tx.execute(
             "DELETE FROM finding_evidence WHERE finding_id = ?1",
             params![other_id],
+        )?;
+        // Wave C: proof/retests follow the survivor (FK + DH-10
+        // proof must not be lost by a merge).
+        tx.execute(
+            "UPDATE proof SET finding_id = ?2 WHERE finding_id = ?1",
+            params![other_id, survivor_id],
+        )?;
+        tx.execute(
+            "UPDATE retests SET finding_id = ?2 WHERE finding_id = ?1",
+            params![other_id, survivor_id],
         )?;
         let severity = if severity_rank(&drop.severity) > severity_rank(&keep.severity) {
             drop.severity.clone()
@@ -3244,7 +3299,10 @@ mod tests {
             assert_eq!(crate::current_version(&store.conn).unwrap(), 3);
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(crate::current_version(&store.conn).unwrap(), 5);
+        assert_eq!(
+            crate::current_version(&store.conn).unwrap(),
+            crate::CURRENT_SCHEMA_VERSION
+        );
         let backup = path.with_extension("db.bak-3");
         assert!(backup.exists(), "pre-migration backup");
         #[cfg(unix)]
@@ -3283,11 +3341,14 @@ mod tests {
         let verify = store.audit_verify().unwrap();
         assert!(verify.ok, "{verify:?}");
         assert_eq!(verify.pre_chain, 2);
-        assert_eq!(verify.chained, 2); // 0004 genesis + 0005 migration events
+        assert_eq!(verify.chained, 3); // 0004 genesis + 0005 + 0006 migration events
         // Idempotent reopen.
         drop(store);
         let store = Store::open(&path).unwrap();
-        assert_eq!(crate::current_version(&store.conn).unwrap(), 5);
+        assert_eq!(
+            crate::current_version(&store.conn).unwrap(),
+            crate::CURRENT_SCHEMA_VERSION
+        );
         assert!(store.audit_verify().unwrap().ok);
     }
 
@@ -3509,6 +3570,16 @@ mod tests {
                 .is_err(),
             "validated without evidence refused"
         );
+        // DH-10: bare evidence id no longer promotes.
+        assert!(
+            store
+                .set_finding_status(&m.id, "validated", Some("ev_9"), None, false, None)
+                .is_err(),
+            "validated without proof refused even with evidence"
+        );
+        store
+            .add_proof(&m.id, None, None, None, Some("ev_9"), None, "validation")
+            .unwrap();
         let m = store
             .set_finding_status(&m.id, "validated", Some("ev_9"), None, false, None)
             .unwrap();
@@ -3533,6 +3604,9 @@ mod tests {
         assert_eq!(detail["false_positive_notes"], "synthetic fixture value");
 
         // Walk first finding to resolved, re-observe -> regressed.
+        store
+            .add_proof(&first.id, None, None, None, None, None, "adapter")
+            .unwrap();
         let f = store
             .set_finding_status(&first.id, "validated", None, None, false, None)
             .unwrap();
@@ -4016,7 +4090,7 @@ mod tests {
         store.create_session("sess_B", "learn", "assisted").unwrap();
         let backup_path = dir.path().join("backup.db");
         let report = store.backup_to(&backup_path).unwrap();
-        assert_eq!(report.schema_version, 5);
+        assert_eq!(report.schema_version, crate::CURRENT_SCHEMA_VERSION);
         assert_eq!(report.sha256.len(), 64);
         #[cfg(unix)]
         {
@@ -4053,7 +4127,7 @@ mod tests {
 
         // data status/check incl. orphan + dangling detection.
         let status = store.data_status().unwrap();
-        assert_eq!(status.schema_version, 5);
+        assert_eq!(status.schema_version, crate::CURRENT_SCHEMA_VERSION);
         assert_eq!(status.sessions, 1);
         assert!(store.data_check().unwrap().ok);
         let orphan_dir = store.data_dir().join("evidence/sess_B");

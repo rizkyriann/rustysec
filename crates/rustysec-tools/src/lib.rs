@@ -15,6 +15,7 @@ pub mod external;
 pub mod fs_tools;
 pub mod observations;
 pub mod policy;
+pub mod proxy;
 pub mod ratelimit;
 pub mod registry;
 pub mod scope;

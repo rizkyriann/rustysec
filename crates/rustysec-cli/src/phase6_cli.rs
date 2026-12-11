@@ -120,7 +120,7 @@ pub enum FindingsAction {
     },
     /// Show one finding with observations and evidence links
     Show { id: String },
-    /// Change finding status (operator action; validated needs evidence)
+    /// Change finding status (operator action; validated needs bound proof, DH-10)
     Status {
         id: String,
         status: String,
@@ -208,6 +208,27 @@ pub enum FindingsAction {
         #[arg(long)]
         yes: bool,
         /// Print the probe plan and send zero requests
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+    },
+    /// Retester: replay recorded proof request + deterministic
+    /// diff (Phase 11 Wave C, intrusive approve-each)
+    Retest {
+        id: String,
+        /// Proof id (default: latest proxy proof with quote)
+        #[arg(long)]
+        proof: Option<String>,
+        /// Auth profile label re-supplied from the vault (recorded
+        /// credentials were redacted and are never replayed)
+        #[arg(long = "auth")]
+        auth: Option<String>,
+        /// Extra upstream CA bundle PEM (lab HTTPS)
+        #[arg(long = "upstream-ca")]
+        upstream_ca: Option<PathBuf>,
+        /// Approve this single intrusive replay (never blanket)
+        #[arg(long)]
+        yes: bool,
+        /// Print the retest plan and send zero requests
         #[arg(long = "dry-run")]
         dry_run: bool,
     },
@@ -1654,6 +1675,22 @@ pub fn findings_command(cli: &Cli, action: &FindingsAction) -> CliResult<u8> {
             auth.as_deref(),
             ssrf_listener.as_deref(),
             header.as_deref(),
+            *yes,
+            *dry_run,
+        ),
+        FindingsAction::Retest {
+            id,
+            proof,
+            auth,
+            upstream_ca,
+            yes,
+            dry_run,
+        } => crate::proxy_cli::findings_retest(
+            cli,
+            id,
+            proof.as_deref(),
+            auth.as_deref(),
+            upstream_ca.as_deref(),
             *yes,
             *dry_run,
         ),

@@ -1502,7 +1502,7 @@ impl App {
                             self.open_form(Form {
                                 kind: FormKind::FindingStatus { id },
                                 label: format!("finding status (current {status})"),
-                                hint: "Tab cycle status · type evidence id (validated/reported/resolved) or notes (rejected-false-positive) · Enter apply · Esc cancel; storage rules enforced".into(),
+                                hint: "Tab cycle status · type evidence id (reported/resolved; validated needs bound proof via CLI) or notes (rejected-false-positive) · Enter apply · Esc cancel; storage rules enforced".into(),
                                 input: String::new(),
                                 tools: Vec::new(),
                                 status_idx,

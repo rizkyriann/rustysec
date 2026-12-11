@@ -5,12 +5,15 @@
 //! (projects, session depth, findings, memory, audit hash chain;
 //! `phase6` module) + Phase 11 Wave A migration 0005 (engagement
 //! graph, coverage ledger, intents, exploration, proof; `graph`
-//! module). Cache payloads are redacted envelopes only
+//! module) + Phase 11 Wave C migration 0006 (recording-proxy
+//! captures, retests, proof.capture_id; `capture` module). Cache payloads are redacted envelopes only
 //! (Phase 4 plan §9.3); Phase 6 text writes are redacted before
 //! persist (Phase 6 plan §4.2/§8.2).
 
+pub mod capture;
 pub mod graph;
 pub mod phase6;
+pub use capture::*;
 pub use graph::*;
 pub use phase6::*;
 
@@ -20,7 +23,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 5;
+pub const CURRENT_SCHEMA_VERSION: i64 = 6;
 
 /// `prev_hash` of the first hash-chained audit event (Phase 6 plan
 /// §7.1/§8.3): pre-0004 events are unchained and reported honestly as
@@ -578,6 +581,32 @@ impl Store {
         truncated: bool,
         contains_secret_patterns: bool,
     ) -> Result<EvidenceRow, StorageError> {
+        self.write_evidence_kind(
+            session_id,
+            tool_execution_id,
+            evidence_id,
+            bytes,
+            sha256_hex,
+            truncated,
+            contains_secret_patterns,
+            "tool-output",
+        )
+    }
+
+    /// [`Store::write_evidence`] with an explicit evidence kind
+    /// (Wave C: `proxy-request` / `proxy-response` / `retest`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_evidence_kind(
+        &self,
+        session_id: &str,
+        tool_execution_id: Option<&str>,
+        evidence_id: &str,
+        bytes: &[u8],
+        sha256_hex: &str,
+        truncated: bool,
+        contains_secret_patterns: bool,
+        kind: &str,
+    ) -> Result<EvidenceRow, StorageError> {
         let rel = format!("evidence/{session_id}/{evidence_id}.txt");
         let abs = self.data_dir().join(&rel);
         if let Some(parent) = abs.parent() {
@@ -595,7 +624,7 @@ impl Store {
             id: evidence_id.to_string(),
             session_id: session_id.to_string(),
             tool_execution_id: tool_execution_id.map(|s| s.to_string()),
-            kind: "tool-output".to_string(),
+            kind: kind.to_string(),
             path: rel,
             sha256: sha256_hex.to_string(),
             size_bytes: bytes.len() as u64,
@@ -1355,6 +1384,73 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), StorageError> {
         }
         tx.commit()?;
     }
+
+    if from < 6 {
+        // Phase 11 Wave C (deep-hunting plan §6): recording-proxy
+        // captures + retester results; proof gains capture_id.
+        // Forward-only, idempotent DDL like 0005.
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS captures(
+                 id TEXT PRIMARY KEY,
+                 engagement_id TEXT REFERENCES engagements(id),
+                 session_id TEXT,
+                 method TEXT NOT NULL, url TEXT NOT NULL,
+                 scheme TEXT NOT NULL, host TEXT NOT NULL,
+                 port INTEGER NOT NULL, status INTEGER,
+                 outcome TEXT NOT NULL, block_reason TEXT,
+                 request_evidence_id TEXT, response_evidence_id TEXT,
+                 request_body_bytes INTEGER NOT NULL DEFAULT 0,
+                 response_body_bytes INTEGER NOT NULL DEFAULT 0,
+                 request_truncated INTEGER NOT NULL DEFAULT 0,
+                 response_truncated INTEGER NOT NULL DEFAULT 0,
+                 content_type TEXT, duration_ms INTEGER NOT NULL DEFAULT 0,
+                 tls_intercepted INTEGER NOT NULL DEFAULT 0,
+                 captured_at TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS idx_captures_engagement
+                 ON captures(engagement_id, captured_at);
+             CREATE INDEX IF NOT EXISTS idx_captures_host
+                 ON captures(host, captured_at);
+             CREATE TABLE IF NOT EXISTS retests(
+                 id TEXT PRIMARY KEY,
+                 finding_id TEXT NOT NULL REFERENCES findings(id),
+                 proof_id TEXT NOT NULL REFERENCES proof(id),
+                 capture_id TEXT REFERENCES captures(id),
+                 verdict TEXT NOT NULL, diff_json TEXT NOT NULL,
+                 created_at TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS idx_retests_finding
+                 ON retests(finding_id, created_at);
+             ",
+        )?;
+        let exists: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('proof') WHERE name = 'capture_id'",
+            [],
+            |r| r.get(0),
+        )?;
+        if exists == 0 {
+            tx.execute_batch(
+                "ALTER TABLE proof ADD COLUMN capture_id TEXT REFERENCES captures(id)",
+            )?;
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (6, ?1)",
+            params![rustysec_core::now_rfc3339()],
+        )?;
+        if from > 0 {
+            insert_audit_conn(
+                &tx,
+                &AuditEventRow {
+                    id: rustysec_core::new_id("audit"),
+                    session_id: None,
+                    task_id: None,
+                    event_type: "schema_migrated".to_string(),
+                    detail_redacted_json: "{\"migration\":6}".to_string(),
+                    created_at: rustysec_core::now_rfc3339(),
+                },
+            )?;
+        }
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -1585,8 +1681,8 @@ mod tests {
         let store = Store::open(&dir.path().join("rustysec.db")).unwrap();
         assert_eq!(
             current_version(&store.conn).unwrap(),
-            5,
-            "fresh DB reaches 5"
+            CURRENT_SCHEMA_VERSION,
+            "fresh DB reaches current schema"
         );
         let now = "2026-12-10T12:00:00Z";
         store
@@ -1718,7 +1814,10 @@ mod tests {
         }
         let store = Store::open(&path).unwrap();
         // 0002 fixture now migrates through 0003 to 0004 (Phase 6).
-        assert_eq!(current_version(&store.conn).unwrap(), 5);
+        assert_eq!(
+            current_version(&store.conn).unwrap(),
+            CURRENT_SCHEMA_VERSION
+        );
         assert!(
             path.with_extension("db.bak-2").exists(),
             "pre-migration backup"

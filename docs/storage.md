@@ -29,6 +29,7 @@ where, for how long, and how to delete it does not ship.
 | Evidence files | raw (or parser-sanitized) tool output | Never sent to the provider; slices only |
 | Cache | redacted compact envelopes with TTL classes | `data cache list|clear` |
 | Engagements + graph (Phase 11 Wave A, schema v5) | engagement name/scope **hash**, canonical assets + edges, exploration rows (tool/outcome/evidence id/auth-state label), coverage cells, intents, proof links | Written deterministically from pre-cap parser observations; redacted attrs; auth material never stored (profile label only). See `docs/graph.md` |
+| Proxy captures + retests (Phase 11 Wave C, schema v6) | redacted request/response evidence (0600), capture metadata (method, redacted URL, status, outcome), proof quotes, retest verdicts/diffs | Credential headers/query/form fields masked before persistence; binary bodies as length+SHA-256; CA key never stored in DB (0600 file, operator dir). See `docs/proxy.md` |
 
 Target identifiers (hostnames, paths) **are** stored — findings are
 useless without them. That is exactly why deletion commands exist

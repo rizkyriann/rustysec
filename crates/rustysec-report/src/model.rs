@@ -133,6 +133,19 @@ pub struct ReportFinding {
     /// Wave D deterministic CWE/CVE mapping (beside finding/v1).
     #[serde(default)]
     pub knowledge: KnowledgeMapping,
+    /// Wave C proof citations (plan §6.2): reports cite proof IDs;
+    /// quotes are the stored redacted verbatim quotes.
+    #[serde(default)]
+    pub proof: Vec<ProofMeta>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProofMeta {
+    pub id: String,
+    pub source: String,
+    pub capture_id: Option<String>,
+    pub verbatim_quote: Option<String>,
+    pub captured_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -347,6 +360,8 @@ pub struct ReportData {
     pub coverage_inputs: CoverageInputs,
     /// Explicit operator memory texts (prioritization boost only).
     pub memory_texts: Vec<String>,
+    /// Wave C proof rows by finding id (CLI-gathered).
+    pub proof_by_finding: BTreeMap<String, Vec<ProofMeta>>,
 }
 
 pub fn severity_rank(sev: &str) -> u8 {
@@ -504,6 +519,17 @@ fn to_report_finding(
                 .push(format!("{}: invalid CVSS vector: {e}", row.id)),
         }
     }
+    if row.status == "validated"
+        && data
+            .proof_by_finding
+            .get(&row.id)
+            .is_none_or(|p| p.is_empty())
+    {
+        completeness.warnings.push(format!(
+            "{}: status 'validated' without bound proof (pre-Wave-C row or proof pruned); DH-10 requires proof for new promotions",
+            row.id
+        ));
+    }
     if matches!(row.status.as_str(), "validated" | "reported" | "resolved")
         && row.evidence_ids.is_empty()
     {
@@ -600,6 +626,11 @@ fn to_report_finding(
     ReportFinding {
         knowledge,
         citations,
+        proof: data
+            .proof_by_finding
+            .get(&row.id)
+            .cloned()
+            .unwrap_or_default(),
         finding,
         provenance: Provenance {
             source_class: row.source_class.clone(),

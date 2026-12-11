@@ -836,16 +836,31 @@ mod tests {
             })
             .unwrap();
         assert_eq!(out.session_id.as_deref(), Some(session_id.as_str()));
-        // Finding status: storage rules surfaced (validated needs evidence).
+        // Finding status: storage rules surfaced (validated needs
+        // bound proof, DH-10 — bare evidence does not promote).
         let err = backend
             .action(ActionRequest::FindingStatus {
                 id: finding_id.clone(),
                 status: "validated".into(),
-                evidence: None,
+                evidence: Some("ev_fixture".into()),
                 notes: None,
             })
             .unwrap_err();
-        assert!(err.contains("evidence"), "{err}");
+        assert!(err.contains("proof"), "{err}");
+        {
+            let store = rustysec_storage::Store::open(&db).unwrap();
+            store
+                .add_proof(
+                    &finding_id,
+                    None,
+                    None,
+                    None,
+                    Some("ev_fixture"),
+                    None,
+                    "validation",
+                )
+                .unwrap();
+        }
         let out = backend
             .action(ActionRequest::FindingStatus {
                 id: finding_id.clone(),

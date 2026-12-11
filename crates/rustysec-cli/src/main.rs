@@ -12,6 +12,7 @@ mod phase10_cli;
 mod phase11_cli;
 mod phase6_cli;
 mod phase8_cli;
+mod proxy_cli;
 #[cfg(feature = "tui")]
 mod tui_backend;
 
@@ -96,7 +97,7 @@ skills (no catalog is shipped), enforced token budgets with soft warnings and ha
 budgeted context assembly with deterministic compression, a persistent tool-output cache \
 with age disclosure, evidence-slice retrieval, approval prompts, scope enforcement, a basic \
 guided audit command, configuration management, and token/cost usage reporting by phase/task \
-with cache and estimator statistics. Phase 6 adds session list/show/resume/delete/export/import, a durable findings store, explicit long-term memory, and data status/check/prune/backup/restore/audit-verify (offline). Phase 5 adds external adapters (gitleaks, semgrep, subfinder, httpx, nuclei; user-installed only), a guided scan command, and tools list|doctor. Phase 10 Wave A adds nmap/katana adapters and an auth-session vault (auth add|list|show|forget; scan/chat --auth <profile>, header values never model-visible). Wave B adds ffuf/whatweb/trivy adapters (operator wordlist + volume estimate, aggression-gated fingerprinting, offline-DB local SCA/misconfig). Wave C adds the dalfox_xss adapter (dalfox v3, reflected-only default, intrusive approve-each, no cache) and the findings validation engine (findings validate: safe deterministic re-probes, promotion only with probe evidence, zero LLM calls). Wave D adds the knowledge layer: skill reference indexing/slicing (skills show/explain, --reference <skill>:<file>#<section>), deterministic CWE/CVE mapping, engagement prioritization (findings prioritize), and coverage-gap disclosure (findings coverage, scan/report), plus recon-full/web-authenticated/validate-findings workflows.\n\n\
+with cache and estimator statistics. Phase 6 adds session list/show/resume/delete/export/import, a durable findings store, explicit long-term memory, and data status/check/prune/backup/restore/audit-verify (offline). Phase 5 adds external adapters (gitleaks, semgrep, subfinder, httpx, nuclei; user-installed only), a guided scan command, and tools list|doctor. Phase 10 Wave A adds nmap/katana adapters and an auth-session vault (auth add|list|show|forget; scan/chat --auth <profile>, header values never model-visible). Wave B adds ffuf/whatweb/trivy adapters (operator wordlist + volume estimate, aggression-gated fingerprinting, offline-DB local SCA/misconfig). Wave C adds the dalfox_xss adapter (dalfox v3, reflected-only default, intrusive approve-each, no cache) and the findings validation engine (findings validate: safe deterministic re-probes, promotion only with probe evidence, zero LLM calls). Wave D adds the knowledge layer: skill reference indexing/slicing (skills show/explain, --reference <skill>:<file>#<section>), deterministic CWE/CVE mapping, engagement prioritization (findings prioritize), and coverage-gap disclosure (findings coverage, scan/report), plus recon-full/web-authenticated/validate-findings workflows. Phase 11 adds the engagement graph/coverage/intents, planner-worker hunt loop, and Wave C recording proxy (loopback, scope-bound, operator CA never auto-installed) with proof binding (validated requires proof) and the replay-diff retester.\n\n\
 Exit codes: 0 success · 1 general error · 2 usage/config/not-found error · \
 3 policy/scope block · 4 budget/context hard stop · 5 provider error · \
 6 tool/no-progress/limit · 130 user interrupt · 141 broken pipe (SIGPIPE).\n\n\
@@ -433,6 +434,18 @@ enum Command {
         #[command(flatten)]
         args: Box<hunt::HuntArgs>,
     },
+    /// Recording proxy: ca init/show, run (loopback, scope-bound),
+    /// captures (Phase 11 Wave C; zero LLM calls)
+    Proxy {
+        #[command(subcommand)]
+        action: proxy_cli::ProxyAction,
+    },
+    /// Proof binding: bind/list recorded request/response proof
+    /// (verbatim-quote checked; required for validated, DH-10)
+    Proof {
+        #[command(subcommand)]
+        action: proxy_cli::ProofAction,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -768,6 +781,8 @@ fn run(cli: &Cli) -> CliResult<u8> {
         Some(Command::Graph { action }) => phase11_cli::graph_command(cli, action),
         Some(Command::Intent { action }) => phase11_cli::intent_command(cli, action),
         Some(Command::Hunt { args }) => hunt::hunt_command(cli, args),
+        Some(Command::Proxy { action }) => proxy_cli::proxy_command(cli, action),
+        Some(Command::Proof { action }) => proxy_cli::proof_command(cli, action),
         Some(Command::Config { action }) => config_command(cli, action),
         Some(Command::Usage { session, since }) => usage_command(cli, session, since),
         Some(Command::Chat {

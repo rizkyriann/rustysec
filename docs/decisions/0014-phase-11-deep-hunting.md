@@ -209,3 +209,110 @@ intrusive dalfox proposed but never executed (0 runs), resume
 executes 0 duplicate intents, tiny budget exits 4, scope mismatch
 exits 3, planner provider tokens = 0 in deterministic mode.
 Deferred: Waves C–F unchanged.
+
+## Wave C — recording proxy, proof binding, retester (2026-12-11)
+
+Implemented plan §6 (steps 11.6–11.7): in-process loopback
+scope-bound HTTP/HTTPS recording proxy, operator CA, checked
+proof binding, DH-10 promotion gate, replay-diff retester,
+report proof citations. Mock/fixture verified (local fixture
+servers only, incl. HTTPS MITM against a fixture TLS upstream);
+no live target, no provider key, zero LLM calls. Operator skill
+collection not modified. `docs/proxy.md` is the operator guide.
+
+### TLS dependency evaluation (DH-19)
+
+- rustls 0.23 + rustls-pki-types + rustls-native-certs were
+  already in the tree via reqwest (aws-lc-rs provider); making
+  them direct adds zero crates and no second crypto stack.
+- rcgen 0.14.12 is the only genuinely new dependency (trimmed
+  to ring+pem; compiled additions: rcgen, pem, yasna, base64,
+  ring; x509-parser & friends appear in Cargo.lock as optional
+  rcgen deps but are not compiled). Justification: CA/leaf
+  certificate generation; hand-rolling X.509 DER + signing in a
+  security tool is worse. cargo-audit clean (see below).
+- Sync threaded proxy on rustls blocking streams; no tokio in
+  the tools crate, no hyper.
+
+### Proxy (DH-8/DH-9)
+
+- Loopback bind enforced in Rust (non-loopback refused);
+  peer-loopback check as defense in depth. Every forwarded
+  request scope-checked (HTTP absolute/origin form; HTTPS
+  inside CONNECT with Host == CONNECT authority); exclusions
+  win; out-of-scope = local 403 + blocked capture + audit,
+  never forwarded. DNS-rebinding guard: scope hostname
+  resolving private/loopback blocked unless that IP is itself
+  in scope. Per-host rate ceiling ≤10 req/s (429, not
+  forwarded). Smuggling shapes refused (CL+TE, conflicting CL,
+  obs-fold, userinfo authority). ≤32 concurrent connections.
+- Full HTTPS MITM (Appendix C Q1 resolved: not metadata-only):
+  operator CA from `proxy ca init` (0700 dir, cert 0644, key
+  0600, overwrite refused without --force, group/world-readable
+  key refused at run). Never auto-installed; per-tool CA flags
+  documented. Without `--ca-dir`, CONNECT = typed 501 +
+  blocked capture. Client handshake failure (pinning/CA not
+  trusted) recorded blocked with disclosure, never downgraded.
+  Only `proxy ca init` CAs load (issuer DN reconstructed; no
+  x509-parser dep) — foreign CA PEMs refused typed.
+- Upstream TLS verified vs system roots + optional
+  `--upstream-ca` lab bundle; no insecure mode; failure = 502.
+- Redaction before persistence: credential headers, sensitive
+  query/form/session/csrf/auth fields, exact credential values
+  echoed in bodies, generic secret corpus; binary bodies as
+  length+SHA-256. Recording cap 1 MiB/message (truncation
+  disclosed); forwarded bodies buffered (req 16 MiB / resp
+  32 MiB caps). Proxy never injects auth. Captures persist as
+  evidence (0600) + `captures` rows (migration 0006, schema
+  v6) and upsert endpoint/parameter graph assets. HTTP/1.1
+  only (ALPN http/1.1); WebSocket/h2c upgrades refused typed.
+- Run approval: network-active single run (`--yes` /
+  interactive / fail-closed non-interactive), engagement
+  scope-hash verified, audit `proxy_started/stopped/denied`,
+  Ctrl-C graceful stop, `--max-requests/--max-seconds` bounds.
+
+### Proof binding + promotion gate (DH-10)
+
+- `proof bind` requires a forwarded capture and a verbatim
+  quote literally present in the recorded redacted response;
+  secret-shaped quotes refused. Proof rows gain `capture_id`.
+- `validated` now requires a proof row in storage: bare
+  evidence IDs and `--force` do not promote, new findings
+  cannot be born validated/reported/resolved, merge moves
+  proof/retests to the survivor. `findings validate`
+  promotion writes a validation-source proof row, so every
+  newly validated finding is proof-bound. Legacy validated
+  rows without proof get a report completeness warning.
+- Reports cite proof IDs/source/capture/quote (Markdown/HTML/
+  JSON); redaction gate unchanged.
+
+### Retester
+
+- `findings retest` replays the recorded request: scope +
+  engagement hash re-checked, intrusive approve-each
+  (`--yes`/interactive/fail-closed, `--dry-run` sends zero),
+  recorded credentials never replayed (redacted at capture) —
+  `--auth` re-supplies from the vault with binding validation.
+  Truncated recordings refuse replay. Deterministic diff
+  (status/length/quote): still-vulnerable / fixed /
+  inconclusive, conservative (status change or wild length
+  change = inconclusive, never false-fixed). Replay persists
+  as capture + `retests` row; finding status never auto-changes.
+
+### Deferred (disclosed, not faked)
+
+`scan`/`hunt --proxy` adapter plumbing (operator-run tools use
+their own proxy/CA flags meanwhile), WebSocket/h2c recording,
+streaming bodies beyond buffer caps, foreign-CA loading, TUI
+proof viewer (Wave F), coverage/proof report sections beyond
+proof citations (Wave F). Waves D–F unchanged.
+
+### Verification (mock/fixture)
+
+352 tests (342 + 10: 7 proxy unit/integration incl. HTTPS MITM
++ verified upstream, scope block, rate ceiling, smuggling
+shape, redaction corpus, retester diff; 2 storage
+proof/capture; 1 CLI e2e CA→proxy→capture→proof→validated→
+retest→report), clippy `-D warnings` clean, fmt clean,
+cargo-audit clean (318 lockfile deps, --deny warnings).
+Release binary 18.5 MiB (19,390,840 bytes).

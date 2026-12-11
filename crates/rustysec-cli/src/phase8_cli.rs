@@ -12,8 +12,8 @@ use rustysec_providers::{
     CompletionRequest, LlmProvider, Message, OpenAiCompatibleProvider, ProviderSettings,
 };
 use rustysec_report::model::{
-    EvidenceMeta, Narrative, Report, ReportData, ReportFormat, ReportOptions, ReportType,
-    ToolMethod, assemble, sha256_hex,
+    EvidenceMeta, Narrative, ProofMeta, Report, ReportData, ReportFormat, ReportOptions,
+    ReportType, ToolMethod, assemble, sha256_hex,
 };
 use rustysec_report::narrative::{
     EXECUTIVE_SYSTEM, NarrativeMode, POLISH_SYSTEM, estimate_projection_tokens,
@@ -364,8 +364,30 @@ fn gather(
     coverage.auth_used = executions
         .iter()
         .any(|e| e.args_redacted_json.contains("auth_profile"));
+    // Wave C proof citations per finding (plan §6.2).
+    let mut proof_by_finding: BTreeMap<String, Vec<ProofMeta>> = BTreeMap::new();
+    for f in &findings {
+        if let Ok(proofs) = store.list_proof(&f.id) {
+            if !proofs.is_empty() {
+                proof_by_finding.insert(
+                    f.id.clone(),
+                    proofs
+                        .into_iter()
+                        .map(|p| ProofMeta {
+                            id: p.id,
+                            source: p.source,
+                            capture_id: p.capture_id,
+                            verbatim_quote: p.verbatim_quote,
+                            captured_at: p.captured_at,
+                        })
+                        .collect(),
+                );
+            }
+        }
+    }
     let report = assemble(
         ReportData {
+            proof_by_finding,
             findings,
             sessions,
             tasks,

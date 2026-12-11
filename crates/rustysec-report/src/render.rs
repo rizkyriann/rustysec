@@ -285,6 +285,22 @@ fn md_finding(out: &mut String, f: &ReportFinding, report: &Report, executive: b
             }
         }
     }
+    if !f.proof.is_empty() {
+        out.push_str("- Proof:\n");
+        for p in &f.proof {
+            out.push_str(&format!(
+                "  - `{}` source={} capture={} captured={}{}\n",
+                p.id,
+                escape_md(&p.source),
+                p.capture_id.as_deref().unwrap_or("-"),
+                p.captured_at,
+                p.verbatim_quote
+                    .as_ref()
+                    .map(|q| format!(" quote: \"{}\"", escape_md(q)))
+                    .unwrap_or_default()
+            ));
+        }
+    }
     out.push_str(&format!(
         "- Provenance: source={}{} · seen x{} (first {}, last {}){}\n",
         escape_md(&f.provenance.source_class),
@@ -787,6 +803,22 @@ fn html_finding(out: &mut String, f: &ReportFinding, report: &Report, executive:
         }
     }
     out.push_str("</p>\n");
+    if !f.proof.is_empty() {
+        out.push_str("<p>Proof: ");
+        for p in &f.proof {
+            out.push_str(&format!(
+                "<code>{}</code> source={} capture={}{} ",
+                escape_html(&p.id),
+                escape_html(&p.source),
+                escape_html(p.capture_id.as_deref().unwrap_or("-")),
+                p.verbatim_quote
+                    .as_ref()
+                    .map(|q| format!(" quote: \"{}\"", escape_html(q)))
+                    .unwrap_or_default()
+            ));
+        }
+        out.push_str("</p>\n");
+    }
     let refs = references_of(f);
     if !refs.is_empty() {
         out.push_str("<p>References (operator-recorded): ");

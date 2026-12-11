@@ -52,6 +52,18 @@ crossterm = { version = "=0.29.0", default-features = false, features = ["event-
 # output in a security tool is worse than this small dependency.
 quick-xml = { version = "=0.42.0", default-features = false }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "json", "std"] }
+# Phase 11 Wave C (DH-8/DH-9/DH-19): recording-proxy TLS. rustls +
+# rustls-pki-types + rustls-native-certs are already in the tree via
+# reqwest (same aws-lc-rs provider, no second crypto stack); making
+# them direct adds zero crates. rcgen is the only genuinely new
+# dependency (verified crates.io 2026-12-11: 0.14.12; trimmed to
+# ring+pem, pulling only pem/yasna/base64 new): CA/leaf certificate
+# generation for the operator CA. Hand-rolling X.509 DER + signing
+# in a security tool is worse than this small maintained crate.
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
+rustls-pki-types = "1.14"
+rustls-native-certs = "0.8"
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 
 [profile.release]
 strip = true
