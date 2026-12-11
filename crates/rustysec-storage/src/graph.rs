@@ -1849,13 +1849,31 @@ impl Store {
 
     /// Crash/resume recovery: claimed/running intents from a dead
     /// run return to approved (attempts already counted at claim).
+    /// Blocked intents (tool unavailable, host paused, approval
+    /// denied) also requeue on a fresh operator-initiated run —
+    /// otherwise a transient block stalls the engagement forever
+    /// (live DVWA verification, 2026-12-11). Intrusive blocked
+    /// intents return to proposed so approve-each is re-asked.
     /// Approvals are never carried by this — intent approval is
     /// queue state, tool-call approval is re-asked at the gate.
     pub fn requeue_stale_intents(&self, engagement_id: &str) -> Result<u64, StorageError> {
-        let changed = self.conn.execute(
+        let now = rustysec_core::now_rfc3339();
+        let mut changed = self.conn.execute(
             "UPDATE intents SET status = 'approved', claimed_by = NULL, updated_at = ?2
              WHERE engagement_id = ?1 AND status IN ('claimed','running')",
-            params![engagement_id, rustysec_core::now_rfc3339()],
+            params![engagement_id, now],
+        )? as u64;
+        changed += self.conn.execute(
+            "UPDATE intents SET status = 'approved', claimed_by = NULL, updated_at = ?2
+             WHERE engagement_id = ?1 AND status = 'blocked'
+               AND risk_class != 'intrusive'",
+            params![engagement_id, now],
+        )? as u64;
+        changed += self.conn.execute(
+            "UPDATE intents SET status = 'proposed', claimed_by = NULL, updated_at = ?2
+             WHERE engagement_id = ?1 AND status = 'blocked'
+               AND risk_class = 'intrusive'",
+            params![engagement_id, now],
         )? as u64;
         if changed > 0 {
             self.audit_graph(
@@ -2317,6 +2335,22 @@ mod tests {
             !store.requeue_failed_intent(&intr.id, 2).unwrap(),
             "attempt cap"
         );
+        // Blocked intents requeue on a fresh run (transient tool
+        // unavailability must not stall the engagement); intrusive
+        // blocked returns to proposed for approve-each.
+        store
+            .finish_intent(&low.id, "blocked", None, Some("tool unavailable"))
+            .unwrap();
+        let (intr2, _) = store
+            .propose_intent(&eng.id, &mk("validate", "intrusive", 98, Some("ssrf")))
+            .unwrap();
+        store.approve_intent(&intr2.id).unwrap();
+        store
+            .finish_intent(&intr2.id, "blocked", None, Some("host paused"))
+            .unwrap();
+        assert_eq!(store.requeue_stale_intents(&eng.id).unwrap(), 2);
+        assert_eq!(store.get_intent(&low.id).unwrap().status, "approved");
+        assert_eq!(store.get_intent(&intr2.id).unwrap().status, "proposed");
         // Finally-failed intents coalesce on re-proposal within the
         // dedup TTL (planner must not retry every round).
         let (reproposed, deduped) = store

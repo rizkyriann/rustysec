@@ -2951,7 +2951,14 @@ fn phase11_wave_b_hunt_loop_fake_tools_resume_budget() {
     ]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let summary: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
-    assert_eq!(summary["stats"]["intents_executed"], 0, "{summary}");
+    // A previously blocked intent may be retried once on resume
+    // (transient blocks must not stall the engagement) but it
+    // blocks again without executing any tool (run counts below).
+    assert!(
+        summary["stats"]["intents_executed"].as_u64().unwrap() <= 1,
+        "{summary}"
+    );
+    assert_eq!(summary["stats"]["intents_done"], 0, "{summary}");
     assert_eq!(
         (
             runs("subfinder"),

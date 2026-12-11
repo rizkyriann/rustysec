@@ -2528,7 +2528,7 @@ pub fn hunt_command(cli: &Cli, args: &HuntArgs) -> CliResult<u8> {
     };
     if requeued > 0 {
         stats.disclose(format!(
-            "{requeued} claimed/running intent(s) from a previous run requeued; approvals not carried"
+            "{requeued} claimed/running/blocked intent(s) from a previous run requeued; approvals not carried"
         ));
     }
 

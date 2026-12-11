@@ -89,8 +89,10 @@ summary (`hunt-summary/v1` with `--json`) and a resumable state.
   `--max-seconds`, and `--coverage-target` are additional stop
   conditions; Ctrl-C stops between intents.
 - **Resume.** `hunt resume` re-validates the scope hash (mismatch
-  exits 3, zero provider calls), requeues claimed/running intents
-  from a dead run, and builds a fresh gate — approvals are never
+  exits 3, zero provider calls), requeues claimed/running/blocked intents
+  from a dead run (blocked intrusive returns to proposed;
+  a transient tool-unavailable block must not stall the
+  engagement), and builds a fresh gate — approvals are never
   carried. Done and finally-failed intents coalesce within the
   24h freshness TTL, so
   resume does not re-execute finished work. Failed intents retry
