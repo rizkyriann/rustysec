@@ -28,12 +28,12 @@ use std::time::{Duration, Instant};
 pub const MAX_TARGETS: usize = 256;
 pub const NUCLEI_EXCLUDED_TAGS: &str = "dos,fuzz,intrusive,exploit,brute-force";
 pub const NUCLEI_ALLOWED_TAGS: &str = "cve,misconfig,exposure,tech,ssl,dns";
-/// Hunting profile tags: the default profile's `cve` tag alone
-/// matches thousands of templates (live DVWA: default profile did
-/// not finish in 15 min). Hunt runs exposure/misconfig/panel/tech
-/// plus operator/model-supplied technology slugs (validated), which
-/// pull that stack's CVE templates without the whole CVE corpus.
-pub const NUCLEI_HUNT_TAGS: &str = "exposure,misconfig,panel,tech";
+/// Hunting profile tags: the default profile's tag set matches
+/// ~8.2k of 14.5k local templates (live DVWA: default did not
+/// finish in 15 min at lab rate). Hunt runs exposure/misconfig at
+/// severity >= low plus validated technology slugs (which pull
+/// that stack's CVE templates): ~1.9k templates, ~78% fewer.
+pub const NUCLEI_HUNT_TAGS: &str = "exposure,misconfig";
 
 // ------------------------------------------------------------- settings
 
@@ -2102,7 +2102,7 @@ impl Tool for NucleiScan {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "nuclei_scan",
-            description: "Run nuclei templates (allowlisted tags, no OAST; hunt = fast exposure/misconfig/panel/tech subset + technology slugs; sqli/ssti profiles intrusive) against in-scope targets.",
+            description: "Run nuclei templates (allowlisted tags, no OAST; hunt = fast exposure/misconfig subset + technology slugs; sqli/ssti profiles intrusive) against in-scope targets.",
             parameters: json!({"type":"object","properties":{
                 "targets":{"type":"array","items":{"type":"string"},"maxItems":256},
                 "profile":{"type":"string","enum":["default","hunt","custom","sqli","ssti"],"default":"default"},
@@ -2229,7 +2229,7 @@ fn run_nuclei(
     };
     let target_s = target_file.to_string_lossy().to_string();
     // Wave E intrusive profiles keep the ≤10 req/s ceiling.
-    let rate = if matches!(profile, "sqli" | "ssti" | "hunt") {
+    let rate = if matches!(profile, "sqli" | "ssti") {
         adapter.rate_capped_10(ctx).to_string()
     } else {
         adapter.rate(ctx).to_string()
@@ -2249,6 +2249,11 @@ fn run_nuclei(
     // redirect following. Templates are user-installed only; there
     // is no download/update path in this code.
     let concurrency = if profile == "hunt" { "25" } else { "10" };
+    let severity = if profile == "hunt" {
+        "low,medium,high,critical"
+    } else {
+        "info,low,medium,high,critical"
+    };
     let mut argv: Vec<&str> = vec![
         "-l",
         &target_s,
@@ -2265,7 +2270,7 @@ fn run_nuclei(
         "-bs",
         "10",
         "-severity",
-        "info,low,medium,high,critical",
+        severity,
         "-etags",
         &excluded_tags,
         "-disable-redirects",
@@ -2944,7 +2949,7 @@ mod tests {
         assert_eq!(out.envelope.status, crate::envelope::Status::Ok);
         let argv_log = std::fs::read_to_string(dir.path().join("argv.log")).unwrap();
         for flag in [
-            "exposure,misconfig,panel,tech,php,apache",
+            "exposure,misconfig,php,apache",
             "-timeout",
             "-retries",
             "-c 25",
