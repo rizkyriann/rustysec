@@ -74,6 +74,14 @@ pub struct ExternalSettings {
     /// can run against a local fixture server. Operator config
     /// never sets this; production is always https://crt.sh.
     pub crtsh_base_url: Option<String>,
+    /// Phase 11 Wave E second operator auth profile (`--auth-b`,
+    /// DH-16): IDOR two-account comparison only. Never model-set.
+    pub auth_b: Option<std::sync::Arc<crate::auth::AuthMaterial>>,
+    /// Phase 11 Wave E operator-owned SSRF callback base URL
+    /// (`tools.ssrf_callback_url`, DH-14). `None` = native
+    /// loopback listener. Public OAST is denied at config
+    /// validation and re-checked at prepare time.
+    pub ssrf_callback_url: Option<String>,
 }
 impl Default for ExternalSettings {
     fn default() -> Self {
@@ -96,6 +104,8 @@ impl Default for ExternalSettings {
             jsluice_path: None,
             param_wordlist: None,
             crtsh_base_url: None,
+            auth_b: None,
+            ssrf_callback_url: None,
         }
     }
 }
@@ -296,12 +306,87 @@ const DEFS: &[AdapterDef] = &[
         cache_class: "active-network",
         install_hint: "built-in typed parameter probe; no binary required (optional tools.param_wordlist)",
     },
+    // Phase 11 Wave E active validation (plan §8, DH-14..DH-17).
+    // All intrusive approve-each, detection-only, no cache.
+    AdapterDef {
+        tool: "ssrf_probe",
+        binary: "typed probe (native)",
+        version_args: &[],
+        min_version: (0, 0, 0),
+        risk_class: RiskClass::Intrusive,
+        cache_class: "none (active payloads)",
+        install_hint: "built-in SSRF callback probe; loopback listener by default, or set tools.ssrf_callback_url to an operator-owned listener (public OAST denied)",
+    },
+    AdapterDef {
+        tool: "ssti_probe",
+        binary: "typed probe (native)",
+        version_args: &[],
+        min_version: (0, 0, 0),
+        risk_class: RiskClass::Intrusive,
+        cache_class: "none (active payloads)",
+        install_hint: "built-in SSTI arithmetic-canary differential probe; no binary required",
+    },
+    AdapterDef {
+        tool: "sqlmap_detect",
+        binary: "sqlmap",
+        version_args: &["--version"],
+        min_version: (1, 8, 0),
+        risk_class: RiskClass::Intrusive,
+        cache_class: "none (active payloads)",
+        install_hint: "install sqlmap yourself (https://sqlmap.org; GPL-2.0 subprocess only, never bundled) and ensure it is on PATH or set tools.sqlmap_path",
+    },
+    AdapterDef {
+        tool: "idor_probe",
+        binary: "typed probe (native)",
+        version_args: &[],
+        min_version: (0, 0, 0),
+        risk_class: RiskClass::Intrusive,
+        cache_class: "none (active payloads)",
+        install_hint: "built-in IDOR two-account read-only probe; requires --auth <profile-a> and --auth-b <profile-b>",
+    },
+    AdapterDef {
+        tool: "race_probe",
+        binary: "typed probe (native)",
+        version_args: &[],
+        min_version: (0, 0, 0),
+        risk_class: RiskClass::Intrusive,
+        cache_class: "none (active payloads)",
+        install_hint: "built-in bounded race differential probe; no binary required",
+    },
+    AdapterDef {
+        tool: "cache_probe",
+        binary: "typed probe (native)",
+        version_args: &[],
+        min_version: (0, 0, 0),
+        risk_class: RiskClass::Intrusive,
+        cache_class: "none (active payloads)",
+        install_hint: "built-in cache-key/header differential probe (unique cache-busters, never poisons shared caches)",
+    },
+    AdapterDef {
+        tool: "smuggling_probe",
+        binary: "typed probe (native)",
+        version_args: &[],
+        min_version: (0, 0, 0),
+        risk_class: RiskClass::Intrusive,
+        cache_class: "none (active payloads)",
+        install_hint: "built-in request-smuggling safe differential probe (no desync payloads, DH-17)",
+    },
 ];
 
 /// Wave D adapters implemented in Rust (typed probes / native
 /// sources); no external binary is required, so detection is
 /// `BuiltIn` unless the operator disabled the tool.
-pub const BUILTIN_ADAPTERS: &[&str] = &["cert_mining", "js_analyze", "param_discover"];
+pub const BUILTIN_ADAPTERS: &[&str] = &[
+    "cert_mining",
+    "js_analyze",
+    "param_discover",
+    "ssrf_probe",
+    "ssti_probe",
+    "idor_probe",
+    "race_probe",
+    "cache_probe",
+    "smuggling_probe",
+];
 
 pub fn adapter_defs() -> Vec<(&'static str, &'static str)> {
     DEFS.iter().map(|d| (d.tool, d.binary)).collect()
@@ -671,15 +756,37 @@ impl Adapter {
             .auth
             .as_ref()
             .map(|material| crate::AuthBinding {
-                material: material.clone(),
+                materials: vec![material.clone()],
                 targets: targets.to_vec(),
             })
+    }
+    /// Wave E IDOR (DH-16): both operator profiles bound for
+    /// gate-side validation before approval.
+    pub(crate) fn auth_binding_two(&self, targets: &[String]) -> Option<crate::AuthBinding> {
+        match (&self.settings.auth, &self.settings.auth_b) {
+            (Some(a), Some(b)) => Some(crate::AuthBinding {
+                materials: vec![a.clone(), b.clone()],
+                targets: targets.to_vec(),
+            }),
+            _ => self.auth_binding(targets),
+        }
     }
     pub(crate) fn auth_cache_extra(&self) -> Vec<String> {
         match &self.settings.auth {
             Some(material) => vec![material.cache_key_component()],
             None => Vec::new(),
         }
+    }
+    /// Scrub both profiles' material from text (Wave E IDOR).
+    pub(crate) fn scrub_auth(&self, text: &str) -> String {
+        let mut out = text.to_string();
+        if let Some(material) = &self.settings.auth {
+            out = material.scrub(&out);
+        }
+        if let Some(material) = &self.settings.auth_b {
+            out = material.scrub(&out);
+        }
+        out
     }
 }
 
@@ -694,6 +801,12 @@ pub(crate) fn with_auth_label(adapter: &Adapter, mut normalized: Value) -> Value
             "auth_profile".into(),
             Value::String(material.label().to_string()),
         );
+        if let Some(material_b) = &adapter.settings.auth_b {
+            obj.insert(
+                "auth_profile_b".into(),
+                Value::String(material_b.label().to_string()),
+            );
+        }
     }
     normalized
 }
@@ -1970,10 +2083,10 @@ impl Tool for NucleiScan {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "nuclei_scan",
-            description: "Run nuclei templates (allowlisted tags, no OAST) against in-scope host/host:port/URL targets.",
+            description: "Run nuclei templates (allowlisted tags, no OAST; sqli/ssti profiles intrusive) against in-scope targets.",
             parameters: json!({"type":"object","properties":{
                 "targets":{"type":"array","items":{"type":"string"},"maxItems":256},
-                "profile":{"type":"string","enum":["default","custom"],"default":"default"},
+                "profile":{"type":"string","enum":["default","custom","sqli","ssti"],"default":"default"},
                 "revalidate":{"type":"boolean","default":false}},
                 "required":["targets"],"additionalProperties":false}),
             risk_class: RiskClass::NetworkActive,
@@ -1992,13 +2105,17 @@ impl Tool for NucleiScan {
     fn prepare(&self, args: &Value) -> Result<PreparedCall, ToolError> {
         let a: NucleiArgs = serde_json::from_value(args.clone())
             .map_err(|e| ToolError::validation(format!("invalid arguments: {e}")))?;
-        if !matches!(a.profile.as_str(), "default" | "custom") {
-            return Err(ToolError::validation("profile must be default|custom"));
+        if !matches!(a.profile.as_str(), "default" | "custom" | "sqli" | "ssti") {
+            return Err(ToolError::validation(
+                "profile must be default|custom|sqli|ssti",
+            ));
         }
         let targets = validate_targets(&a.targets)?;
         let adapter = self.0.clone();
-        // Custom template sets are intrusive + approval every run (D5-9).
-        let risk = if a.profile == "custom" {
+        // Custom template sets are intrusive + approval every run
+        // (D5-9); Wave E sqli/ssti tag profiles are intrusive
+        // approve-each detection runs (plan §8.2/§8.3 tier 1).
+        let risk = if matches!(a.profile.as_str(), "custom" | "sqli" | "ssti") {
             RiskClass::Intrusive
         } else {
             RiskClass::NetworkActive
@@ -2078,7 +2195,21 @@ fn run_nuclei(
         Err(e) => return ToolOutcome::error(ErrorCode::Scope, e),
     };
     let target_s = target_file.to_string_lossy().to_string();
-    let rate = adapter.rate(ctx).to_string();
+    // Wave E intrusive profiles keep the ≤10 req/s ceiling.
+    let rate = if matches!(profile, "sqli" | "ssti") {
+        adapter.rate_capped_10(ctx).to_string()
+    } else {
+        adapter.rate(ctx).to_string()
+    };
+    // Excluded tags: base set always; sqli additionally excludes
+    // blind/time-based/OAST templates (detection-only, no delay
+    // probes), ssti excludes OAST/OOB (public OAST denied, DH-14;
+    // -ni below also disables interactsh entirely).
+    let excluded_tags = match profile {
+        "sqli" => format!("{NUCLEI_EXCLUDED_TAGS},blind,time-based-sqli,oast,oob"),
+        "ssti" => format!("{NUCLEI_EXCLUDED_TAGS},oast,oob"),
+        _ => NUCLEI_EXCLUDED_TAGS.to_string(),
+    };
     // Governance flags always injected (D5-7/D5-8/D5-9): no OAST
     // (-ni), omit raw req/resp, no update check, tag allowlist +
     // excluded intrusive classes, rate/concurrency caps, no
@@ -2102,12 +2233,25 @@ fn run_nuclei(
         "-severity",
         "info,low,medium,high,critical",
         "-etags",
-        NUCLEI_EXCLUDED_TAGS,
+        &excluded_tags,
         "-disable-redirects",
     ];
-    if profile == "default" {
-        argv.push("-tags");
-        argv.push(NUCLEI_ALLOWED_TAGS);
+    match profile {
+        "default" => {
+            argv.push("-tags");
+            argv.push(NUCLEI_ALLOWED_TAGS);
+        }
+        // Wave E tier-1 detection profiles (plan §8.2/§8.3):
+        // exactly one vuln-class tag, nothing model-chosen.
+        "sqli" => {
+            argv.push("-tags");
+            argv.push("sqli");
+        }
+        "ssti" => {
+            argv.push("-tags");
+            argv.push("ssti");
+        }
+        _ => {}
     }
     let templates_s;
     if let Some(dir) = &templates_dir {
@@ -2158,7 +2302,7 @@ fn run_nuclei(
         Some(material) => material.scrub_bytes(&out.stdout),
         None => out.stdout.clone(),
     };
-    match parse_nuclei(&stdout, scope) {
+    match parse_nuclei_profile(&stdout, scope, profile, intent) {
         Ok(mut outcome) => {
             outcome.exit_status = out.exit_status;
             outcome.raw_truncated = out.stdout_truncated;
@@ -2186,6 +2330,18 @@ fn run_nuclei(
 pub fn parse_nuclei(
     bytes: &[u8],
     scope: &crate::scope::NetworkScope,
+) -> Result<ToolOutcome, String> {
+    parse_nuclei_profile(bytes, scope, "default", &[])
+}
+
+/// Wave E: sqli/ssti tag profiles are class-precise — a completed
+/// run with no finding for a target earns a tested-clean coverage
+/// signal for exactly that class (never for default/custom).
+pub fn parse_nuclei_profile(
+    bytes: &[u8],
+    scope: &crate::scope::NetworkScope,
+    profile: &str,
+    intent: &[String],
 ) -> Result<ToolOutcome, String> {
     let (records, malformed, capped) = parse_jsonl(bytes, 50_000);
     let mut findings = Vec::new();
@@ -2275,6 +2431,54 @@ pub fn parse_nuclei(
             }
         }
     }
+    if matches!(profile, "sqli" | "ssti") {
+        for target in intent {
+            if !scope.verdict(target).allowed() {
+                continue;
+            }
+            if let Some(endpoint) = obs::observe_endpoint(
+                &mut observations,
+                target,
+                json!({"source": "nuclei_scan", "profile": profile}),
+            ) {
+                let has_finding = observations
+                    .coverage
+                    .iter()
+                    .any(|c| c.asset == endpoint && c.vuln_class == profile && c.finding);
+                if !has_finding {
+                    observations.coverage.push(obs::CoverageSignal {
+                        asset: endpoint,
+                        vuln_class: profile.to_string(),
+                        finding: false,
+                    });
+                }
+            }
+        }
+    }
+    if matches!(profile, "sqli" | "ssti") {
+        for target in intent {
+            if !scope.verdict(target).allowed() {
+                continue;
+            }
+            if let Some(endpoint) = obs::observe_endpoint(
+                &mut observations,
+                target,
+                json!({"source": "nuclei_scan", "profile": profile}),
+            ) {
+                let has_finding = observations
+                    .coverage
+                    .iter()
+                    .any(|c| c.asset == endpoint && c.vuln_class == profile && c.finding);
+                if !has_finding {
+                    observations.coverage.push(obs::CoverageSignal {
+                        asset: endpoint,
+                        vuln_class: profile.to_string(),
+                        finding: false,
+                    });
+                }
+            }
+        }
+    }
     let shown_findings: Vec<Value> = findings.into_iter().take(25).collect();
     let shown = shown_findings.len() as u64;
     let data = cap_data(
@@ -2327,6 +2531,7 @@ pub fn register_adapters(registry: &mut crate::Registry, settings: &ExternalSett
     crate::wave_b::register_wave_b(registry, settings);
     crate::wave_c::register_wave_c(registry, settings);
     crate::deep_recon::register_deep_recon(registry, settings);
+    crate::active_validation::register_active_validation(registry, settings);
 }
 
 #[cfg(test)]

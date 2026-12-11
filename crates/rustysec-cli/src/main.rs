@@ -80,6 +80,8 @@ pub(crate) struct ChatOptions {
     pub(crate) require_scope: bool,
     /// Phase 10 Wave A operator auth profile label (`--auth`).
     pub(crate) auth_profile: Option<String>,
+    /// Phase 11 Wave E second auth profile (`--auth-b`, IDOR).
+    pub(crate) auth_b_profile: Option<String>,
     /// Phase 11 Wave A engagement id/name (`--engagement`): binds
     /// graph writes + finding links; scope hash must match.
     pub(crate) engagement: Option<String>,
@@ -97,7 +99,7 @@ skills (no catalog is shipped), enforced token budgets with soft warnings and ha
 budgeted context assembly with deterministic compression, a persistent tool-output cache \
 with age disclosure, evidence-slice retrieval, approval prompts, scope enforcement, a basic \
 guided audit command, configuration management, and token/cost usage reporting by phase/task \
-with cache and estimator statistics. Phase 6 adds session list/show/resume/delete/export/import, a durable findings store, explicit long-term memory, and data status/check/prune/backup/restore/audit-verify (offline). Phase 5 adds external adapters (gitleaks, semgrep, subfinder, httpx, nuclei; user-installed only), a guided scan command, and tools list|doctor. Phase 10 Wave A adds nmap/katana adapters and an auth-session vault (auth add|list|show|forget; scan/chat --auth <profile>, header values never model-visible). Wave B adds ffuf/whatweb/trivy adapters (operator wordlist + volume estimate, aggression-gated fingerprinting, offline-DB local SCA/misconfig). Wave C adds the dalfox_xss adapter (dalfox v3, reflected-only default, intrusive approve-each, no cache) and the findings validation engine (findings validate: safe deterministic re-probes, promotion only with probe evidence, zero LLM calls). Wave D adds the knowledge layer: skill reference indexing/slicing (skills show/explain, --reference <skill>:<file>#<section>), deterministic CWE/CVE mapping, engagement prioritization (findings prioritize), and coverage-gap disclosure (findings coverage, scan/report), plus recon-full/web-authenticated/validate-findings workflows. Phase 11 adds the engagement graph/coverage/intents, planner-worker hunt loop, Wave C recording proxy (loopback, scope-bound, operator CA never auto-installed) with proof binding (validated requires proof) and the replay-diff retester, and Wave D deep recon (archive_urls/gau, cert_mining/crt.sh native, dns_resolve/dnsx + takeover candidates, js_analyze + optional offline jsluice, param_discover typed probe, ffuf vhost mode).\n\n\
+with cache and estimator statistics. Phase 6 adds session list/show/resume/delete/export/import, a durable findings store, explicit long-term memory, and data status/check/prune/backup/restore/audit-verify (offline). Phase 5 adds external adapters (gitleaks, semgrep, subfinder, httpx, nuclei; user-installed only), a guided scan command, and tools list|doctor. Phase 10 Wave A adds nmap/katana adapters and an auth-session vault (auth add|list|show|forget; scan/chat --auth <profile>, header values never model-visible). Wave B adds ffuf/whatweb/trivy adapters (operator wordlist + volume estimate, aggression-gated fingerprinting, offline-DB local SCA/misconfig). Wave C adds the dalfox_xss adapter (dalfox v3, reflected-only default, intrusive approve-each, no cache) and the findings validation engine (findings validate: safe deterministic re-probes, promotion only with probe evidence, zero LLM calls). Wave D adds the knowledge layer: skill reference indexing/slicing (skills show/explain, --reference <skill>:<file>#<section>), deterministic CWE/CVE mapping, engagement prioritization (findings prioritize), and coverage-gap disclosure (findings coverage, scan/report), plus recon-full/web-authenticated/validate-findings workflows. Phase 11 adds the engagement graph/coverage/intents, planner-worker hunt loop, Wave C recording proxy (loopback, scope-bound, operator CA never auto-installed) with proof binding (validated requires proof) and the replay-diff retester, and Wave D deep recon (archive_urls/gau, cert_mining/crt.sh native, dns_resolve/dnsx + takeover candidates, js_analyze + optional offline jsluice, param_discover typed probe, ffuf vhost mode), and Wave E active validation (ssrf_probe operator callback, ssti_probe canary, sqlmap_detect + nuclei sqli/ssti tags, idor_probe two-account, race/cache/smuggling safe probes; all intrusive approve-each, detection-only).\n\n\
 Exit codes: 0 success · 1 general error · 2 usage/config/not-found error · \
 3 policy/scope block · 4 budget/context hard stop · 5 provider error · \
 6 tool/no-progress/limit · 130 user interrupt · 141 broken pipe (SIGPIPE).\n\n\
@@ -217,6 +219,9 @@ enum Command {
         /// model sees the label, never header values)
         #[arg(long = "auth")]
         auth: Option<String>,
+        /// Second auth profile label (Wave E IDOR two-account)
+        #[arg(long = "auth-b")]
+        auth_b: Option<String>,
         /// Engagement id/name: graph writes + coverage (Phase 11)
         #[arg(long = "engagement")]
         engagement: Option<String>,
@@ -251,7 +256,7 @@ enum Command {
     Scan {
         /// Target domain/host/URL (must be in the scope file)
         target: String,
-        /// Pin a scanner step (repeatable, executed deterministically by Rust before synthesis): subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl|ffuf_discover|whatweb_fingerprint|dalfox_xss|archive_urls|cert_mining|dns_resolve|js_analyze|param_discover
+        /// Pin a scanner step (repeatable, executed deterministically by Rust before synthesis): subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl|ffuf_discover|whatweb_fingerprint|dalfox_xss|archive_urls|cert_mining|dns_resolve|js_analyze|param_discover|ssrf_probe|ssti_probe|sqlmap_detect|idor_probe|race_probe|cache_probe|smuggling_probe
         #[arg(long = "tool")]
         tools: Vec<String>,
         /// Pre-approve a risk class for this run (repeatable)
@@ -274,6 +279,9 @@ enum Command {
         /// Auth profile label from `rustysec auth add` (authenticated scan)
         #[arg(long = "auth")]
         auth: Option<String>,
+        /// Second auth profile label (Wave E IDOR two-account)
+        #[arg(long = "auth-b")]
+        auth_b: Option<String>,
         /// Engagement id/name: graph writes + coverage (Phase 11)
         #[arg(long = "engagement")]
         engagement: Option<String>,
@@ -727,6 +735,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
             allow_missing_tools,
             references,
             auth,
+            auth_b,
             engagement,
             session,
             title,
@@ -759,6 +768,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
                 transcript_mode: transcript_flag(*store_transcript, *no_transcript),
                 require_scope: true,
                 auth_profile: auth.clone(),
+                auth_b_profile: auth_b.clone(),
                 engagement: engagement.clone(),
             },
         ),
@@ -798,6 +808,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
             allow_missing_tools,
             references,
             auth,
+            auth_b,
             engagement,
             session,
             title,
@@ -825,6 +836,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
                 transcript_mode: transcript_flag(*store_transcript, *no_transcript),
                 require_scope: false,
                 auth_profile: auth.clone(),
+                auth_b_profile: auth_b.clone(),
                 engagement: engagement.clone(),
             },
         ),
@@ -900,6 +912,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
                     transcript_mode: transcript_flag(*store_transcript, *no_transcript),
                     require_scope: false,
                     auth_profile: None,
+                    auth_b_profile: None,
                     engagement: engagement.clone(),
                 },
             )
@@ -1285,6 +1298,7 @@ pub(crate) fn external_settings_from_config(cfg: &rustysec_core::Config) -> Exte
         ("dalfox_xss", &cfg.tools.dalfox_path),
         ("archive_urls", &cfg.tools.gau_path),
         ("dns_resolve", &cfg.tools.dnsx_path),
+        ("sqlmap_detect", &cfg.tools.sqlmap_path),
     ] {
         if let Some(path) = path {
             settings
@@ -1343,6 +1357,7 @@ pub(crate) fn external_settings_from_config(cfg: &rustysec_core::Config) -> Exte
         .param_wordlist
         .as_ref()
         .map(|p| config_load::expand_home(p));
+    settings.ssrf_callback_url = cfg.tools.ssrf_callback_url.clone();
     settings
 }
 
@@ -1401,6 +1416,10 @@ fn tools_command(cli: &Cli, action: &ToolsAction) -> CliResult<u8> {
                 "ffuf_wordlist": rustysec_tools::wave_b::ffuf_wordlist_status(&settings),
                 "trivy_db": rustysec_tools::wave_b::trivy_db_status(&settings),
                 "jsluice": rustysec_tools::deep_recon::jsluice_status(&settings),
+                "ssrf_callback": match &settings.ssrf_callback_url {
+                    Some(url) => serde_json::json!({"mode": "operator-url", "host": url.split('/').nth(2).unwrap_or("")}),
+                    None => serde_json::json!({"mode": "loopback-listener"}),
+                },
             }))
             .unwrap()
         );
@@ -1485,6 +1504,15 @@ fn tools_command(cli: &Cli, action: &ToolsAction) -> CliResult<u8> {
             println!(
                 "jsluice: not installed (optional; js_analyze Rust extractor still runs; set tools.jsluice_path)"
             );
+        }
+        match &settings.ssrf_callback_url {
+            Some(url) => println!(
+                "ssrf callback: operator-owned listener configured ({}) — public OAST denied",
+                url.split('/').nth(2).unwrap_or("?")
+            ),
+            None => println!(
+                "ssrf callback: loopback lab listener (set tools.ssrf_callback_url to your own listener for remote engagements; public OAST denied)"
+            ),
         }
         println!(
             "rate cap: {} req/s injected (scope may lower); nuclei templates: {}; semgrep rules: {}",
@@ -1604,11 +1632,18 @@ pub(crate) fn guided_scan_plan_auth(
                 | "dns_resolve"
                 | "js_analyze"
                 | "param_discover"
+                | "ssrf_probe"
+                | "ssti_probe"
+                | "sqlmap_detect"
+                | "idor_probe"
+                | "race_probe"
+                | "cache_probe"
+                | "smuggling_probe"
         ) {
             return Err(CliError::new(
                 2,
                 format!(
-                    "unknown scanner tool '{tool}' (subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl|ffuf_discover|whatweb_fingerprint|dalfox_xss|archive_urls|cert_mining|dns_resolve|js_analyze|param_discover)"
+                    "unknown scanner tool '{tool}' (subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl|ffuf_discover|whatweb_fingerprint|dalfox_xss|archive_urls|cert_mining|dns_resolve|js_analyze|param_discover|ssrf_probe|ssti_probe|sqlmap_detect|idor_probe|race_probe|cache_probe|smuggling_probe)"
                 ),
             ));
         }
@@ -1617,7 +1652,7 @@ pub(crate) fn guided_scan_plan_auth(
                 return Err(CliError::new(
                     2,
                     format!(
-                        "unknown scanner tool '{tool}' (subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl|ffuf_discover|whatweb_fingerprint|dalfox_xss|archive_urls|cert_mining|dns_resolve|js_analyze|param_discover)"
+                        "unknown scanner tool '{tool}' (subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl|ffuf_discover|whatweb_fingerprint|dalfox_xss|archive_urls|cert_mining|dns_resolve|js_analyze|param_discover|ssrf_probe|ssti_probe|sqlmap_detect|idor_probe|race_probe|cache_probe|smuggling_probe)"
                     ),
                 ));
             }
@@ -1782,6 +1817,47 @@ pub(crate) fn guided_scan_plan_auth(
                         ));
                     }
                     serde_json::json!({"target": target, "method": "GET"})
+                }
+                // Wave E active-validation pins (plan §8): all
+                // intrusive approve-each at the gate; parameterized
+                // URL required for ssrf/ssti/sqlmap.
+                "ssrf_probe" | "ssti_probe" | "sqlmap_detect" => {
+                    if !target.contains("://") || !target.contains('?') {
+                        return Err(CliError::new(
+                            2,
+                            format!(
+                                "{tool} guided pin requires a parameterized http(s) URL target (e.g. http://127.0.0.1:8080/vuln/sqli/?id=1)"
+                            ),
+                        ));
+                    }
+                    serde_json::json!({"target": target, "method": "GET"})
+                }
+                "idor_probe" => {
+                    if !target.contains("://") {
+                        return Err(CliError::new(
+                            2,
+                            "idor_probe requires an http(s) URL target plus --auth <profile-a> --auth-b <profile-b>",
+                        ));
+                    }
+                    serde_json::json!({"target": target})
+                }
+                "race_probe" => {
+                    if !target.contains("://") {
+                        return Err(CliError::new(
+                            2,
+                            "race_probe requires an http(s) URL target",
+                        ));
+                    }
+                    serde_json::json!({"target": target, "method": "GET", "parallel": 5})
+                }
+                "cache_probe" | "smuggling_probe" => {
+                    if !target.contains("://") {
+                        return Err(CliError::new(
+                            2,
+                            format!("{tool} requires an http(s) URL target"),
+                        ));
+                    }
+                    serde_json::json!({"target": target})
                 }
                 // Intrusive single-target pin: reflected profile
                 // only via guided scan; stored profile is a
@@ -3648,6 +3724,27 @@ pub(crate) fn prepare_chat(
         }
         None => None,
     };
+    // Wave E second profile (IDOR two-account, DH-16): same
+    // binding pre-check; label only reaches model context.
+    let auth_b_material: Option<std::sync::Arc<rustysec_tools::auth::AuthMaterial>> = match &options
+        .auth_b_profile
+    {
+        Some(label) => {
+            let Some(scope) = &network_scope else {
+                return Err(CliError::new(
+                    3,
+                    "--auth-b requires a network scope file (--scope): profiles are bound to a scope hash",
+                ));
+            };
+            let vault = rustysec_tools::auth::AuthVault::new(&loaded.paths.data_dir);
+            let material = vault.load(label).map_err(|e| CliError::new(2, e))?;
+            material
+                .validate_binding(&scope.hash, &[], rustysec_tools::cache::now_epoch_seconds())
+                .map_err(|e| CliError::new(3, e))?;
+            Some(std::sync::Arc::new(material))
+        }
+        None => None,
+    };
     let mut scope_summary = match (&scope_path, &network_scope) {
         (Some(_path), Some(scope)) => format!(
             // No scope file path in model context (live DVWA finding:
@@ -4137,6 +4234,7 @@ pub(crate) fn prepare_chat(
     let gate = if tools_enabled {
         let mut external_settings = external_settings_from_config(cfg);
         external_settings.auth = auth_material.clone();
+        external_settings.auth_b = auth_b_material.clone();
         let mut gate = PolicyGate::new(
             phase5_registry(&external_settings),
             GateConfig {

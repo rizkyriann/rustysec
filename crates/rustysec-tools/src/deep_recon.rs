@@ -197,7 +197,71 @@ pub fn typed_fetch(
     timeout: Duration,
     max_body: usize,
 ) -> Result<FetchResponse, String> {
-    typed_fetch_inner(method, url, body, auth, scope, timeout, max_body, false)
+    typed_fetch_inner(
+        method,
+        url,
+        body,
+        auth,
+        scope,
+        timeout,
+        max_body,
+        false,
+        &[],
+        None,
+    )
+}
+
+/// Wave E typed fetch with Rust-built extra headers (cache
+/// differential canaries). Header names/values are allowlisted by
+/// the caller in Rust; model input never reaches this list.
+#[allow(clippy::too_many_arguments)]
+pub fn typed_fetch_headers(
+    method: &str,
+    url: &str,
+    body: Option<&str>,
+    auth: Option<&crate::auth::AuthMaterial>,
+    scope: Option<&crate::scope::NetworkScope>,
+    timeout: Duration,
+    max_body: usize,
+    extra_headers: &[(String, String)],
+) -> Result<FetchResponse, String> {
+    typed_fetch_inner(
+        method,
+        url,
+        body,
+        auth,
+        scope,
+        timeout,
+        max_body,
+        false,
+        extra_headers,
+        None,
+    )
+}
+
+/// Wave E raw-head typed fetch for the smuggling safe-differential
+/// profile: the caller (Rust code only) supplies the exact request
+/// head; transport still enforces scope rebinding guard, TLS
+/// verification, timeouts, and body caps. No body is sent.
+pub fn typed_fetch_custom(
+    url: &str,
+    request_head: &str,
+    scope: Option<&crate::scope::NetworkScope>,
+    timeout: Duration,
+    max_body: usize,
+) -> Result<FetchResponse, String> {
+    typed_fetch_inner(
+        "GET",
+        url,
+        None,
+        None,
+        scope,
+        timeout,
+        max_body,
+        false,
+        &[],
+        Some(request_head),
+    )
 }
 
 /// `allow_nonpublic` exists only for the crt.sh test-seam base
@@ -213,6 +277,8 @@ fn typed_fetch_inner(
     timeout: Duration,
     max_body: usize,
     allow_nonpublic: bool,
+    extra_headers: &[(String, String)],
+    raw_head: Option<&str>,
 ) -> Result<FetchResponse, String> {
     let parsed = parse_url(url)?;
     let addr = resolve_guarded(&parsed.host, parsed.port, scope, allow_nonpublic)?;
@@ -229,20 +295,30 @@ fn typed_fetch_inner(
     } else {
         format!("{}:{}", parsed.host, parsed.port)
     };
-    let mut head = format!(
-        "{method} {} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: rustysec-deep-recon/1\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
-        parsed.path_query
-    );
-    if let Some(material) = auth {
-        for (name, value) in material.header_pairs() {
-            head.push_str(&format!("{name}: {value}\r\n"));
+    let mut head = match raw_head {
+        Some(raw) => raw.to_string(),
+        None => {
+            let mut head = format!(
+                "{method} {} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: rustysec-deep-recon/1\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
+                parsed.path_query
+            );
+            if let Some(material) = auth {
+                for (name, value) in material.header_pairs() {
+                    head.push_str(&format!("{name}: {value}\r\n"));
+                }
+            }
+            for (name, value) in extra_headers {
+                head.push_str(&format!("{name}: {value}\r\n"));
+            }
+            if let Some(body) = body {
+                head.push_str("Content-Type: application/x-www-form-urlencoded\r\n");
+                head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+            }
+            head.push_str("\r\n");
+            head
         }
-    }
-    if let Some(body) = body {
-        head.push_str("Content-Type: application/x-www-form-urlencoded\r\n");
-        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    }
-    head.push_str("\r\n");
+    };
+    let _ = &mut head;
     let mut request = head.into_bytes();
     if let Some(body) = body {
         request.extend_from_slice(body.as_bytes());
@@ -400,19 +476,19 @@ fn decode_chunked(raw: &[u8], cap: usize) -> Vec<u8> {
 }
 
 /// Request pacer: rate ceiling shared by typed-probe loops.
-struct Pacer {
+pub(crate) struct Pacer {
     interval: Duration,
     last: Option<Instant>,
 }
 
 impl Pacer {
-    fn new(rate_per_second: u64) -> Self {
+    pub(crate) fn new(rate_per_second: u64) -> Self {
         Self {
             interval: Duration::from_millis(1000 / rate_per_second.clamp(1, 10)),
             last: None,
         }
     }
-    fn wait(&mut self) {
+    pub(crate) fn wait(&mut self) {
         if let Some(last) = self.last {
             let elapsed = last.elapsed();
             if elapsed < self.interval {
@@ -890,6 +966,8 @@ fn run_cert(adapter: &Adapter, domain: &str, ctx: &ToolContext) -> ToolOutcome {
             timeout,
             8 * 1024 * 1024,
             adapter.settings.crtsh_base_url.is_some(),
+            &[],
+            None,
         ) {
             Ok(resp) if matches!(resp.status, 301 | 302 | 307 | 308) && redirects < 2 => {
                 let Some(location) = resp.header("location").map(|s| s.to_string()) else {

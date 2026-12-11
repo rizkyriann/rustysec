@@ -7,6 +7,7 @@
 //! redacted `tool-result/v1` envelope. This crate never imports provider
 //! code — proposals arrive as plain data.
 
+pub mod active_validation;
 pub mod auth;
 pub mod cache;
 pub mod deep_recon;
@@ -201,7 +202,10 @@ pub struct PreparedCall {
 /// against, for gate-side binding validation (DX-12).
 #[derive(Clone)]
 pub struct AuthBinding {
-    pub material: std::sync::Arc<auth::AuthMaterial>,
+    /// One profile normally; two for the Wave E IDOR two-account
+    /// probe (DH-16). The gate validates every profile's binding
+    /// (scope hash + host allowlist + expiry) before approval.
+    pub materials: Vec<std::sync::Arc<auth::AuthMaterial>>,
     pub targets: Vec<String>,
 }
 

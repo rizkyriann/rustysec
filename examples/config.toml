@@ -174,6 +174,8 @@ ffuf_max_wordlist_entries = 100000 # entry cap; may only be lowered (DX-7)
 # dnsx_path = "/usr/local/bin/dnsx" # Phase 11 Wave D dns_resolve; user-installed only
 # jsluice_path = "/usr/local/bin/jsluice" # optional offline JS analysis for js_analyze
 # param_wordlist = "~/wordlists/params.txt" # operator-supplied local file only; never downloaded
+# sqlmap_path = "/usr/local/bin/sqlmap" # Phase 11 Wave E sqlmap_detect; GPL-2.0 subprocess only, never bundled
+# ssrf_callback_url = "https://callback.example.com/rsx" # operator-owned SSRF listener only; public OAST denied (unset = loopback lab listener)
 # gitleaks_config = "~/.config/rustysec/gitleaks.toml" # trusted config only
 # semgrep_rules_dir = "~/.config/rustysec/semgrep-rules" # local rules (default)
 semgrep_registry_opt_in = false # registry packs need explicit opt-in (network + licensing)

@@ -265,6 +265,14 @@ pub struct Tools {
     pub jsluice_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub param_wordlist: Option<String>,
+    // Phase 11 Wave E active validation (DH-14..DH-17): sqlmap is
+    // a user-installed GPL subprocess (never bundled/linked); the
+    // SSRF callback base is operator-owned infrastructure only —
+    // public OAST services are denied in validation below.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sqlmap_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssrf_callback_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gitleaks_config: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -322,6 +330,8 @@ impl Default for Tools {
             dnsx_path: None,
             jsluice_path: None,
             param_wordlist: None,
+            sqlmap_path: None,
+            ssrf_callback_url: None,
             gitleaks_config: None,
             semgrep_rules_dir: None,
             semgrep_registry_opt_in: false,
@@ -754,6 +764,13 @@ impl Config {
                     | "dns_resolve"
                     | "js_analyze"
                     | "param_discover"
+                    | "ssrf_probe"
+                    | "ssti_probe"
+                    | "sqlmap_detect"
+                    | "idor_probe"
+                    | "race_probe"
+                    | "cache_probe"
+                    | "smuggling_probe"
             ) {
                 errors.push(format!(
                     "tools.disabled_tools entry '{name}' is not a known external adapter"
@@ -779,6 +796,7 @@ impl Config {
             ("dnsx_path", &self.tools.dnsx_path),
             ("jsluice_path", &self.tools.jsluice_path),
             ("param_wordlist", &self.tools.param_wordlist),
+            ("sqlmap_path", &self.tools.sqlmap_path),
             ("gitleaks_config", &self.tools.gitleaks_config),
             ("semgrep_rules_dir", &self.tools.semgrep_rules_dir),
             ("nuclei_templates_dir", &self.tools.nuclei_templates_dir),
@@ -818,6 +836,11 @@ impl Config {
                 "tools.param_wordlist must be a local operator-supplied file path, never a URL (no wordlist downloads, DH-13)"
                     .into(),
             );
+        }
+        if let Some(callback) = &self.tools.ssrf_callback_url
+            && let Err(e) = validate_ssrf_callback_url(callback)
+        {
+            errors.push(format!("tools.ssrf_callback_url {e}"));
         }
         for root in &self.scope.roots {
             if root.trim().is_empty() || root.contains('\0') {
@@ -974,6 +997,79 @@ impl Config {
         }
         (errors, warnings)
     }
+}
+
+/// Public OAST / collaborator services denied as SSRF callback
+/// destinations (DH-14): callbacks go only to operator-owned
+/// infrastructure (loopback lab listener or operator VPS).
+pub const PUBLIC_OAST_SUFFIXES: &[&str] = &[
+    "oast.fun",
+    "oast.live",
+    "oast.site",
+    "oast.online",
+    "oast.pro",
+    "interact.sh",
+    "burpcollaborator.net",
+    "canarytokens.com",
+    "canarytokens.org",
+    "requestbin.com",
+    "webhook.site",
+    "pipedream.net",
+    "ngrok.io",
+    "ngrok-free.app",
+    "trycloudflare.com",
+];
+
+/// Validate an operator SSRF callback base URL (DH-14): https, or
+/// http only to a loopback literal; no userinfo/query/fragment;
+/// known public OAST suffixes denied. The per-probe unique token
+/// path is appended by Rust at execution time.
+pub fn validate_ssrf_callback_url(raw: &str) -> Result<String, String> {
+    let raw = raw.trim().trim_end_matches('/');
+    let (https, rest) = if let Some(r) = raw.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = raw.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err("must be an https URL (http only for loopback)".into());
+    };
+    if rest.contains('@')
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.contains(char::is_whitespace)
+    {
+        return Err("must not contain userinfo, query, fragment, or whitespace".into());
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = authority
+        .rsplit_once(':')
+        .filter(|(_, p)| p.parse::<u16>().is_ok())
+        .map(|(h, _)| h)
+        .unwrap_or(authority)
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return Err("host is empty".into());
+    }
+    let loopback = host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if !https && !loopback {
+        return Err(
+            "http is allowed only for a loopback callback listener; use https for an operator VPS"
+                .into(),
+        );
+    }
+    if PUBLIC_OAST_SUFFIXES
+        .iter()
+        .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
+    {
+        return Err(format!(
+            "host '{host}' is a public OAST/collaborator service; public OAST is denied (DH-14) — use an operator-owned listener"
+        ));
+    }
+    Ok(raw.to_string())
 }
 
 #[cfg(test)]

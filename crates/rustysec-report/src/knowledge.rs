@@ -661,6 +661,19 @@ const PHASES: &[(&str, &[&str], &str)] = &[
         "no vulnerability scan executed yet (nuclei_scan/dalfox_xss)",
     ),
     (
+        "active-validation",
+        &[
+            "ssrf_probe",
+            "ssti_probe",
+            "sqlmap_detect",
+            "idor_probe",
+            "race_probe",
+            "cache_probe",
+            "smuggling_probe",
+        ],
+        "no active validation executed yet (ssrf_probe/ssti_probe/sqlmap_detect/idor_probe/race_probe/cache_probe/smuggling_probe); intrusive approve-each, detection-only",
+    ),
+    (
         "local-audit",
         &["gitleaks_scan", "semgrep_scan", "trivy_scan"],
         "no local audit executed yet (gitleaks_scan/semgrep_scan/trivy_scan)",
@@ -798,7 +811,8 @@ pub fn coverage(findings: &[FindingRow], inputs: &CoverageInputs) -> CoverageRep
         validated_findings: validated,
         missing_adapters,
         no_adapter: vec![
-            "sqlmap (deferred to Phase 11 detection-only)".to_string(),
+            "tplmap/SSTImap (exploitation-first; non-goal — ssti_probe is detection-only)"
+                .to_string(),
             "burp (interactive GUI/proxy; non-goal)".to_string(),
             "interactsh/public OAST (egress breaks scope containment; non-goal)".to_string(),
             "amass (deferred)".to_string(),
@@ -944,7 +958,7 @@ mod tests {
         );
         assert!(report.gaps.iter().any(|g| g.contains("unverified")));
         assert!(report.gaps.iter().any(|g| g.contains("dalfox_xss")));
-        assert!(report.no_adapter.iter().any(|n| n.contains("sqlmap")));
+        assert!(report.no_adapter.iter().any(|n| n.contains("SSTImap")));
         assert!(coverage_context_line(&report).contains("not-covered"));
     }
 }

@@ -73,6 +73,9 @@ pub struct HuntOptions {
     /// Auth profile label from `rustysec auth add`
     #[arg(long = "auth")]
     pub auth: Option<String>,
+    /// Second auth profile label (Wave E IDOR two-account, DH-16)
+    #[arg(long = "auth-b")]
+    pub auth_b: Option<String>,
     /// Stop when tested coverage reaches this percent (1..=100)
     #[arg(long = "coverage-target")]
     pub coverage_target: Option<u64>,
@@ -294,6 +297,15 @@ pub struct PlannerInput {
     pub available_tools: BTreeSet<String>,
     pub skill_names: BTreeSet<String>,
     pub auth_state: String,
+    /// Wave E: a second operator profile is bound (--auth-b), so
+    /// IDOR two-account intents can actually execute (DH-16).
+    pub has_second_auth: bool,
+    /// Dedup keys (kind|asset_id|class|auth_state) of intents that
+    /// storage would coalesce (open, or fresh done/finally-failed).
+    /// Filtered before truncation so completed exploration cannot
+    /// starve lower-priority coverage-gap intents (live-found
+    /// Wave E: 638 gaps, planner proposed nothing).
+    pub existing_intent_keys: BTreeSet<String>,
     pub now_epoch: i64,
     pub budget_cap: Option<u64>,
 }
@@ -335,13 +347,47 @@ fn proposal(
 }
 
 /// Classes with a typed adapter that can actually test them today.
-/// Other gap classes (idor/csrf/ssrf/… Wave E) are disclosed, never
+/// Other gap classes (csrf/rce/lfi/…) are disclosed, never
 /// fake-tested: a nuclei default-profile run does not mark them.
+/// Wave E adds ssrf/ssti/sqli/idor/race/cache/smuggling probes.
 pub fn class_has_adapter(class: &str) -> bool {
     matches!(
         class,
-        "xss" | "cve" | "misconfig" | "info-disclosure" | "subdomain-takeover" | "secrets"
+        "xss"
+            | "cve"
+            | "misconfig"
+            | "info-disclosure"
+            | "subdomain-takeover"
+            | "secrets"
+            | "ssrf"
+            | "ssti"
+            | "sqli"
+            | "idor"
+            | "race"
+            | "cache"
+            | "smuggling"
     )
+}
+
+/// Wave E class -> typed probe tool (sqli prefers sqlmap tier 2,
+/// falls back to nuclei sqli-tags tier 1).
+pub fn wave_e_tool(class: &str, available: &BTreeSet<String>) -> Option<&'static str> {
+    match class {
+        "ssrf" => Some("ssrf_probe"),
+        "ssti" => Some("ssti_probe"),
+        "sqli" => {
+            if available.contains("sqlmap_detect") {
+                Some("sqlmap_detect")
+            } else {
+                Some("nuclei_scan")
+            }
+        }
+        "idor" => Some("idor_probe"),
+        "race" => Some("race_probe"),
+        "cache" => Some("cache_probe"),
+        "smuggling" => Some("smuggling_probe"),
+        _ => None,
+    }
 }
 
 fn parameterized(asset: &AssetRow) -> bool {
@@ -376,6 +422,30 @@ pub fn plan_deterministic(input: &PlannerInput, limit: usize) -> Vec<PlannedInte
                     "planner",
                 ),
                 reason: format!("unverified finding {} (xss) needs validation", finding.id),
+            });
+        } else if let Some(class) = ["ssrf", "ssti", "sqli", "idor", "race", "cache", "smuggling"]
+            .iter()
+            .find(|c| title.contains(**c))
+            .copied()
+            && wave_e_tool(class, &input.available_tools).is_some_and(&tool)
+            && (class == "idor" || asset.kind == "endpoint" || asset.kind == "parameter")
+            && (class != "idor" || input.has_second_auth)
+        {
+            out.push(PlannedIntent {
+                proposal: proposal(
+                    input,
+                    "validate",
+                    asset,
+                    Some(class),
+                    "intrusive",
+                    92,
+                    vec![format!("hunt-{class}"), format!("vuln-{class}")],
+                    "planner",
+                ),
+                reason: format!(
+                    "unverified finding {} ({class}) needs active validation",
+                    finding.id
+                ),
             });
         } else if tool("nuclei_scan") && asset.kind != "technology" && asset.kind != "package" {
             out.push(PlannedIntent {
@@ -617,6 +687,31 @@ pub fn plan_deterministic(input: &PlannerInput, limit: usize) -> Vec<PlannedInte
                 ),
                 reason: "secrets coverage gap on JS endpoint (js_analyze)".into(),
             });
+        } else if let Some(probe) = wave_e_tool(class, &input.available_tools) {
+            // Wave E active-validation gaps (plan §8): intrusive
+            // approve-each intents; parameterized surface required
+            // for ssrf/ssti/sqli, endpoint for the rest, second
+            // auth profile required for idor.
+            let surface_ok = match class {
+                "ssrf" | "ssti" | "sqli" => parameterized(asset),
+                "idor" => asset.kind == "endpoint" && input.has_second_auth,
+                _ => asset.kind == "endpoint",
+            };
+            if surface_ok && tool(probe) {
+                out.push(PlannedIntent {
+                    proposal: proposal(
+                        input,
+                        "validate",
+                        asset,
+                        Some(class),
+                        "intrusive",
+                        48,
+                        skills,
+                        "planner",
+                    ),
+                    reason: format!("{class} coverage gap ({probe}, intrusive approve-each)"),
+                });
+            }
         } else if class == "secrets" {
             // Secrets gaps off JS endpoints have no precise adapter
             // in the hunt loop (gitleaks is local-path); disclose
@@ -670,14 +765,23 @@ pub fn plan_deterministic(input: &PlannerInput, limit: usize) -> Vec<PlannedInte
             .cmp(&a.proposal.priority)
             .then_with(|| a.proposal.asset_id.cmp(&b.proposal.asset_id))
     });
-    // Coalesce within the plan itself (same kind+asset+class).
+    // Coalesce within the plan itself (same kind+asset+class) and
+    // against intents storage would coalesce, before truncation.
     let mut seen = BTreeSet::new();
     out.retain(|p| {
-        seen.insert((
-            p.proposal.kind.clone(),
-            p.proposal.asset_id.clone(),
-            p.proposal.vuln_class.clone(),
-        ))
+        let key = format!(
+            "{}|{}|{}|{}",
+            p.proposal.kind,
+            p.proposal.asset_id.as_deref().unwrap_or(""),
+            p.proposal.vuln_class.as_deref().unwrap_or(""),
+            p.proposal.auth_state
+        );
+        !input.existing_intent_keys.contains(&key)
+            && seen.insert((
+                p.proposal.kind.clone(),
+                p.proposal.asset_id.clone(),
+                p.proposal.vuln_class.clone(),
+            ))
     });
     out.truncate(limit);
     out
@@ -790,7 +894,11 @@ fn host_of(target: &str) -> String {
 /// nor skill text can name a tool, argument, or shell command; an
 /// intent whose mapped risk exceeds its declared risk class is
 /// blocked (under-classified proposals never execute).
-pub fn tool_for_intent(intent: &IntentRow, asset: Option<&AssetRow>) -> Result<ToolCall, String> {
+pub fn tool_for_intent(
+    intent: &IntentRow,
+    asset: Option<&AssetRow>,
+    available_tools: &BTreeSet<String>,
+) -> Result<ToolCall, String> {
     let Some(asset) = asset else {
         return Err("intent has no asset in the engagement graph".into());
     };
@@ -921,6 +1029,66 @@ pub fn tool_for_intent(intent: &IntentRow, asset: Option<&AssetRow>) -> Result<T
                 host_of(&url),
             ))
         }
+        // Wave E active-validation mapping (plan §8): intrusive
+        // typed probes, Rust-built args, parameterized URL.
+        ("validate", "endpoint" | "parameter")
+            if matches!(intent.vuln_class.as_deref(), Some("ssrf" | "ssti")) =>
+        {
+            let class = intent.vuln_class.as_deref().unwrap_or("");
+            let url =
+                parameterized_url(asset).ok_or("parameterized URL required for ssrf/ssti probe")?;
+            Ok(call(
+                if class == "ssrf" {
+                    "ssrf_probe"
+                } else {
+                    "ssti_probe"
+                },
+                serde_json::json!({"target": url.clone(), "method": "GET"}),
+                RiskClass::Intrusive,
+                host_of(&url),
+            ))
+        }
+        ("validate", "endpoint" | "parameter") if intent.vuln_class.as_deref() == Some("sqli") => {
+            let url =
+                parameterized_url(asset).ok_or("parameterized URL required for sqli detection")?;
+            if available_tools.contains("sqlmap_detect") {
+                Ok(call(
+                    "sqlmap_detect",
+                    serde_json::json!({"target": url.clone(), "method": "GET"}),
+                    RiskClass::Intrusive,
+                    host_of(&url),
+                ))
+            } else {
+                Ok(call(
+                    "nuclei_scan",
+                    serde_json::json!({"targets": [url.clone()], "profile": "sqli"}),
+                    RiskClass::Intrusive,
+                    host_of(&url),
+                ))
+            }
+        }
+        ("validate", "endpoint")
+            if matches!(
+                intent.vuln_class.as_deref(),
+                Some("idor" | "race" | "cache" | "smuggling")
+            ) =>
+        {
+            let class = intent.vuln_class.as_deref().unwrap_or("");
+            let url = asset_url(asset).ok_or("no url")?;
+            let (tool_name, args) = match class {
+                "idor" => ("idor_probe", serde_json::json!({"target": url.clone()})),
+                "race" => (
+                    "race_probe",
+                    serde_json::json!({"target": url.clone(), "method": "GET", "parallel": 5}),
+                ),
+                "cache" => ("cache_probe", serde_json::json!({"target": url.clone()})),
+                _ => (
+                    "smuggling_probe",
+                    serde_json::json!({"target": url.clone()}),
+                ),
+            };
+            Ok(call(tool_name, args, RiskClass::Intrusive, host_of(&url)))
+        }
         ("validate", "file") => Ok(call(
             "gitleaks_scan",
             serde_json::json!({"path": asset.canonical, "profile": "dir"}),
@@ -969,6 +1137,13 @@ pub fn coverage_precise(tool: &str, vuln_class: Option<&str>) -> bool {
             | ("gitleaks_scan", Some("secrets"))
             | ("dns_resolve", Some("subdomain-takeover"))
             | ("js_analyze", Some("secrets"))
+            | ("ssrf_probe", Some("ssrf"))
+            | ("ssti_probe", Some("ssti"))
+            | ("sqlmap_detect", Some("sqli"))
+            | ("idor_probe", Some("idor"))
+            | ("race_probe", Some("race"))
+            | ("cache_probe", Some("cache"))
+            | ("smuggling_probe", Some("smuggling"))
     )
 }
 
@@ -1167,7 +1342,7 @@ pub fn validate_llm_proposals(
             attempts: 0,
             result_summary: None,
         };
-        match tool_for_intent(&probe, Some(asset)) {
+        match tool_for_intent(&probe, Some(asset), &input.available_tools) {
             Ok(call) if call.risk.as_str() == risk => {
                 if !input.available_tools.contains(call.tool) {
                     rejected.push(format!("mapped tool {} is not available", call.tool));
@@ -1309,6 +1484,7 @@ pub struct WorkerContext {
     pub capture_cap_bytes: usize,
     pub rate_per_second: u64,
     pub auth_state: String,
+    pub available_tools: BTreeSet<String>,
     pub governor: Arc<NoiseGovernor>,
     pub approvals: Arc<ApprovalQueue>,
     pub stats: Arc<Mutex<HuntStats>>,
@@ -1391,7 +1567,7 @@ pub fn execute_intent(ctx: &WorkerContext, worker: &str, intent: &IntentRow) {
         ctx.stats.lock().unwrap().intents_done += 1;
         return;
     }
-    let call = match tool_for_intent(intent, asset.as_ref()) {
+    let call = match tool_for_intent(intent, asset.as_ref(), &ctx.available_tools) {
         Ok(call) => call,
         Err(e) => {
             finish(ctx, intent, "blocked", None, &e);
@@ -1566,12 +1742,25 @@ pub fn execute_intent(ctx: &WorkerContext, worker: &str, intent: &IntentRow) {
 
     match envelope.status {
         EnvelopeStatus::Ok => {
-            let evidence_for_coverage = if coverage_precise(call.tool, intent.vuln_class.as_deref())
+            // Wave E probes mark coverage only on conclusive runs;
+            // an inconclusive envelope (coverage not-marked) must not
+            // become tested-clean via intent completion (DH-17/§8).
+            let conclusive = match envelope
+                .data
+                .get("coverage")
+                .and_then(|c| c.get("state"))
+                .and_then(|v| v.as_str())
             {
-                envelope.evidence_id.as_deref()
-            } else {
-                None
+                Some("tested-clean") | Some("finding") => true,
+                Some(_) => false,
+                None => true,
             };
+            let evidence_for_coverage =
+                if conclusive && coverage_precise(call.tool, intent.vuln_class.as_deref()) {
+                    envelope.evidence_id.as_deref()
+                } else {
+                    None
+                };
             finish(ctx, intent, "done", evidence_for_coverage, &summary);
             ctx.stats.lock().unwrap().intents_done += 1;
         }
@@ -1726,8 +1915,33 @@ fn planner_input(
     available_tools: &BTreeSet<String>,
     skill_names: &BTreeSet<String>,
     auth_state: &str,
+    has_second_auth: bool,
 ) -> CliResult<PlannerInput> {
+    let now_epoch = rustysec_tools::cache::now_epoch_seconds() as i64;
+    let existing_intent_keys = store
+        .list_intents(Some(engagement_id), None, 100_000)
+        .map_err(storage_err)?
+        .into_iter()
+        .filter(|i| {
+            let open = matches!(
+                i.status.as_str(),
+                "proposed" | "approved" | "claimed" | "running" | "blocked"
+            );
+            let fresh = now_epoch - epoch_seconds(&i.created_at) <= 24 * 3600;
+            open || ((i.status == "done" || (i.status == "failed" && i.attempts >= 2)) && fresh)
+        })
+        .map(|i| {
+            format!(
+                "{}|{}|{}|{}",
+                i.kind,
+                i.asset_id.as_deref().unwrap_or(""),
+                i.vuln_class.as_deref().unwrap_or(""),
+                i.auth_state
+            )
+        })
+        .collect();
     Ok(PlannerInput {
+        existing_intent_keys,
         assets: store
             .list_assets(engagement_id, None, 100_000)
             .map_err(storage_err)?,
@@ -1740,7 +1954,8 @@ fn planner_input(
         available_tools: available_tools.clone(),
         skill_names: skill_names.clone(),
         auth_state: auth_state.to_string(),
-        now_epoch: rustysec_tools::cache::now_epoch_seconds() as i64,
+        has_second_auth,
+        now_epoch,
         budget_cap,
     })
 }
@@ -2008,8 +2223,23 @@ pub fn hunt_command(cli: &Cli, args: &HuntArgs) -> CliResult<u8> {
             .collect()
     };
 
+    // Wave E second profile for IDOR two-account intents (DH-16).
+    let auth_b_material = match &options.auth_b {
+        Some(label) => {
+            let vault = rustysec_tools::auth::AuthVault::new(&loaded.paths.data_dir);
+            let material = vault.load(label).map_err(|e| CliError::new(2, e))?;
+            material
+                .validate_binding(&scope.hash, &[], rustysec_tools::cache::now_epoch_seconds())
+                .map_err(|e| CliError::new(3, e))?;
+            Some(Arc::new(material))
+        }
+        None => None,
+    };
+    let has_second_auth = auth_b_material.is_some();
+
     let mut settings = crate::external_settings_from_config(cfg);
     settings.auth = auth_material;
+    settings.auth_b = auth_b_material;
     let descriptors = rustysec_tools::external::descriptors(&settings);
     let available_tools: BTreeSet<String> = descriptors
         .iter()
@@ -2049,6 +2279,7 @@ pub fn hunt_command(cli: &Cli, args: &HuntArgs) -> CliResult<u8> {
                 &available_tools,
                 &skill_names,
                 &auth_state,
+                has_second_auth,
             )?
         };
         let planned = plan_deterministic(&input, options.max_intents as usize);
@@ -2244,6 +2475,7 @@ pub fn hunt_command(cli: &Cli, args: &HuntArgs) -> CliResult<u8> {
         capture_cap_bytes: (cfg.tools.max_output_capture_mb as usize) * 1024 * 1024,
         rate_per_second: rate,
         auth_state: auth_state.clone(),
+        available_tools: available_tools.clone(),
         governor: Arc::new(NoiseGovernor::new(rate)),
         approvals: Arc::new(ApprovalQueue::new(Box::new(CliApproval { json: cli.json }))),
         stats: stats_arc.clone(),
@@ -2319,6 +2551,7 @@ pub fn hunt_command(cli: &Cli, args: &HuntArgs) -> CliResult<u8> {
                 &available_tools,
                 &skill_names,
                 &auth_state,
+                has_second_auth,
             )?
         };
         let remaining_intents = options
@@ -2640,6 +2873,8 @@ mod tests {
                 .map(|s| s.to_string())
                 .collect(),
             auth_state: "unauthenticated".into(),
+            has_second_auth: false,
+            existing_intent_keys: BTreeSet::new(),
             now_epoch: epoch_seconds("2026-12-11T01:00:00Z"),
             budget_cap: Some(100_000),
         }
@@ -2663,7 +2898,7 @@ mod tests {
         assert_eq!(planned[0].proposal.skill_ref.as_deref(), Some("hunt-xss"));
         assert_eq!(planned[0].proposal.created_by, "planner");
         assert_eq!(planned[0].proposal.budget_tools, Some(1));
-        // Domain enumerate is passive; no idor intent (no adapter yet).
+        // Domain enumerate is passive; no idor intent (no second profile).
         assert!(kinds.contains(&("enumerate", None, "network-passive")));
         assert!(
             !kinds.iter().any(|(_, c, _)| *c == Some("idor")),
@@ -2714,19 +2949,31 @@ mod tests {
     #[test]
     fn tool_mapping_typed_and_risk_never_underclassified() {
         let ep = asset("a_ep", "endpoint", "https://www.example.com/item?id");
-        let call =
-            tool_for_intent(&intent("validate", Some("xss"), "intrusive"), Some(&ep)).unwrap();
+        let call = tool_for_intent(
+            &intent("validate", Some("xss"), "intrusive"),
+            Some(&ep),
+            &BTreeSet::new(),
+        )
+        .unwrap();
         assert_eq!(call.tool, "dalfox_xss");
         assert_eq!(call.args["target"], "https://www.example.com/item?id=test");
         // Under-classified: intrusive execution declared passive.
         let err = tool_for_intent(
             &intent("validate", Some("xss"), "network-passive"),
             Some(&ep),
+            &BTreeSet::new(),
         )
         .unwrap_err();
         assert!(err.contains("under-classified"), "{err}");
         // Chain has no executor in Wave B.
-        assert!(tool_for_intent(&intent("chain", None, "network-active"), Some(&ep)).is_err());
+        assert!(
+            tool_for_intent(
+                &intent("chain", None, "network-active"),
+                Some(&ep),
+                &BTreeSet::new()
+            )
+            .is_err()
+        );
         // Coverage precision rules.
         assert!(coverage_precise("dalfox_xss", Some("xss")));
         assert!(!coverage_precise("nuclei_scan", Some("sqli")));
@@ -2780,34 +3027,157 @@ mod tests {
         assert!(kinds.contains(&("params", None, "network-active")));
         // Mapping: typed tools, Rust-built args, risk exact.
         let domain = asset("a_domain", "domain", "example.com");
-        let call =
-            tool_for_intent(&intent("archive", None, "network-passive"), Some(&domain)).unwrap();
+        let call = tool_for_intent(
+            &intent("archive", None, "network-passive"),
+            Some(&domain),
+            &BTreeSet::new(),
+        )
+        .unwrap();
         assert_eq!(call.tool, "archive_urls");
         assert_eq!(call.args["include_subdomains"], true);
-        let call =
-            tool_for_intent(&intent("certs", None, "network-passive"), Some(&domain)).unwrap();
+        let call = tool_for_intent(
+            &intent("certs", None, "network-passive"),
+            Some(&domain),
+            &BTreeSet::new(),
+        )
+        .unwrap();
         assert_eq!(call.tool, "cert_mining");
         let sub = asset("a_sub", "subdomain", "www.example.com");
         let call = tool_for_intent(
             &intent("dns", Some("subdomain-takeover"), "network-passive"),
             Some(&sub),
+            &BTreeSet::new(),
         )
         .unwrap();
         assert_eq!(call.tool, "dns_resolve");
         let js = asset("a_js", "endpoint", "https://www.example.com/static/app.js");
-        let call =
-            tool_for_intent(&intent("js", Some("secrets"), "network-active"), Some(&js)).unwrap();
+        let call = tool_for_intent(
+            &intent("js", Some("secrets"), "network-active"),
+            Some(&js),
+            &BTreeSet::new(),
+        )
+        .unwrap();
         assert_eq!(call.tool, "js_analyze");
         let ep = asset("a_ep", "endpoint", "https://www.example.com/item?id");
-        let call = tool_for_intent(&intent("params", None, "network-active"), Some(&ep)).unwrap();
+        let call = tool_for_intent(
+            &intent("params", None, "network-active"),
+            Some(&ep),
+            &BTreeSet::new(),
+        )
+        .unwrap();
         assert_eq!(call.tool, "param_discover");
         assert_eq!(call.args["method"], "GET");
         assert_eq!(call.args["target"], "https://www.example.com/item");
         // Under-classified deep-recon intent never executes.
-        assert!(tool_for_intent(&intent("params", None, "network-passive"), Some(&ep)).is_err());
+        assert!(
+            tool_for_intent(
+                &intent("params", None, "network-passive"),
+                Some(&ep),
+                &BTreeSet::new()
+            )
+            .is_err()
+        );
         assert!(coverage_precise("dns_resolve", Some("subdomain-takeover")));
         assert!(coverage_precise("js_analyze", Some("secrets")));
         assert!(!coverage_precise("archive_urls", Some("info-disclosure")));
+    }
+
+    #[test]
+    fn wave_e_planner_and_mapping() {
+        let mut input = input();
+        for tool in [
+            "ssrf_probe",
+            "ssti_probe",
+            "sqlmap_detect",
+            "idor_probe",
+            "race_probe",
+            "cache_probe",
+            "smuggling_probe",
+        ] {
+            input.available_tools.insert(tool.to_string());
+        }
+        for class in ["ssrf", "ssti", "sqli", "race", "cache", "smuggling"] {
+            input.gaps.push(CoverageGap {
+                asset_id: "a_ep".into(),
+                asset_kind: "endpoint".into(),
+                asset: "https://www.example.com/item?id".into(),
+                vuln_class: class.into(),
+                auth_state: "unauthenticated".into(),
+                state: "untested".into(),
+            });
+        }
+        // IDOR gap exists in base input but no second profile yet:
+        // planner must not propose it.
+        let planned = plan_deterministic(&input, 50);
+        let classes: Vec<Option<&str>> = planned
+            .iter()
+            .map(|p| p.proposal.vuln_class.as_deref())
+            .collect();
+        for class in ["ssrf", "ssti", "sqli", "race", "cache", "smuggling"] {
+            assert!(classes.contains(&Some(class)), "{class}: {classes:?}");
+            let intent = planned
+                .iter()
+                .find(|p| p.proposal.vuln_class.as_deref() == Some(class))
+                .unwrap();
+            assert_eq!(intent.proposal.risk_class, "intrusive");
+        }
+        assert!(
+            !classes.contains(&Some("idor")),
+            "idor without --auth-b: {classes:?}"
+        );
+        // With a second profile, IDOR is planned.
+        input.has_second_auth = true;
+        let planned = plan_deterministic(&input, 50);
+        assert!(
+            planned
+                .iter()
+                .any(|p| p.proposal.vuln_class.as_deref() == Some("idor"))
+        );
+        // Mapping: typed probes, sqlmap preferred, nuclei fallback.
+        let ep = asset("a_ep", "endpoint", "https://www.example.com/item?id");
+        let available: BTreeSet<String> = ["sqlmap_detect".to_string()].into_iter().collect();
+        let call = tool_for_intent(
+            &intent("validate", Some("sqli"), "intrusive"),
+            Some(&ep),
+            &available,
+        )
+        .unwrap();
+        assert_eq!(call.tool, "sqlmap_detect");
+        let call = tool_for_intent(
+            &intent("validate", Some("sqli"), "intrusive"),
+            Some(&ep),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert_eq!(call.tool, "nuclei_scan");
+        assert_eq!(call.args["profile"], "sqli");
+        for (class, tool) in [
+            ("ssrf", "ssrf_probe"),
+            ("ssti", "ssti_probe"),
+            ("idor", "idor_probe"),
+            ("race", "race_probe"),
+            ("cache", "cache_probe"),
+            ("smuggling", "smuggling_probe"),
+        ] {
+            let call = tool_for_intent(
+                &intent("validate", Some(class), "intrusive"),
+                Some(&ep),
+                &BTreeSet::new(),
+            )
+            .unwrap();
+            assert_eq!(call.tool, tool, "{class}");
+            assert_eq!(call.risk, RiskClass::Intrusive);
+            assert!(coverage_precise(tool, Some(class)), "{tool}/{class}");
+        }
+        // Under-classified Wave E intent never executes.
+        assert!(
+            tool_for_intent(
+                &intent("validate", Some("ssrf"), "network-active"),
+                Some(&ep),
+                &BTreeSet::new()
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -13,6 +13,8 @@
 //! - SQLi: baseline, single-quote error probe, boolean true/false
 //!   pair with benign values only. No extraction, no UNION, no
 //!   time-based probes.
+//! - SSTI: arithmetic-canary differential per template family
+//!   (Wave E); rendered product only, no code-execution payloads.
 //! - SSRF: callback to an operator lab listener only (loopback
 //!   bind, in-scope callback URL, unique token). No public OAST.
 //! - exposed file/config: presence re-check + soft-404 control
@@ -47,6 +49,7 @@ use std::time::{Duration, Instant};
 pub enum ValidationClass {
     ReflectedXss,
     Sqli,
+    Ssti,
     Ssrf,
     ExposedFile,
     HeaderTls,
@@ -59,6 +62,7 @@ impl ValidationClass {
         match self {
             ValidationClass::ReflectedXss => "xss-reflected",
             ValidationClass::Sqli => "sqli",
+            ValidationClass::Ssti => "ssti",
             ValidationClass::Ssrf => "ssrf",
             ValidationClass::ExposedFile => "exposed-file",
             ValidationClass::HeaderTls => "header-tls",
@@ -69,6 +73,7 @@ impl ValidationClass {
         match raw.trim().to_ascii_lowercase().as_str() {
             "xss" | "xss-reflected" | "reflected-xss" => Some(Self::ReflectedXss),
             "sqli" | "sql-injection" => Some(Self::Sqli),
+            "ssti" | "template-injection" => Some(Self::Ssti),
             "ssrf" => Some(Self::Ssrf),
             "exposed-file" | "exposure" | "exposed" => Some(Self::ExposedFile),
             "header-tls" | "header" | "headers" | "tls" | "misconfig" => Some(Self::HeaderTls),
@@ -80,6 +85,7 @@ impl ValidationClass {
         match self {
             ValidationClass::ReflectedXss => 2,
             ValidationClass::Sqli => 4,
+            ValidationClass::Ssti => 6,
             ValidationClass::Ssrf => 2,
             ValidationClass::ExposedFile => 2,
             ValidationClass::HeaderTls => 1,
@@ -158,6 +164,9 @@ pub fn classify_finding(finding: &FindingRef) -> Option<ValidationClass> {
     }
     if has_cwe("89") || haystack.contains("sqli") || haystack.contains("sql injection") {
         return Some(ValidationClass::Sqli);
+    }
+    if has_cwe("1336") || haystack.contains("ssti") || haystack.contains("template injection") {
+        return Some(ValidationClass::Ssti);
     }
     if has_cwe("918") || haystack.contains("ssrf") {
         return Some(ValidationClass::Ssrf);
@@ -518,6 +527,21 @@ pub fn build_plan(
             None,
             "benign baseline / single-quote error / boolean true-false differential; no extraction, UNION, or time-based probes".to_string(),
         ),
+        ValidationClass::Ssti => {
+            let (a, b, _product) = crate::active_validation::ssti_operands(&marker);
+            let mut requests = vec![make_request("baseline", &marker)];
+            for (family, open, close) in crate::active_validation::SSTI_FAMILIES {
+                requests.push(make_request(
+                    &format!("canary-{family}"),
+                    &format!("{open}{a}*{b}{close}"),
+                ));
+            }
+            (
+                requests,
+                None,
+                "arithmetic-canary differential per template family; promotion requires the rendered product absent from baseline (no code-execution payloads)".to_string(),
+            )
+        }
         ValidationClass::Ssrf => {
             let bind = options
                 .ssrf_listener
@@ -1104,6 +1128,43 @@ pub fn evaluate(
                     Verdict::Negative,
                     "no SQL error signature and no boolean differential; SQLi not confirmed".into(),
                 )
+            }
+        }
+        ValidationClass::Ssti => {
+            let (a, b, product) = crate::active_validation::ssti_operands(&plan.marker);
+            let product_s = product.to_string();
+            let baseline_text = responses.first().map(|r| r.body_text()).unwrap_or_default();
+            let product_in_baseline = baseline_text.contains(&product_s);
+            let mut evaluated_family: Option<String> = None;
+            for (idx, (family, open, close)) in
+                crate::active_validation::SSTI_FAMILIES.iter().enumerate()
+            {
+                let expr = format!("{open}{a}*{b}{close}");
+                if let Some(resp) = responses.get(idx + 1) {
+                    let text = resp.body_text();
+                    if !product_in_baseline && text.contains(&product_s) && !text.contains(&expr) {
+                        evaluated_family = Some(family.to_string());
+                        break;
+                    }
+                }
+            }
+            signals = json!({
+                "operands": [a, b],
+                "expected_product": product,
+                "product_in_baseline": product_in_baseline,
+                "evaluated_family": evaluated_family,
+            });
+            match evaluated_family {
+                Some(family) => (
+                    Verdict::Positive,
+                    format!(
+                        "SSTI arithmetic canary evaluated ({family}); rendered product confirmed, no code-execution payload sent"
+                    ),
+                ),
+                None => (
+                    Verdict::Negative,
+                    "no template family evaluated the arithmetic canary; SSTI not confirmed".into(),
+                ),
             }
         }
         ValidationClass::Ssrf => {

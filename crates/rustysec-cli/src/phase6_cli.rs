@@ -743,6 +743,7 @@ pub fn session_command(cli: &Cli, action: &SessionAction) -> CliResult<u8> {
                 },
                 require_scope: false,
                 auth_profile: None,
+                auth_b_profile: None,
                 engagement: None,
             };
             chat_command(cli, prompt, &options)

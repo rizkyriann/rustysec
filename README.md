@@ -142,6 +142,8 @@ never auto-installed or downloaded:
 | `js_analyze` (native + optional jsluice) | network-active | fetch in-scope JS, analyze locally: endpoints/routes/params/sourcemaps; secret values hashed pre-persist, never shown; jsluice runs offline only |
 | `param_discover` (native) | network-active / intrusive POST | typed differential hidden-parameter probe, volume estimate in approval, credential names never probed |
 | ffuf `vhost` mode / katana `jsluice` opt-in | intrusive | Host-header vhost discovery with wildcard-baseline clustering; katana `-jsluice` AST endpoints during crawl |
+| sqlmap (`sqlmap_detect`) | intrusive | detection-only flag allowlist (level/risk 1, technique BE, 1 thread, paced, redirects ignored); no enumeration/dump/OS/file flags ever constructed; GPL-2.0 subprocess only, never bundled; **no cache** |
+| `ssrf_probe` / `ssti_probe` / `idor_probe` / `race_probe` / `cache_probe` / `smuggling_probe` (native) | intrusive | Wave E typed active-validation probes: operator-callback SSRF (public OAST denied), SSTI arithmetic canary, IDOR two-account read-only, race/cache/smuggling safe differentials; detection only, **no cache**, findings `unverified` until proof-bound |
 
 Injected policy flags always apply: rate cap 10 req/s (scope may lower),
 no redirect following, no OAST/interactsh, intrusive template classes
@@ -276,8 +278,17 @@ rustysec auth forget dvwa-lab
   differential probe), and ffuf vhost mode — all typed adapters
   through the policy gate with scope post-filter, pre-cap graph
   observations, and hunt-planner integration (`archive|certs|dns|
-  js|params` intents). Active validation is Wave E (plan only).
-  See [docs/deep-recon.md](docs/deep-recon.md).
+  js|params` intents). See [docs/deep-recon.md](docs/deep-recon.md).
+- **Active validation (Wave E):** SSRF with an operator-owned
+  callback listener (loopback lab listener or your own
+  `tools.ssrf_callback_url`; public OAST denied), SSTI
+  arithmetic-canary differential, SQLi via nuclei `sqli` tags or
+  detection-only sqlmap (flag allowlist), IDOR two-account
+  read-only comparison (`--auth` + `--auth-b`), and race/cache/
+  smuggling safe-differential probes — all intrusive approve-each,
+  scope/rate/budget gated, detection only, hunt-planner
+  integrated. Findings stay `unverified` until proof-bound.
+  See [docs/active-validation.md](docs/active-validation.md).
 
 ### Reporting
 
@@ -318,8 +329,8 @@ has a 300 ms arming delay, and Enter/Space/paste/mouse can never approve.
   variable.
 - Optional, only for the adapters you use: gitleaks, semgrep (plus local
   rules), subfinder, httpx, nuclei (plus templates), nmap, katana, ffuf
-  (plus your wordlist), whatweb, trivy (plus its offline DB), dalfox v3
-  — installed and provisioned by you.
+  (plus your wordlist), whatweb, trivy (plus its offline DB), dalfox v3,
+  gau, dnsx, sqlmap — installed and provisioned by you.
 
 ## Install
 

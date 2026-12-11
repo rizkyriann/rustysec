@@ -445,3 +445,129 @@ deliberately ignores proxy env), so archive/cert live data
 remains fixture-verified, not live-proven. dns_resolve live
 against example.com completed. Release binary 19,855,864
 bytes (18.9 MiB, +0.44 MiB vs Wave C).
+
+## Wave E — active validation (2026-12-11)
+
+Seven typed intrusive probes (`crates/rustysec-tools/src/active_validation.rs`),
+all approve-each through the policy gate, Lab/BugBounty only, no
+cache, rate ≤10 req/s (scope/config may lower), compact envelopes
+(≤~1,000 est. tokens), findings `unverified` with proof candidate;
+`validated` still requires bound proxy proof or validation-engine
+evidence (DH-10). Coverage is marked only on conclusive runs;
+inconclusive verdicts leave the cell untested (enforced in the
+probe outcome and in hunt intent completion). Credential-naming
+parameters are refused. Operator guide: `docs/active-validation.md`.
+
+### Probes
+
+- `ssrf_probe` (DH-14): baseline + one callback probe against a
+  native loopback listener (`127.0.0.1:0`, unique token path,
+  concurrent accept) or an operator-owned
+  `tools.ssrf_callback_url`. Public OAST/collaborator suffixes are
+  denied in config validation and rechecked at prepare; nuclei
+  `-ni` stays on. Callback receipt is egress evidence (medium,
+  unverified), not exploitable-SSRF proof. Operator-URL mode
+  cannot confirm egress locally: verdict
+  `inconclusive-egress-unconfirmed`, no coverage marked.
+- `ssti_probe` (DH-15): baseline + arithmetic canaries for five
+  template families; detection requires rendered product absent
+  from baseline and literal expression absent. Reflection alone is
+  not a finding; no code-execution/file/shell payloads. The
+  validation engine gained an `ssti` class reusing the same
+  canaries, so promotion needs deterministic evidence.
+- SQLi (DH-15): nuclei `sqli`/`ssti` profiles (intrusive,
+  tag-selected, blind/time-based/OAST/OOB excluded, `-ni`) plus
+  `sqlmap_detect`, a detection-only subprocess with a hard argv
+  allowlist (`-r` 0600 request file, `-p`, level/risk 1,
+  threads 1, delay ≥1, `--technique=BE`, batch/flush/fresh,
+  timeout/retries bounded). No union/time/stacked, no
+  dump/enumeration/os/file flags are ever constructed; auth rides
+  in the request file, never argv; `Payload:` lines are dropped.
+  Text-parse verdict is lower-confidence (medium, unverified).
+- `idor_probe` (DH-16): two distinct operator profiles
+  (`--auth` + `--auth-b`, both binding-validated by the gate
+  before approval), GET-only, ≤3 ids, A/B/unauthenticated
+  comparison on status/length/hash/similarity/owner-marker;
+  bodies are hashed, never stored. No bulk enumeration.
+- `race_probe` / `cache_probe` / `smuggling_probe` (DH-17):
+  bounded parallel burst (2–8, finding only on duplicate POST
+  success markers), unique cache-busters with an inert `.invalid`
+  canary (never poisons shared caches), and raw-head parser
+  differentials with no CL/TE conflict or desync payloads.
+  Differentials alone are inconclusive; smuggling consistency
+  does not rule out desync, and the envelope says so.
+
+### Hunt / CLI integration
+
+Deterministic planner proposes Wave E validate intents from
+coverage gaps (priority 48) and unverified Wave E findings (92);
+IDOR requires `--auth-b`; SQLi prefers `sqlmap_detect`, falling
+back to the nuclei `sqli` profile. Guided-scan pins, chat/scan
+`--auth-b`, TUI guided-scan tool list, knowledge coverage phase,
+and tools doctor (callback mode/host, public-OAST denial) are
+wired. Endpoint coverage classes gained race/cache/smuggling.
+
+### Tools installed on the VM (operator-approved Wave E install)
+
+sqlmap 1.10.12 from the official PyPI sdist into
+`~/.local/share/sqlmap-1.10.12/` with a `~/.local/bin/sqlmap`
+wrapper, SHA-256 verified against PyPI metadata
+(`e5acfbea…119f`). GPL-2.0: subprocess only, never bundled,
+linked, or vendored. RustySec itself still never auto-installs
+anything. Zero new Rust dependencies (318 in Cargo.lock).
+
+### Deferred (disclosed, not faked)
+
+SSRF DNS-only confirmation; nuclei OAST/self-hosted interactsh
+(`-ni` always); blind XSS via operator callback; IDOR
+state-changing comparisons (GET-only is stricter than the
+read-only default); IDOR coverage auth-state keyed to account A
+(both profiles disclosed in envelope/audit); sqlmap subprocess
+request count unknown (`requests_sent: 0`, disclosed); TUI
+guided scan has no `--auth-b` field, so IDOR pins need CLI/chat;
+guided nuclei pin remains the default profile (sqli/ssti via
+tool call/hunt).
+
+### Verification (mock/fixture)
+
+Fixture tests cover: intrusive denial despite pre-approved
+class, SSRF callback receipt, SSTI evaluation, cache canary,
+race duplicate success, smuggling consistency, credential
+parameter refusal, out-of-scope block, public-OAST config
+rejection, two-account IDOR (bodies hashed, cookie absent,
+missing `--auth-b` typed error), sqlmap argv allowlist + parser
+(payload lines dropped) and a fake-binary gate flow, planner
+mapping (IDOR gated on second auth, sqlmap preferred/nuclei
+fallback, under-classified intents blocked), and CLI
+doctor/pins. Full workspace suite, clippy `-D warnings`, and
+cargo-audit results are recorded in the Wave E commit message.
+
+### Wave E live verification (DVWA localhost only, 2026-12-11)
+
+DVWA restored on `127.0.0.1:8080` only (setup re-run after VM
+reset; two lab accounts, security low, isolated data dir, rate
+5 req/s, deterministic hunt, zero LLM tokens). Nuclei default
+profile exceeded 12 minutes on DVWA and was killed/disabled for
+the live run (disclosed; sqli profile remains fixture-verified).
+Two live defects found and fixed: (1) inconclusive Wave E
+envelopes could become tested-clean via hunt intent completion —
+now coverage requires a conclusive envelope state; (2) completed
+exploration intents starved coverage-gap intents (638 gaps,
+planner proposed nothing) — planner now filters dedup-coalesced
+intents before truncation. After fixes, hunt rounds proposed and
+executed intrusive intents approve-each (PTY gate prompts):
+sqlmap 3× not-injectable on the discovered parameterized
+endpoints (`fi/?page`, `instructions.php?doc`; katana surface
+was login-limited, so the DVWA SQLi endpoint was not in the
+graph — no vulnerable verdict is claimed), SSRF/SSTI
+inconclusive session-lost on `fi/?page` with coverage correctly
+left untested, SSRF no-callback and SSTI not-evaluated
+tested-clean on `instructions.php?doc`, IDOR 14 done
+tested-clean (shared pages, no owner-bound object — no IDOR
+finding claimed), race/cache/smuggling 15 done each.
+Coverage tested rose 2 → 71 cells; envelope est. 625–827 tokens
+per Wave E probe. Findings stayed `unverified`; the only finding
+was the pre-existing PHP fingerprint. Release binary
+20,235,512 bytes (19.3 MiB, +0.36 MiB vs Wave D). Operator skill
+files verified byte-identical against the pre-Wave-E hash
+manifest (249 files).

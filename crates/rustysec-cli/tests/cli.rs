@@ -3425,3 +3425,103 @@ fn phase11_wave_d_deep_recon_doctor_and_pins() {
     );
     assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
 }
+
+#[test]
+fn phase11_wave_e_active_validation_doctor_and_pins() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let out = run(home, &["--json", "tools", "list"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let tools = v["tools"].as_array().unwrap();
+    let find = |name: &str| {
+        tools
+            .iter()
+            .find(|t| t["tool"] == name)
+            .unwrap_or_else(|| panic!("{name} in tools list: {v}"))
+            .clone()
+    };
+    for name in [
+        "ssrf_probe",
+        "ssti_probe",
+        "idor_probe",
+        "race_probe",
+        "cache_probe",
+        "smuggling_probe",
+    ] {
+        assert_eq!(find(name)["available"], true, "{name} built-in");
+        assert_eq!(find(name)["risk_class"], "intrusive", "{name}");
+        assert_eq!(
+            find(name)["cache_class"],
+            "none (active payloads)",
+            "{name}"
+        );
+    }
+    // sqlmap missing on hermetic PATH: typed unavailable + hint.
+    assert_eq!(find("sqlmap_detect")["available"], false);
+    assert_eq!(find("sqlmap_detect")["risk_class"], "intrusive");
+    assert!(
+        find("sqlmap_detect")["install_hint"]
+            .as_str()
+            .unwrap_or("")
+            .contains("never bundled")
+    );
+    assert_eq!(v["ssrf_callback"]["mode"], "loopback-listener");
+
+    // Pins: parameterized URL required; missing sqlmap exits 6;
+    // all before any provider call.
+    let scope = home.join("scope.toml");
+    std::fs::write(
+        &scope,
+        "name=\"lab\"\nallowlist=[\"example.com\",\"*.example.com\",\"127.0.0.1:8080\"]\nexclusions=[]\n",
+    )
+    .unwrap();
+    let scope_arg = scope.to_str().unwrap().to_string();
+    let out = run(
+        home,
+        &[
+            "--scope",
+            &scope_arg,
+            "scan",
+            "https://www.example.com/item",
+            "--tool",
+            "ssti_probe",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("parameterized"), "{}", stderr(&out));
+    let out = run(
+        home,
+        &[
+            "--scope",
+            &scope_arg,
+            "scan",
+            "https://www.example.com/item?id=1",
+            "--tool",
+            "sqlmap_detect",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(6), "{}", stderr(&out));
+    assert!(stderr(&out).contains("sqlmap_detect"), "{}", stderr(&out));
+    // Public OAST callback config is rejected at config validation.
+    let config = home.join("config.toml");
+    std::fs::write(
+        &config,
+        "[tools]\nssrf_callback_url = \"https://abc.oast.fun\"\n",
+    )
+    .unwrap();
+    let out = run(
+        home,
+        &["--config", config.to_str().unwrap(), "tools", "list"],
+        &[],
+    );
+    assert_ne!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(
+        stderr(&out).contains("public OAST") || stdout(&out).contains("public OAST"),
+        "{}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+}

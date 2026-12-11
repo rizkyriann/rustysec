@@ -13,6 +13,7 @@ rustysec hunt resume example --scope scope.toml
 # Opt-in LLM planner (budgeted; proposals validated by Rust)
 rustysec hunt --scope scope.toml --engagement example --planner llm \
   --planning-budget-tokens 4000 --skills-compat ~/bug-bounty-skill
+rustysec hunt --scope scope.toml --engagement example --auth alice --auth-b bob
 rustysec intent list --engagement example --status proposed   # awaiting approval
 rustysec intent approve <intent-id>                            # intrusive, approve-each
 ```
@@ -33,8 +34,11 @@ summary (`hunt-summary/v1` with `--json`) and a resumable state.
   adds archive + certs on domains (passive), dns
   (subdomain-takeover) on subdomains/hosts, js (secrets) on JS
   endpoints, and GET params on other endpoints (intent kinds
-  `archive|certs|dns|js|params`, see `docs/deep-recon.md`);
-  adapter-backed
+  `archive|certs|dns|js|params`, see `docs/deep-recon.md`); Wave E
+  active-validation gaps (ssrf/ssti/sqli/idor/race/cache/
+  smuggling, see `docs/active-validation.md`) become intrusive
+  `validate` intents (idor only with `--auth-b`; sqli maps to
+  sqlmap when installed, else nuclei `sqli` tags); adapter-backed
   coverage gaps → vuln-class intents (skill-routed `hunt-*` when
   present in `--skills-compat`, names only, files never modified);
   stale assets → re-enumeration. Routine next-step decisions cost
@@ -56,10 +60,11 @@ summary (`hunt-summary/v1` with `--json`) and a resumable state.
   no executor until Wave F; `report` intents are deterministic
   summaries. Coverage is marked tested-clean by completion only
   for class-precise adapters (dalfox→xss, gitleaks/js_analyze→
-  secrets, dns_resolve→subdomain-takeover); a
-  nuclei default-profile run never marks a class tested, and gap
-  classes without an adapter yet (idor/csrf/ssrf/…, Wave E) are
-  disclosed, never fake-tested.
+  secrets, dns_resolve→subdomain-takeover, Wave E probes→their
+  class); a nuclei default-profile run never marks a class tested
+  (sqli/ssti tag profiles mark via parser signals), and gap
+  classes without an adapter (csrf/rce/lfi/…) are disclosed,
+  never fake-tested.
 - **Noise governor.** Shared token buckets (global + per-host) at
   the effective rate: ceiling 10 req/s, scope/config may only
   lower; adapter-internal rate flags are divided across workers.

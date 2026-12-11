@@ -444,7 +444,7 @@ fn findings_validate_impl(
             CliError::new(
                 2,
                 format!(
-                    "unknown validation class '{raw}' (xss-reflected|sqli|ssrf|exposed-file|header-tls)"
+                    "unknown validation class '{raw}' (xss-reflected|sqli|ssti|ssrf|exposed-file|header-tls)"
                 ),
             )
         })?,
@@ -452,7 +452,7 @@ fn findings_validate_impl(
             CliError::new(
                 2,
                 format!(
-                    "no safe validation playbook classifies finding {} (source={}, title={:?}); pass --class xss-reflected|sqli|ssrf|exposed-file|header-tls if a playbook applies, or validate manually — model opinion never promotes",
+                    "no safe validation playbook classifies finding {} (source={}, title={:?}); pass --class xss-reflected|sqli|ssti|ssrf|exposed-file|header-tls if a playbook applies, or validate manually — model opinion never promotes",
                     row.id, row.source_class, row.title
                 ),
             )

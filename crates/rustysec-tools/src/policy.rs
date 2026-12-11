@@ -705,7 +705,10 @@ impl PolicyGate {
         // Coverage auth-state dimension (Appendix D): operator auth
         // profile label only, never material.
         let auth_state = match &prepared.auth {
-            Some(binding) => format!("authenticated:{}", binding.material.label()),
+            Some(binding) => format!(
+                "authenticated:{}",
+                binding.materials.first().map(|m| m.label()).unwrap_or("?")
+            ),
             None => "unauthenticated".to_string(),
         };
         let target_label = prepared
@@ -829,45 +832,49 @@ impl PolicyGate {
         }
         if let Some(binding) = &prepared.auth {
             let scope_hash = self.scope_hash().unwrap_or_default();
-            match binding.material.validate_binding(
-                &scope_hash,
-                &binding.targets,
-                crate::cache::now_epoch_seconds(),
-            ) {
-                Ok(()) => {
-                    let _ = self.write_audit(
-                        "auth-used",
-                        serde_json::json!({
-                            "tool": tool_name,
-                            "auth_profile": binding.material.label(),
-                            "auth_kind": binding.material.kind().as_str(),
-                            "auth_hash_prefix": binding.material.hash_prefix(),
-                            "target": target_label,
-                        }),
-                    );
-                }
-                Err(e) => {
-                    let _ = self.write_audit(
-                        "auth-blocked",
-                        serde_json::json!({
-                            "tool": tool_name,
-                            "auth_profile": binding.material.label(),
-                            "auth_hash_prefix": binding.material.hash_prefix(),
-                            "target": target_label,
-                        }),
-                    );
-                    return self.finish_blocked(
-                        &execution_id,
-                        tool_name,
-                        risk,
-                        &args_redacted,
-                        prepared.target.clone(),
-                        verdict,
-                        ErrorCode::Scope,
-                        format!("Blocked: {e}"),
-                        None,
-                        false,
-                    );
+            // Wave E: IDOR binds two profiles; every profile is
+            // validated before approval (DH-16).
+            for material in &binding.materials {
+                match material.validate_binding(
+                    &scope_hash,
+                    &binding.targets,
+                    crate::cache::now_epoch_seconds(),
+                ) {
+                    Ok(()) => {
+                        let _ = self.write_audit(
+                            "auth-used",
+                            serde_json::json!({
+                                "tool": tool_name,
+                                "auth_profile": material.label(),
+                                "auth_kind": material.kind().as_str(),
+                                "auth_hash_prefix": material.hash_prefix(),
+                                "target": target_label,
+                            }),
+                        );
+                    }
+                    Err(e) => {
+                        let _ = self.write_audit(
+                            "auth-blocked",
+                            serde_json::json!({
+                                "tool": tool_name,
+                                "auth_profile": material.label(),
+                                "auth_hash_prefix": material.hash_prefix(),
+                                "target": target_label,
+                            }),
+                        );
+                        return self.finish_blocked(
+                            &execution_id,
+                            tool_name,
+                            risk,
+                            &args_redacted,
+                            prepared.target.clone(),
+                            verdict,
+                            ErrorCode::Scope,
+                            format!("Blocked: {e}"),
+                            None,
+                            false,
+                        );
+                    }
                 }
             }
         }

@@ -1,8 +1,9 @@
 # RustySec Deep-Hunting Plan — Phase 11: Autonomous Hunting Depth
 
-Status: **Waves A–D built 2026-12-11** (DH defaults approved by Rizky;
+Status: **Waves A–E built 2026-12-11** (DH defaults approved by Rizky;
 decision 0014, `docs/graph.md`, `docs/hunt.md`, `docs/proxy.md`,
-`docs/deep-recon.md`); Waves E–F remain plan only.
+`docs/deep-recon.md`, `docs/active-validation.md`); Wave F remains
+plan only.
 Written 2026-12-11 after Rizky
 asked for "deep hunting seperti artex": hunting depth matching or
 exceeding ARTEX, on RustySec's own architecture.
