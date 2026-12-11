@@ -585,3 +585,27 @@ rustysec report --type bug-bounty --format md --out report.md
 4. JS analysis: Rust extractor vs jsluice subprocess?
 5. Engagement export: bundle format reuse (session-bundle) or new?
 6. LLM planner default tier and planning budget share?
+
+## Appendix D — Implementation seams and known friction (architecture inventory)
+
+- Graph ingestion must hook the existing finding-sink seam but consume
+  pre-cap parser observations, not capped envelopes; a typed
+  observation contract per adapter is Wave A work. Asset identity
+  tension to resolve: findings are project-scoped, evidence is
+  session-scoped, graph is engagement-scoped.
+- Coverage cells include auth-state as a dimension; today's coverage
+  is tool-executed booleans and cannot distinguish tested-clean from
+  untested — the ledger fixes exactly that.
+- Workers contend on the synchronous `ApprovalHandler`, `&mut`
+  PolicyGate, and shared store; Wave B includes the concurrency
+  redesign (serialized approvals, gate/store locking discipline)
+  rather than assuming parallelism is free.
+- The recording proxy is the hardest fit: no TLS stack in the tools
+  crate today (validation transport is HTTP-only), current adapters
+  deliberately omit raw bodies, and capture approval semantics for
+  operator-initiated traffic differ from per-tool-call approval.
+  Wave C starts with the TLS/CA/lifecycle decision; HTTPS validation
+  shares that decision.
+- New contracts (intent, asset, coverage cell, capture) follow the
+  existing `*/v1` schema pattern; new subsystems inject persistence
+  via traits like today's AuditSink/EvidenceSink/ToolCache.
