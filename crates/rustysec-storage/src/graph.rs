@@ -1666,6 +1666,250 @@ impl Store {
     }
 }
 
+// ---------------------------------------------------------- Wave B hunt
+
+/// Minimal engagement finding view for the planner (Wave B):
+/// unverified findings drive validation intents; no detail body.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngagementFinding {
+    pub id: String,
+    pub title: String,
+    pub severity: String,
+    pub status: String,
+    pub asset: String,
+    pub asset_id: Option<String>,
+}
+
+impl Store {
+    /// Seed assets deterministically from the operator scope file
+    /// (Wave B hunt start): canonical kind+identity rows only, no
+    /// exploration row (seeding is not exploration), no coverage.
+    /// Returns how many were newly inserted.
+    pub fn seed_assets(
+        &self,
+        engagement_id: &str,
+        seeds: &[(String, String)],
+    ) -> Result<u64, StorageError> {
+        let eng = self.get_engagement(engagement_id)?;
+        if eng.status != "active" {
+            return Err(validation(format!(
+                "engagement '{}' is {}; seeding requires an active engagement",
+                eng.name, eng.status
+            )));
+        }
+        let now = rustysec_core::now_rfc3339();
+        let mut inserted = 0u64;
+        for (kind, canonical) in seeds {
+            if !ASSET_KINDS.contains(&kind.as_str()) {
+                continue;
+            }
+            let canonical = redact_text(canonical.trim());
+            if canonical.is_empty() || canonical.len() > 2048 {
+                continue;
+            }
+            inserted += self.conn.execute(
+                "INSERT OR IGNORE INTO assets(id, engagement_id, kind, canonical, parent_id,
+                    first_seen, last_seen, source, attrs_json)
+                 VALUES (?1,?2,?3,?4,NULL,?5,?5,'scope-seed','{}')",
+                params![
+                    rustysec_core::new_id("asset"),
+                    engagement_id,
+                    kind,
+                    canonical,
+                    now
+                ],
+            )? as u64;
+        }
+        if inserted > 0 {
+            self.audit_graph(
+                "engagement_seeded",
+                serde_json::json!({"engagement_id": engagement_id, "assets_new": inserted}),
+            )?;
+        }
+        Ok(inserted)
+    }
+
+    pub fn get_asset(&self, asset_id: &str) -> Result<Option<AssetRow>, StorageError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, engagement_id, kind, canonical, parent_id, first_seen, last_seen, source, attrs_json
+                 FROM assets WHERE id = ?1",
+                params![asset_id],
+                |row| {
+                    Ok(AssetRow {
+                        schema_version: "asset/v1".into(),
+                        id: row.get(0)?,
+                        engagement_id: row.get(1)?,
+                        kind: row.get(2)?,
+                        canonical: row.get(3)?,
+                        parent_id: row.get(4)?,
+                        first_seen: row.get(5)?,
+                        last_seen: row.get(6)?,
+                        source: row.get(7)?,
+                        attrs: serde_json::from_str(&row.get::<_, String>(8)?)
+                            .unwrap_or_else(|_| serde_json::json!({})),
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Atomic next-intent claim for Wave B workers: one UPDATE whose
+    /// subquery picks the highest-priority approved intent, so two
+    /// workers (even in separate processes) can never claim the same
+    /// intent. `allow_intrusive=false` leaves intrusive intents
+    /// approved-but-waiting (autonomous mode, DH-7).
+    pub fn claim_next_intent(
+        &self,
+        engagement_id: &str,
+        worker: &str,
+        allow_intrusive: bool,
+    ) -> Result<Option<IntentRow>, StorageError> {
+        let now = rustysec_core::now_rfc3339();
+        let claimed_id: Option<String> = self
+            .conn
+            .query_row(
+                "UPDATE intents SET status = 'claimed', claimed_by = ?2, claimed_at = ?3,
+                    attempts = attempts + 1, updated_at = ?3
+                 WHERE id = (SELECT id FROM intents
+                             WHERE engagement_id = ?1 AND status = 'approved'
+                               AND (?4 OR risk_class != 'intrusive')
+                             ORDER BY priority DESC, created_at, id LIMIT 1)
+                 RETURNING id",
+                params![engagement_id, worker, now, allow_intrusive as i64],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match claimed_id {
+            Some(id) => Ok(Some(self.get_intent(&id)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn mark_intent_running(&self, intent_id: &str, worker: &str) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE intents SET status = 'running', updated_at = ?3
+             WHERE id = ?1 AND status = 'claimed' AND claimed_by = ?2",
+            params![intent_id, worker, rustysec_core::now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// Crash/resume recovery: claimed/running intents from a dead
+    /// run return to approved (attempts already counted at claim).
+    /// Approvals are never carried by this — intent approval is
+    /// queue state, tool-call approval is re-asked at the gate.
+    pub fn requeue_stale_intents(&self, engagement_id: &str) -> Result<u64, StorageError> {
+        let changed = self.conn.execute(
+            "UPDATE intents SET status = 'approved', claimed_by = NULL, updated_at = ?2
+             WHERE engagement_id = ?1 AND status IN ('claimed','running')",
+            params![engagement_id, rustysec_core::now_rfc3339()],
+        )? as u64;
+        if changed > 0 {
+            self.audit_graph(
+                "intents_requeued",
+                serde_json::json!({"engagement_id": engagement_id, "count": changed}),
+            )?;
+        }
+        Ok(changed)
+    }
+
+    /// Bounded retry: a failed intent returns to approved only
+    /// while attempts < cap (no silent loops, plan §5.3).
+    pub fn requeue_failed_intent(
+        &self,
+        intent_id: &str,
+        max_attempts: u64,
+    ) -> Result<bool, StorageError> {
+        let changed = self.conn.execute(
+            "UPDATE intents SET status = 'approved', claimed_by = NULL, updated_at = ?3
+             WHERE id = ?1 AND status = 'failed' AND attempts < ?2",
+            params![intent_id, max_attempts as i64, rustysec_core::now_rfc3339()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Cumulative provider tokens spent by sessions bound to this
+    /// engagement (the engagement budget ledger; deterministic hunt
+    /// rounds spend zero).
+    pub fn engagement_usage_tokens(&self, engagement_id: &str) -> Result<u64, StorageError> {
+        let total: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(u.input_tokens + u.output_tokens), 0)
+             FROM usage_records u JOIN sessions s ON s.id = u.session_id
+             WHERE s.engagement_id = ?1",
+            params![engagement_id],
+            |r| r.get(0),
+        )?;
+        Ok(total.max(0) as u64)
+    }
+
+    pub fn list_engagement_findings(
+        &self,
+        engagement_id: &str,
+        status: Option<&str>,
+        limit: u64,
+    ) -> Result<Vec<EngagementFinding>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, severity, status, asset, asset_id FROM findings
+             WHERE engagement_id = ?1 AND (?2 IS NULL OR status = ?2)
+             ORDER BY created_at, id LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![engagement_id, status, limit as i64], |row| {
+            Ok(EngagementFinding {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                severity: row.get(2)?,
+                status: row.get(3)?,
+                asset: row.get(4)?,
+                asset_id: row.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Operator run settings recorded on the engagement (autonomy /
+    /// budget changes are audit events; planner code never calls
+    /// this — only the hunt CLI with operator flags).
+    pub fn update_engagement_run(
+        &self,
+        engagement_id: &str,
+        autonomy: Option<&str>,
+        budget_tokens: Option<u64>,
+    ) -> Result<EngagementRow, StorageError> {
+        let eng = self.get_engagement(engagement_id)?;
+        if let Some(a) = autonomy
+            && !matches!(a, "manual" | "assisted" | "autonomous")
+        {
+            return Err(validation(format!("invalid autonomy '{a}'")));
+        }
+        self.conn.execute(
+            "UPDATE engagements SET autonomy = COALESCE(?2, autonomy),
+                budget_tokens = COALESCE(?3, budget_tokens), updated_at = ?4
+             WHERE id = ?1",
+            params![
+                eng.id,
+                autonomy,
+                budget_tokens.map(|v| v as i64),
+                rustysec_core::now_rfc3339()
+            ],
+        )?;
+        self.audit_graph(
+            "engagement_run_updated",
+            serde_json::json!({
+                "engagement_id": eng.id, "autonomy": autonomy,
+                "budget_tokens": budget_tokens,
+            }),
+        )?;
+        self.get_engagement(&eng.id)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1917,6 +2161,115 @@ mod tests {
         drop(store);
         let store = Store::open(&path).unwrap();
         assert_eq!(crate::current_version(&store.conn).unwrap(), 5);
+    }
+
+    #[test]
+    fn wave_b_claim_next_requeue_seed_usage() {
+        let (_dir, mut store, eng) = store_with_engagement();
+        let seeded = store
+            .seed_assets(
+                &eng.id,
+                &[
+                    ("domain".into(), "example.com".into()),
+                    ("domain".into(), "example.com".into()),
+                    ("bogus".into(), "x".into()),
+                ],
+            )
+            .unwrap();
+        assert_eq!(seeded, 1);
+        assert_eq!(
+            store
+                .seed_assets(&eng.id, &[("domain".into(), "example.com".into())])
+                .unwrap(),
+            0
+        );
+        let asset = store.list_assets(&eng.id, None, 10).unwrap().remove(0);
+        assert_eq!(
+            store.get_asset(&asset.id).unwrap().unwrap().canonical,
+            "example.com"
+        );
+        let mk = |kind: &str, risk: &str, pri: i64, class: Option<&str>| IntentProposal {
+            kind: kind.into(),
+            asset_id: Some(asset.id.clone()),
+            vuln_class: class.map(|c| c.into()),
+            auth_state: "unauthenticated".into(),
+            skill_ref: None,
+            risk_class: risk.into(),
+            priority: pri,
+            budget_tokens: Some(1000),
+            budget_tools: Some(1),
+            budget_seconds: Some(60),
+            created_by: "planner".into(),
+        };
+        let (low, _) = store
+            .propose_intent(&eng.id, &mk("enumerate", "network-passive", 1, None))
+            .unwrap();
+        let (high, _) = store
+            .propose_intent(&eng.id, &mk("fingerprint", "network-active", 9, None))
+            .unwrap();
+        let (intr, _) = store
+            .propose_intent(&eng.id, &mk("validate", "intrusive", 99, Some("xss")))
+            .unwrap();
+        for i in [&low, &high, &intr] {
+            store.approve_intent(&i.id).unwrap();
+        }
+        // Autonomous claim skips intrusive, takes highest priority.
+        let claimed = store
+            .claim_next_intent(&eng.id, "w1", false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.id, high.id);
+        assert_eq!(claimed.attempts, 1);
+        store.mark_intent_running(&claimed.id, "w1").unwrap();
+        assert_eq!(store.get_intent(&claimed.id).unwrap().status, "running");
+        // Second worker gets the next, never the same intent.
+        let second = store
+            .claim_next_intent(&eng.id, "w2", false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.id, low.id);
+        assert!(
+            store
+                .claim_next_intent(&eng.id, "w3", false)
+                .unwrap()
+                .is_none(),
+            "intrusive waits in autonomous mode"
+        );
+        // Resume requeues claimed/running; intrusive claimable when allowed.
+        assert_eq!(store.requeue_stale_intents(&eng.id).unwrap(), 2);
+        let intr_claimed = store
+            .claim_next_intent(&eng.id, "w1", true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(intr_claimed.id, intr.id);
+        // Bounded retry.
+        store
+            .finish_intent(&intr.id, "failed", None, Some("boom"))
+            .unwrap();
+        assert!(store.requeue_failed_intent(&intr.id, 2).unwrap());
+        let again = store
+            .claim_next_intent(&eng.id, "w1", true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(again.id, intr.id);
+        store
+            .finish_intent(&intr.id, "failed", None, Some("boom2"))
+            .unwrap();
+        assert!(
+            !store.requeue_failed_intent(&intr.id, 2).unwrap(),
+            "attempt cap"
+        );
+        assert_eq!(store.engagement_usage_tokens(&eng.id).unwrap(), 0);
+        let updated = store
+            .update_engagement_run(&eng.id, Some("autonomous"), Some(5000))
+            .unwrap();
+        assert_eq!(updated.autonomy, "autonomous");
+        assert_eq!(updated.budget_tokens, Some(5000));
+        assert!(
+            store
+                .update_engagement_run(&eng.id, Some("yolo"), None)
+                .is_err()
+        );
     }
 
     #[test]

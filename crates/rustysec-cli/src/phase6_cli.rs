@@ -2672,7 +2672,11 @@ pub fn make_finding_sink(
                         })
                     })
                     .filter(|c| rustysec_core::coverage::valid_vuln_class(c));
-                match store.lock().unwrap().upsert_finding(&input) {
+                // Bind first: a scrutinee guard would live through
+                // the match arms and deadlock the engagement-link
+                // re-lock below (Wave B hunt exposed this).
+                let upserted = store.lock().unwrap().upsert_finding(&input);
+                match upserted {
                     Ok((row, _is_new)) => {
                         if let Some((engagement_id, auth_state)) = &engagement {
                             let mut store = store.lock().unwrap();

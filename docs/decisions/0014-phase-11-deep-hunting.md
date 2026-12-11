@@ -115,3 +115,97 @@ proof capture/retester (Wave C; Wave A ships the proof table/API
 only), deep-recon adapters (Wave D), active probes (Wave E),
 chaining/TUI engagement view/report coverage section (Wave F).
 Zero new dependencies (DH-19).
+
+## Wave B — planner–worker loop (2026-12-11)
+
+Implemented plan §5 (steps 11.3–11.5): deterministic
+coverage-driven planner (default, zero provider tokens, no API key
+required), opt-in budgeted LLM planner with Rust validation of
+proposals, ≤3 typed-tool workers, noise governor, serialized
+approval queue, `hunt`/`hunt resume` CLI. Mock/fixture verified
+(fake adapters + mock provider); no live target, no provider key.
+Operator skill collection not modified. Zero new dependencies, no
+schema migration.
+
+### Planner
+
+- Pure function of the graph snapshot, priority order per §5.1:
+  unverified findings → validation; domain → passive enumerate,
+  subdomain/host/service → fingerprint, endpoint → crawl;
+  adapter-backed coverage gaps (xss/cve/misconfig/info-disclosure)
+  → vuln-class intents, skill-routed `hunt-*`/`vuln-*` only when
+  the name exists in the operator index; stale (>7d) assets →
+  re-enumeration. Gap classes without an adapter (Wave E) are
+  disclosed, never fake-tested. Scope allowlist seeds assets
+  deterministically (wildcard apex → domain, host:port → service,
+  URL prefix → endpoint; CIDRs disclosed, not seeded).
+- LLM planner (`--planner llm`): digest ≤2,500 est. tokens
+  (DH-20), strict-JSON proposals, asset-in-graph + enum + scope
+  re-check + risk-must-equal-Rust-mapped-risk validation, any
+  tool/command/target field rejects the proposal. Planning budget
+  pre-flight (estimate + 1,000 reserve) refuses before provider
+  spend; usage recorded as `planning` phase; empty/invalid →
+  deterministic fallback with disclosure. Skill bodies are not
+  sent (names/routing only) — deviation from §5.2 "skill slices",
+  deferred until a measured need; digest cap is the binding
+  constraint either way.
+
+### Workers, governor, approvals
+
+- Intent→tool mapping is a single Rust table; arguments are
+  Rust-built (endpoint query values were stripped at ingest, so
+  parameterized probes use a synthetic `=test` value, disclosed).
+  Mapped risk above declared risk blocks the intent. `chain` has
+  no executor until Wave F; `report` is a deterministic summary.
+  Coverage tested-clean on completion only for class-precise
+  adapters (dalfox→xss, gitleaks→secrets).
+- Claim is one atomic UPDATE…(SELECT … ORDER BY priority) in
+  storage; autonomous mode leaves intrusive intents
+  approved-but-unclaimed. Each worker owns a policy gate sharing
+  the store, governor, and one serialized approval queue (exactly
+  one prompt in flight; Appendix D redesign). No tool-output cache
+  in hunt workers: intent dedup is the cache discipline, and a
+  cache hit must not refresh coverage (Wave A rule).
+- Governor: global + per-host token buckets at
+  min(10, scope/config) req/s; adapter-internal rate flags divided
+  across workers; 429/5xx/WAF signals pause the host 30s→300s
+  doubling and block the intent with disclosure. Governor counts
+  dispatches; per-request pacing inside an adapter remains the
+  adapter's injected rate flag.
+- Non-intrusive planner intents auto-approve as queue state in
+  assisted/autonomous (gate approval unchanged); intrusive stays
+  proposed for `intent approve` + approve-each at the gate;
+  manual auto-approves nothing.
+
+### Budgets, stop, resume, accounting
+
+- Per-intent caps (planner 2,500 tokens/1 tool/900s, clamped to
+  the engagement cap so tiny budgets still plan); engagement cap
+  counts cumulative provider tokens across bound sessions plus
+  this run's envelope context estimate (labeled estimate in the
+  summary). Stop reasons: budget_exhausted (exit 4),
+  coverage_target_reached, max_intents_reached, wall_clock_cap,
+  operator_interrupt (SIGINT between intents), awaiting_approval,
+  no_valid_intents. Every stop prints `hunt-summary/v1` (JSON) or
+  the text equivalent and audits `hunt_started`/`hunt_stopped`.
+- Resume re-validates scope hash (exit 3), requeues
+  claimed/running intents, fresh gate (approvals never carried),
+  done intents coalesce within the 24h TTL so finished work is
+  not re-executed. Failed intents requeue while attempts < 2.
+- Each hunt is a session+task bound to the engagement (scope hash,
+  project link); deterministic rounds write zero usage rows.
+- Bug fixed en route (Wave A latent): the findings sink held the
+  store lock across the engagement-link re-lock and deadlocked on
+  the first engagement-bound finding; hunt workers exposed it.
+
+### Verification (mock/fixture)
+
+342 tests (333 + 9: 7 hunt unit incl. mock-provider LLM planner,
+1 storage claim/requeue, 1 CLI e2e with fake
+subfinder/httpx/katana/nuclei/dalfox), clippy `-D warnings` clean,
+cargo-audit clean. E2E: enumerate→fingerprint→crawl→validate
+rounds, excluded/out-of-scope hosts never enter the graph,
+intrusive dalfox proposed but never executed (0 runs), resume
+executes 0 duplicate intents, tiny budget exits 4, scope mismatch
+exits 3, planner provider tokens = 0 in deterministic mode.
+Deferred: Waves C–F unchanged.

@@ -2751,3 +2751,257 @@ fn phase11_wave_a_engagement_graph_intent_offline() {
     let out = run(dir.path(), &["engagement", "list", "--all"], &[]);
     assert!(stdout(&out).contains("archived"), "{}", stdout(&out));
 }
+
+#[test]
+fn phase11_wave_b_hunt_loop_fake_tools_resume_budget() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    // Fake typed adapters: version probe + fixture JSONL + run counter.
+    let fake = |name: &str, body: &str| -> PathBuf {
+        let counter = home.join(format!("{name}-runs"));
+        let path = home.join(name);
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *version*|*\"-V\"*) echo \"{name} version 9.9.9\"; exit 0;; esac\necho run >> {}\n{body}\n",
+                counter.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    let subfinder = fake(
+        "subfinder",
+        "echo '{\"host\":\"www.example.com\",\"source\":\"crtsh\"}'\necho '{\"host\":\"admin.example.com\",\"source\":\"crtsh\"}'\necho '{\"host\":\"evil.other.com\",\"source\":\"crtsh\"}'",
+    );
+    let httpx = fake(
+        "httpx",
+        "echo '{\"url\":\"https://www.example.com\",\"host\":\"www.example.com\",\"status_code\":200,\"title\":\"Example\",\"tech\":[\"nginx\"]}'",
+    );
+    let katana = fake(
+        "katana",
+        "echo '{\"request\":{\"method\":\"GET\",\"endpoint\":\"https://www.example.com/item?id=1\"},\"response\":{\"status_code\":200,\"technologies\":[\"nginx\"]}}'",
+    );
+    let nuclei = fake(
+        "nuclei",
+        "echo '{\"template-id\":\"missing-security-headers\",\"info\":{\"name\":\"Missing headers\",\"severity\":\"info\",\"tags\":[\"misconfig\"]},\"matched-at\":\"https://www.example.com/login\",\"host\":\"www.example.com\"}'",
+    );
+    let dalfox = fake("dalfox", "echo '{\"meta\":{}}'");
+    let runs = |name: &str| -> usize {
+        std::fs::read_to_string(home.join(format!("{name}-runs")))
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
+    let scope = home.join("scope.toml");
+    std::fs::write(
+        &scope,
+        "name=\"lab\"\nallowlist=[\"example.com\",\"*.example.com\"]\nexclusions=[\"admin.example.com\"]\nrate_limit_per_target_per_minute=600\n",
+    )
+    .unwrap();
+    let cfg = home.join("config.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[provider]\nbase_url=\"https://provider.invalid/v1\"\n[models]\ncheap=\"mock-cheap\"\nstandard=\"mock-standard\"\nstrong=\"mock-strong\"\n[agent]\nmode=\"bug-bounty\"\nautonomy=\"assisted\"\n[tools]\nsubfinder_path=\"{}\"\nhttpx_path=\"{}\"\nkatana_path=\"{}\"\nnuclei_path=\"{}\"\ndalfox_path=\"{}\"\n",
+            subfinder.display(), httpx.display(), katana.display(), nuclei.display(), dalfox.display()
+        ),
+    )
+    .unwrap();
+    let base: Vec<String> = vec![
+        "--config".into(),
+        cfg.to_str().unwrap().into(),
+        "--scope".into(),
+        scope.to_str().unwrap().into(),
+    ];
+    let run_args = |extra: &[&str]| -> Output {
+        let mut args: Vec<&str> = base.iter().map(|s| s.as_str()).collect();
+        args.extend_from_slice(extra);
+        run(home, &args, &[])
+    };
+
+    // Usage errors: workers cap, intrusive pre-approval, LLM key.
+    let out = run_args(&["hunt", "--engagement", "example", "--workers", "4"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    let out = run_args(&[
+        "hunt",
+        "--engagement",
+        "example",
+        "--approve-class",
+        "intrusive",
+    ]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("approve-each"), "{}", stderr(&out));
+    let out = run_args(&["hunt", "--engagement", "example", "--planner", "llm"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("RUSTYSEC_API_KEY"),
+        "{}",
+        stderr(&out)
+    );
+
+    // Engagement + plan-only: zero tokens, no intents written.
+    let out = run_args(&[
+        "engagement",
+        "new",
+        "--name",
+        "example",
+        "--scope-file",
+        scope.to_str().unwrap(),
+        "--budget-tokens",
+        "100000",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let out = run_args(&["--json", "hunt", "--engagement", "example", "--plan-only"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let plan: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(plan["planner_tokens"], 0);
+    let out = run_args(&["intent", "list", "--engagement", "example"]);
+    assert!(stdout(&out).contains("no intents"), "{}", stdout(&out));
+
+    // Full deterministic hunt: enumerate -> fingerprint -> crawl ->
+    // validate gaps; intrusive dalfox waits for operator approval.
+    let out = run_args(&[
+        "--json",
+        "hunt",
+        "--engagement",
+        "example",
+        "--approve-class",
+        "network-passive",
+        "--approve-class",
+        "network-active",
+        "--workers",
+        "3",
+        "--max-intents",
+        "50",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {} stdout: {}",
+        stderr(&out),
+        stdout(&out)
+    );
+    let summary: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(summary["schema_version"], "hunt-summary/v1");
+    assert_eq!(summary["planner"], "deterministic");
+    assert_eq!(
+        summary["tokens"]["planner_provider_tokens"], 0,
+        "zero-token routine decisions"
+    );
+    assert_eq!(summary["tokens"]["planner_calls"], 0);
+    assert_eq!(summary["rate_per_second"], 10);
+    assert_eq!(summary["stop_reason"], "awaiting_approval", "{summary}");
+    assert!(
+        summary["stats"]["intents_done"].as_u64().unwrap() >= 4,
+        "{summary}"
+    );
+    assert!(
+        summary["stats"]["intents_awaiting_approval"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+    assert!(
+        summary["graph"]["assets"].as_u64().unwrap() >= 4,
+        "{summary}"
+    );
+    assert!(summary["graph"]["exploration"].as_u64().unwrap() >= 4);
+    assert_eq!(runs("subfinder"), 1);
+    assert!(runs("httpx") >= 1);
+    assert!(runs("katana") >= 1);
+    assert_eq!(runs("dalfox"), 0, "intrusive never auto-executes");
+    // Excluded/out-of-scope hosts never entered the graph.
+    let out = run_args(&["graph", "assets", "--engagement", "example"]);
+    let assets = stdout(&out);
+    assert!(assets.contains("www.example.com"), "{assets}");
+    assert!(!assets.contains("admin.example.com"), "{assets}");
+    assert!(!assets.contains("evil.other.com"), "{assets}");
+    // Findings integration: nuclei finding is durable + unverified.
+    let out = run_args(&["findings", "list"]);
+    assert!(
+        stdout(&out).contains("missing-security-headers"),
+        "{}",
+        stdout(&out)
+    );
+
+    // Resume: no duplicate tool execution (intent dedup), approvals
+    // not carried (dalfox still waiting, still not executed).
+    let before = (
+        runs("subfinder"),
+        runs("httpx"),
+        runs("katana"),
+        runs("nuclei"),
+    );
+    let out = run_args(&[
+        "--json",
+        "hunt",
+        "resume",
+        "example",
+        "--approve-class",
+        "network-passive",
+        "--approve-class",
+        "network-active",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let summary: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(summary["stats"]["intents_executed"], 0, "{summary}");
+    assert_eq!(
+        (
+            runs("subfinder"),
+            runs("httpx"),
+            runs("katana"),
+            runs("nuclei")
+        ),
+        before
+    );
+    assert_eq!(runs("dalfox"), 0);
+
+    // Scope mismatch on resume exits 3 before any work.
+    let other = home.join("other.toml");
+    std::fs::write(&other, "allowlist=[\"other.example\"]\n").unwrap();
+    let out = run(
+        home,
+        &[
+            "--config",
+            cfg.to_str().unwrap(),
+            "--scope",
+            other.to_str().unwrap(),
+            "hunt",
+            "resume",
+            "example",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("Zero provider calls"),
+        "{}",
+        stderr(&out)
+    );
+
+    // Budget hard stop: tiny engagement budget exits 4 with summary.
+    let out = run_args(&[
+        "--json",
+        "--budget-tokens",
+        "10",
+        "hunt",
+        "--engagement",
+        "tiny",
+        "--approve-class",
+        "network-passive",
+        "--approve-class",
+        "network-active",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(4),
+        "stderr: {} stdout: {}",
+        stderr(&out),
+        stdout(&out)
+    );
+    let summary: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(summary["stop_reason"], "budget_exhausted", "{summary}");
+    assert_eq!(summary["tokens"]["budget_tokens"], 10);
+}

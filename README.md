@@ -240,9 +240,19 @@ rustysec auth forget dvwa-lab
 - Typed **intents** (`rustysec intent list|show|approve|skip|propose`)
   are validated and dedup-coalesced in Rust; approving an intent
   never pre-approves tool calls (intrusive stays approve-each).
-  Planner/worker loop, recording proxy, and deep-recon/active
-  probes are Waves B–E (plan only). See
-  [docs/graph.md](docs/graph.md).
+  Recording proxy and deep-recon/active probes are Waves C–E
+  (plan only). See [docs/graph.md](docs/graph.md).
+- **Planner–worker hunt loop (Wave B):**
+  `rustysec hunt --scope scope.toml --engagement <name>` runs a
+  deterministic coverage-driven planner (**zero LLM tokens** for
+  routine next-step decisions, no API key needed) dispatching
+  typed intents to ≤3 workers through the full policy gate —
+  shared 10 req/s noise governor, serialized approval queue,
+  intrusive approve-each, per-intent/engagement budgets, resumable
+  (`hunt resume`, approvals never carried). `--planner llm` is
+  opt-in and budgeted; model proposals are validated by Rust and
+  can never name tools or arguments. See
+  [docs/hunt.md](docs/hunt.md).
 
 ### Reporting
 
@@ -527,8 +537,8 @@ rate limits, budgets, and tool advertisement are Rust code.
 - [Benchmarks](docs/benchmark/) — mock reports and live measurements
 - [Phase 10 expansion plan](docs/expansion-plan.md) (Waves A–D) and
   [decision 0013](docs/decisions/0013-phase-10-expansion.md)
-- [Phase 11 deep-hunting plan](docs/deep-hunting-plan.md) (Wave A
-  built; B–F planned), [decision 0014](docs/decisions/0014-phase-11-deep-hunting.md),
+- [Phase 11 deep-hunting plan](docs/deep-hunting-plan.md) (Waves A–B
+  built; C–F planned), [hunt guide](docs/hunt.md), [decision 0014](docs/decisions/0014-phase-11-deep-hunting.md),
   and the [engagement graph guide](docs/graph.md)
 - Live-smoke procedures: [Phase 4](docs/live-smoke-phase-4.md) ·
   [Phase 5](docs/live-smoke-phase-5.md) · [Phase 6](docs/live-smoke-phase-6.md) ·

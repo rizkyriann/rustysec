@@ -7,6 +7,7 @@
 
 mod benchmark;
 mod config_load;
+mod hunt;
 mod phase10_cli;
 mod phase11_cli;
 mod phase6_cli;
@@ -426,6 +427,12 @@ enum Command {
         #[command(subcommand)]
         action: phase11_cli::IntentAction,
     },
+    /// Planner-worker hunt loop over an engagement (Phase 11 Wave B;
+    /// deterministic planner default, zero-token routine decisions)
+    Hunt {
+        #[command(flatten)]
+        args: Box<hunt::HuntArgs>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -760,6 +767,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
         Some(Command::Engagement { action }) => phase11_cli::engagement_command(cli, action),
         Some(Command::Graph { action }) => phase11_cli::graph_command(cli, action),
         Some(Command::Intent { action }) => phase11_cli::intent_command(cli, action),
+        Some(Command::Hunt { args }) => hunt::hunt_command(cli, args),
         Some(Command::Config { action }) => config_command(cli, action),
         Some(Command::Usage { session, since }) => usage_command(cli, session, since),
         Some(Command::Chat {
@@ -1864,7 +1872,7 @@ fn skill_roots(
     roots
 }
 
-fn scan_skills(
+pub(crate) fn scan_skills(
     loaded: &Loaded,
     flag_dirs: &[PathBuf],
     compat_flag_dirs: &[PathBuf],
@@ -3155,8 +3163,8 @@ impl ChatContext {
 }
 
 /// Storage-backed audit sink: approvals, executions, audit events (SEC-8).
-struct StoreAuditSink {
-    store: Arc<Mutex<Store>>,
+pub(crate) struct StoreAuditSink {
+    pub(crate) store: Arc<Mutex<Store>>,
 }
 impl AuditSink for StoreAuditSink {
     fn audit(&mut self, record: &AuditRecord) -> Result<(), String> {
@@ -3219,9 +3227,9 @@ impl AuditSink for StoreAuditSink {
 }
 
 /// Storage-backed evidence sink: raw output to 0700/0600 files, never context.
-struct StoreEvidenceSink {
-    store: Arc<Mutex<Store>>,
-    session_id: String,
+pub(crate) struct StoreEvidenceSink {
+    pub(crate) store: Arc<Mutex<Store>>,
+    pub(crate) session_id: String,
 }
 impl EvidenceSink for StoreEvidenceSink {
     fn store(
@@ -3342,8 +3350,8 @@ fn render_approval_prompt(request: &ApprovalRequest) -> String {
 /// Interactive approval via /dev/tty when available (so piped prompts still
 /// prompt on the terminal), else stdin when it is a TTY. Otherwise deny:
 /// non-interactive runs fail closed (SEC-5).
-struct CliApproval {
-    json: bool,
+pub(crate) struct CliApproval {
+    pub(crate) json: bool,
 }
 impl ApprovalHandler for CliApproval {
     fn request(&mut self, request: &ApprovalRequest) -> ApprovalDecision {
