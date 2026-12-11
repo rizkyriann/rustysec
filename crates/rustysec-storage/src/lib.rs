@@ -3,11 +3,15 @@
 //! audit_events, evidence) + Phase 4 migration 0003 (cache_entries,
 //! estimator columns on usage_records) + Phase 6 migration 0004
 //! (projects, session depth, findings, memory, audit hash chain;
-//! `phase6` module). Cache payloads are redacted envelopes only
+//! `phase6` module) + Phase 11 Wave A migration 0005 (engagement
+//! graph, coverage ledger, intents, exploration, proof; `graph`
+//! module). Cache payloads are redacted envelopes only
 //! (Phase 4 plan §9.3); Phase 6 text writes are redacted before
 //! persist (Phase 6 plan §4.2/§8.2).
 
+pub mod graph;
 pub mod phase6;
+pub use graph::*;
 pub use phase6::*;
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -16,7 +20,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 4;
+pub const CURRENT_SCHEMA_VERSION: i64 = 5;
 
 /// `prev_hash` of the first hash-chained audit event (Phase 6 plan
 /// §7.1/§8.3): pre-0004 events are unchained and reported honestly as
@@ -1214,6 +1218,143 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), StorageError> {
         }
         tx.commit()?;
     }
+
+    if from < 5 {
+        // Phase 11 Wave A (deep-hunting plan §4.1): engagement
+        // graph. Forward-only; Store::open already took the
+        // pre-migration backup for existing databases. Existing
+        // sessions/findings gain nullable engagement links;
+        // pre-Phase-11 data stays valid.
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS engagements(
+                 id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+                 scope_hash TEXT NOT NULL, scope_label TEXT,
+                 mode TEXT NOT NULL, autonomy TEXT NOT NULL,
+                 budget_tokens INTEGER,
+                 status TEXT NOT NULL DEFAULT 'active',
+                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS assets(
+                 id TEXT PRIMARY KEY,
+                 engagement_id TEXT NOT NULL REFERENCES engagements(id),
+                 kind TEXT NOT NULL, canonical TEXT NOT NULL,
+                 parent_id TEXT REFERENCES assets(id),
+                 first_seen TEXT NOT NULL, last_seen TEXT NOT NULL,
+                 source TEXT NOT NULL, attrs_json TEXT NOT NULL DEFAULT '{}',
+                 UNIQUE(engagement_id, kind, canonical));
+             CREATE INDEX IF NOT EXISTS idx_assets_engagement_kind
+                 ON assets(engagement_id, kind);
+             CREATE TABLE IF NOT EXISTS asset_edges(
+                 engagement_id TEXT NOT NULL REFERENCES engagements(id),
+                 src_id TEXT NOT NULL REFERENCES assets(id),
+                 dst_id TEXT NOT NULL REFERENCES assets(id),
+                 kind TEXT NOT NULL,
+                 first_seen TEXT NOT NULL, last_seen TEXT NOT NULL,
+                 PRIMARY KEY(engagement_id, src_id, dst_id, kind));
+             CREATE INDEX IF NOT EXISTS idx_edges_src ON asset_edges(src_id);
+             CREATE INDEX IF NOT EXISTS idx_edges_dst ON asset_edges(dst_id);
+             CREATE TABLE IF NOT EXISTS intents(
+                 id TEXT PRIMARY KEY,
+                 engagement_id TEXT NOT NULL REFERENCES engagements(id),
+                 kind TEXT NOT NULL,
+                 asset_id TEXT REFERENCES assets(id),
+                 vuln_class TEXT,
+                 auth_state TEXT NOT NULL DEFAULT 'unauthenticated',
+                 skill_ref TEXT, risk_class TEXT NOT NULL,
+                 status TEXT NOT NULL DEFAULT 'proposed',
+                 priority INTEGER NOT NULL DEFAULT 0,
+                 budget_tokens INTEGER, budget_tools INTEGER,
+                 budget_seconds INTEGER,
+                 created_by TEXT NOT NULL,
+                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                 claimed_by TEXT, claimed_at TEXT, finished_at TEXT,
+                 attempts INTEGER NOT NULL DEFAULT 0,
+                 result_summary TEXT, dedup_key TEXT);
+             CREATE INDEX IF NOT EXISTS idx_intents_status_priority
+                 ON intents(engagement_id, status, priority DESC);
+             CREATE INDEX IF NOT EXISTS idx_intents_dedup ON intents(dedup_key);
+             CREATE TABLE IF NOT EXISTS exploration(
+                 id TEXT PRIMARY KEY,
+                 engagement_id TEXT NOT NULL REFERENCES engagements(id),
+                 intent_id TEXT REFERENCES intents(id),
+                 asset_id TEXT REFERENCES assets(id),
+                 action TEXT NOT NULL, outcome TEXT NOT NULL,
+                 evidence_id TEXT, finding_id TEXT,
+                 tool_execution_id TEXT,
+                 auth_state TEXT NOT NULL DEFAULT 'unauthenticated',
+                 detail_json TEXT NOT NULL DEFAULT '{}',
+                 created_at TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS idx_exploration_engagement
+                 ON exploration(engagement_id, created_at);
+             CREATE TABLE IF NOT EXISTS coverage(
+                 engagement_id TEXT NOT NULL REFERENCES engagements(id),
+                 asset_id TEXT NOT NULL REFERENCES assets(id),
+                 vuln_class TEXT NOT NULL,
+                 auth_state TEXT NOT NULL DEFAULT 'unauthenticated',
+                 state TEXT NOT NULL,
+                 last_intent_id TEXT REFERENCES intents(id),
+                 evidence_id TEXT, updated_at TEXT NOT NULL,
+                 PRIMARY KEY(engagement_id, asset_id, vuln_class, auth_state));
+             CREATE INDEX IF NOT EXISTS idx_coverage_asset
+                 ON coverage(asset_id, vuln_class);
+             CREATE TABLE IF NOT EXISTS proof(
+                 id TEXT PRIMARY KEY,
+                 finding_id TEXT NOT NULL REFERENCES findings(id),
+                 engagement_id TEXT REFERENCES engagements(id),
+                 asset_id TEXT REFERENCES assets(id),
+                 request_evidence_id TEXT, response_evidence_id TEXT,
+                 verbatim_quote TEXT, captured_at TEXT NOT NULL,
+                 source TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS idx_proof_finding ON proof(finding_id);
+             ",
+        )?;
+        // Column adds are conditional so a partially-applied 0005
+        // (crash between DDL steps) resumes instead of failing.
+        for (table, column, ddl) in [
+            (
+                "sessions",
+                "engagement_id",
+                "ALTER TABLE sessions ADD COLUMN engagement_id TEXT REFERENCES engagements(id)",
+            ),
+            (
+                "findings",
+                "engagement_id",
+                "ALTER TABLE findings ADD COLUMN engagement_id TEXT REFERENCES engagements(id)",
+            ),
+            (
+                "findings",
+                "asset_id",
+                "ALTER TABLE findings ADD COLUMN asset_id TEXT REFERENCES assets(id)",
+            ),
+        ] {
+            let exists: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+                params![table, column],
+                |r| r.get(0),
+            )?;
+            if exists == 0 {
+                tx.execute_batch(ddl)?;
+            }
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (5, ?1)",
+            params![rustysec_core::now_rfc3339()],
+        )?;
+        if from > 0 {
+            insert_audit_conn(
+                &tx,
+                &AuditEventRow {
+                    id: rustysec_core::new_id("audit"),
+                    session_id: None,
+                    task_id: None,
+                    event_type: "schema_migrated".to_string(),
+                    detail_redacted_json: "{\"migration\":5}".to_string(),
+                    created_at: rustysec_core::now_rfc3339(),
+                },
+            )?;
+        }
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -1444,8 +1585,8 @@ mod tests {
         let store = Store::open(&dir.path().join("rustysec.db")).unwrap();
         assert_eq!(
             current_version(&store.conn).unwrap(),
-            4,
-            "fresh DB reaches 4"
+            5,
+            "fresh DB reaches 5"
         );
         let now = "2026-12-10T12:00:00Z";
         store
@@ -1577,7 +1718,7 @@ mod tests {
         }
         let store = Store::open(&path).unwrap();
         // 0002 fixture now migrates through 0003 to 0004 (Phase 6).
-        assert_eq!(current_version(&store.conn).unwrap(), 4);
+        assert_eq!(current_version(&store.conn).unwrap(), 5);
         assert!(
             path.with_extension("db.bak-2").exists(),
             "pre-migration backup"

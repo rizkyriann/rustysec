@@ -8,6 +8,7 @@
 mod benchmark;
 mod config_load;
 mod phase10_cli;
+mod phase11_cli;
 mod phase6_cli;
 mod phase8_cli;
 #[cfg(feature = "tui")]
@@ -77,6 +78,9 @@ pub(crate) struct ChatOptions {
     pub(crate) require_scope: bool,
     /// Phase 10 Wave A operator auth profile label (`--auth`).
     pub(crate) auth_profile: Option<String>,
+    /// Phase 11 Wave A engagement id/name (`--engagement`): binds
+    /// graph writes + finding links; scope hash must match.
+    pub(crate) engagement: Option<String>,
 }
 
 #[derive(Parser, Debug)]
@@ -211,6 +215,9 @@ enum Command {
         /// model sees the label, never header values)
         #[arg(long = "auth")]
         auth: Option<String>,
+        /// Engagement id/name: graph writes + coverage (Phase 11)
+        #[arg(long = "engagement")]
+        engagement: Option<String>,
         /// Resume an existing session by id/prefix (Phase 6)
         #[arg(long = "session")]
         session: Option<String>,
@@ -265,6 +272,9 @@ enum Command {
         /// Auth profile label from `rustysec auth add` (authenticated scan)
         #[arg(long = "auth")]
         auth: Option<String>,
+        /// Engagement id/name: graph writes + coverage (Phase 11)
+        #[arg(long = "engagement")]
+        engagement: Option<String>,
         /// Resume an existing session by id/prefix (scope hash must match)
         #[arg(long = "session")]
         session: Option<String>,
@@ -327,6 +337,9 @@ enum Command {
         /// Pin a local scanner step (repeatable, executed deterministically by Rust before synthesis): gitleaks_scan|semgrep_scan|trivy_scan
         #[arg(long = "tool")]
         tools: Vec<String>,
+        /// Engagement id/name: graph writes + coverage (Phase 11)
+        #[arg(long = "engagement")]
+        engagement: Option<String>,
         /// Resume an existing session by id/prefix (Phase 6)
         #[arg(long = "session")]
         session: Option<String>,
@@ -397,6 +410,21 @@ enum Command {
     Workflow {
         #[command(subcommand)]
         action: phase8_cli::WorkflowAction,
+    },
+    /// Engagements: new/list/show/archive/export (Phase 11 Wave A, offline)
+    Engagement {
+        #[command(subcommand)]
+        action: phase11_cli::EngagementAction,
+    },
+    /// Engagement graph: assets/edges/coverage/gaps/exploration (offline)
+    Graph {
+        #[command(subcommand)]
+        action: phase11_cli::GraphAction,
+    },
+    /// Intents: list/show/approve/skip/propose (offline)
+    Intent {
+        #[command(subcommand)]
+        action: phase11_cli::IntentAction,
     },
 }
 
@@ -679,6 +707,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
             allow_missing_tools,
             references,
             auth,
+            engagement,
             session,
             title,
             store_transcript,
@@ -710,6 +739,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
                 transcript_mode: transcript_flag(*store_transcript, *no_transcript),
                 require_scope: true,
                 auth_profile: auth.clone(),
+                engagement: engagement.clone(),
             },
         ),
         Some(Command::Tools { action }) => tools_command(cli, action),
@@ -727,6 +757,9 @@ fn run(cli: &Cli) -> CliResult<u8> {
         },
         Some(Command::Tui { skills_compat }) => tui_command(cli, skills_compat),
         Some(Command::Workflow { action }) => phase8_cli::workflow_command(cli, action),
+        Some(Command::Engagement { action }) => phase11_cli::engagement_command(cli, action),
+        Some(Command::Graph { action }) => phase11_cli::graph_command(cli, action),
+        Some(Command::Intent { action }) => phase11_cli::intent_command(cli, action),
         Some(Command::Config { action }) => config_command(cli, action),
         Some(Command::Usage { session, since }) => usage_command(cli, session, since),
         Some(Command::Chat {
@@ -742,6 +775,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
             allow_missing_tools,
             references,
             auth,
+            engagement,
             session,
             title,
             store_transcript,
@@ -768,6 +802,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
                 transcript_mode: transcript_flag(*store_transcript, *no_transcript),
                 require_scope: false,
                 auth_profile: auth.clone(),
+                engagement: engagement.clone(),
             },
         ),
         Some(Command::Audit {
@@ -784,6 +819,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
             allow_missing_tools,
             references,
             tools,
+            engagement,
             session,
             title,
             store_transcript,
@@ -841,6 +877,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
                     transcript_mode: transcript_flag(*store_transcript, *no_transcript),
                     require_scope: false,
                     auth_profile: None,
+                    engagement: engagement.clone(),
                 },
             )
         }
@@ -1728,6 +1765,9 @@ pub(crate) fn scan_command(
     tools: &[String],
     options: &ChatOptions,
 ) -> CliResult<u8> {
+    if let Some(engagement) = &options.engagement {
+        phase11_cli::check_engagement_binding(cli, engagement, true)?;
+    }
     let (prompt, guided) = guided_scan_plan_auth(
         cli,
         target,
@@ -3075,6 +3115,8 @@ pub(crate) struct ChatContext {
     pub(crate) plain_tracker: BudgetTracker,
     /// Phase 6 project link (scope/audit-root/manual hash project).
     pub(crate) project_id: Option<String>,
+    /// Phase 11 Wave A bound engagement (id, name), if any.
+    pub(crate) engagement: Option<(String, String)>,
     /// Phase 6 transcript mode: summary|full|off (disclosed).
     pub(crate) transcript_mode: String,
     /// Phase 6 resume rehydration segment (resumed sessions only).
@@ -3535,6 +3577,51 @@ pub(crate) fn prepare_chat(
         ));
     }
 
+    // Phase 11 Wave A engagement binding: resolve + scope-hash
+    // check BEFORE the API-key check and any provider/tool call.
+    // A mismatched scope exits 3 with zero provider calls; graph
+    // writes can never land in an engagement bound to another scope.
+    let mut engagement: Option<(String, String)> = None;
+    if let Some(engagement_ref) = &options.engagement {
+        let store = Store::open(&loaded.paths.db_path).map_err(phase6_cli::storage_err)?;
+        let eng = store
+            .get_engagement(engagement_ref)
+            .map_err(phase6_cli::storage_err)?;
+        if eng.status != "active" {
+            return Err(CliError::new(
+                3,
+                format!(
+                    "engagement '{}' is {}; graph writes require an active engagement. Zero provider calls made.",
+                    eng.name, eng.status
+                ),
+            ));
+        }
+        match &network_scope {
+            Some(scope) if scope.hash != eng.scope_hash => {
+                return Err(CliError::new(
+                    3,
+                    format!(
+                        "engagement '{}' is bound to scope hash {}… but the supplied scope hash is {}…; re-supply the engagement scope file. Zero provider calls made.",
+                        eng.name,
+                        &eng.scope_hash[..12.min(eng.scope_hash.len())],
+                        &scope.hash[..12.min(scope.hash.len())]
+                    ),
+                ));
+            }
+            None if options.require_scope => {
+                return Err(CliError::new(
+                    3,
+                    format!(
+                        "engagement '{}' requires its scope file (--scope); none supplied. Zero provider calls made.",
+                        eng.name
+                    ),
+                ));
+            }
+            _ => {}
+        }
+        engagement = Some((eng.id, eng.name));
+    }
+
     // Phase 6 resume pre-checks (plan §4.4, D6-3/D6-4): resolve the
     // session, re-validate scope hash, and check cumulative budget
     // BEFORE the API-key check and any LLM call, so failures are
@@ -3859,6 +3946,9 @@ pub(crate) fn prepare_chat(
         store
             .create_task(&task_id, &session_id)
             .map_err(|e| CliError::new(1, e.to_string()))?;
+        if let Some((engagement_id, _)) = &engagement {
+            let _ = store.link_session_engagement(&session_id, engagement_id);
+        }
         if resumed.is_some() {
             let _ = store.insert_audit_event(&AuditEventRow {
                 id: rustysec_core::new_id("aud"),
@@ -3976,6 +4066,12 @@ pub(crate) fn prepare_chat(
             }),
         );
         gate.set_task(&task_id);
+        if let Some((engagement_id, _)) = &engagement {
+            gate.set_graph_sink(Box::new(phase11_cli::StoreGraphSink {
+                store: store.clone(),
+                engagement_id: engagement_id.clone(),
+            }));
+        }
         Some(gate)
     } else {
         None
@@ -4083,6 +4179,7 @@ pub(crate) fn prepare_chat(
         cache_stats: Arc::new(CacheRunStats::default()),
         plain_tracker: BudgetTracker::new(budget_limits).with_seed(session_used_prior, 0),
         project_id,
+        engagement: engagement.clone(),
         transcript_mode,
         resume_context,
         memory_context: None,
@@ -4403,6 +4500,15 @@ fn run_agent_task(
             ctx.session_id.clone(),
             ctx.task_id_cell.clone(),
             ctx.touched.clone(),
+            ctx.engagement.as_ref().map(|(id, _)| {
+                (
+                    id.clone(),
+                    match &ctx.options.auth_profile {
+                        Some(label) => format!("authenticated:{label}"),
+                        None => "unauthenticated".to_string(),
+                    },
+                )
+            }),
         )),
     };
     let session_tokens = ctx

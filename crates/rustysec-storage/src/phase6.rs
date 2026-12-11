@@ -274,6 +274,8 @@ pub struct DataStatus {
     pub findings: u64,
     pub memory_items: u64,
     pub audit_events: u64,
+    pub engagements: u64,
+    pub assets: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -297,6 +299,9 @@ pub struct PrunePlan {
     pub audit_ids: Vec<String>,
     pub audit_last_pruned_hash: Option<String>,
     pub session_ids: Vec<String>,
+    /// Archived engagements past session retention (Wave A graph
+    /// rows follow engagement retention; findings are kept/unlinked).
+    pub engagement_ids: Vec<String>,
     pub cache_expired: u64,
     /// Backup files beyond the newest 3.
     pub backup_files: Vec<String>,
@@ -308,6 +313,7 @@ pub struct PruneReport {
     pub evidence_files_removed: u64,
     pub audit_deleted: u64,
     pub sessions_deleted: u64,
+    pub engagements_deleted: u64,
     pub cache_deleted: u64,
     pub backups_deleted: u64,
 }
@@ -2574,6 +2580,8 @@ impl Store {
             findings: count(&self.conn, "SELECT COUNT(*) FROM findings")?,
             memory_items: count(&self.conn, "SELECT COUNT(*) FROM memory_items")?,
             audit_events: count(&self.conn, "SELECT COUNT(*) FROM audit_events")?,
+            engagements: count(&self.conn, "SELECT COUNT(*) FROM engagements")?,
+            assets: count(&self.conn, "SELECT COUNT(*) FROM assets")?,
         })
     }
 
@@ -2708,6 +2716,19 @@ impl Store {
                 session_ids.push(r?);
             }
         }
+        let mut engagement_ids = Vec::new();
+        if session_days > 0 {
+            let cutoff = cutoff_rfc3339(now, session_days);
+            let mut stmt = self.conn.prepare(
+                "SELECT id FROM engagements
+                 WHERE status = 'archived' AND updated_at < ?1
+                 ORDER BY updated_at, id",
+            )?;
+            let rows = stmt.query_map(params![cutoff], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                engagement_ids.push(r?);
+            }
+        }
         let cache_expired = self.cache_stats(now)?.expired_entries;
         // Backups: keep newest 3 `<db>.bak-*` files.
         let mut backups: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
@@ -2744,6 +2765,7 @@ impl Store {
             audit_ids,
             audit_last_pruned_hash,
             session_ids,
+            engagement_ids,
             cache_expired,
             backup_files,
         })
@@ -2791,6 +2813,26 @@ impl Store {
                 report.sessions_deleted += 1;
             }
         }
+        // Archived engagements past retention: graph rows deleted,
+        // findings/sessions kept with links nulled.
+        for id in &plan.engagement_ids {
+            let tx = self.conn.unchecked_transaction()?;
+            for sql in [
+                "UPDATE findings SET engagement_id = NULL, asset_id = NULL WHERE engagement_id = ?1",
+                "UPDATE sessions SET engagement_id = NULL WHERE engagement_id = ?1",
+                "DELETE FROM proof WHERE engagement_id = ?1",
+                "DELETE FROM coverage WHERE engagement_id = ?1",
+                "DELETE FROM exploration WHERE engagement_id = ?1",
+                "DELETE FROM intents WHERE engagement_id = ?1",
+                "DELETE FROM asset_edges WHERE engagement_id = ?1",
+                "DELETE FROM assets WHERE engagement_id = ?1",
+            ] {
+                tx.execute(sql, params![id])?;
+            }
+            report.engagements_deleted +=
+                tx.execute("DELETE FROM engagements WHERE id = ?1", params![id])? as u64;
+            tx.commit()?;
+        }
         // Audit last, so deletion events above are never in the set.
         if !plan.audit_ids.is_empty() {
             let tx = self.conn.unchecked_transaction()?;
@@ -2815,6 +2857,7 @@ impl Store {
                 "evidence_deleted": report.evidence_deleted,
                 "audit_deleted": report.audit_deleted,
                 "sessions_deleted": report.sessions_deleted,
+                "engagements_deleted": report.engagements_deleted,
                 "cache_deleted": report.cache_deleted,
                 "backups_deleted": report.backups_deleted,
             }),
@@ -3171,7 +3214,11 @@ mod tests {
             store
                 .conn
                 .execute_batch(
-                    "DROP TABLE session_state;
+                    "DROP TABLE proof; DROP TABLE coverage; DROP TABLE exploration;
+                     DROP TABLE intents; DROP TABLE asset_edges; DROP TABLE assets;
+                     DROP TABLE engagements;
+                     ALTER TABLE sessions DROP COLUMN engagement_id;
+                     DROP TABLE session_state;
                      DROP TABLE task_summaries;
                      DROP TABLE finding_evidence;
                      DROP TABLE finding_observations;
@@ -3188,7 +3235,7 @@ mod tests {
                      ALTER TABLE audit_events DROP COLUMN prev_hash;
                      ALTER TABLE audit_events DROP COLUMN event_hash;
                      DROP TABLE projects;
-                     DELETE FROM schema_migrations WHERE version = 4;
+                     DELETE FROM schema_migrations WHERE version >= 4;
                      INSERT INTO audit_events VALUES
                        ('audit_old1','sess_M',NULL,'tool_executed','{}','2026-12-01T00:00:00Z'),
                        ('audit_old2','sess_M',NULL,'approval','{}','2026-12-01T00:01:00Z');",
@@ -3197,7 +3244,7 @@ mod tests {
             assert_eq!(crate::current_version(&store.conn).unwrap(), 3);
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(crate::current_version(&store.conn).unwrap(), 4);
+        assert_eq!(crate::current_version(&store.conn).unwrap(), 5);
         let backup = path.with_extension("db.bak-3");
         assert!(backup.exists(), "pre-migration backup");
         #[cfg(unix)]
@@ -3236,11 +3283,11 @@ mod tests {
         let verify = store.audit_verify().unwrap();
         assert!(verify.ok, "{verify:?}");
         assert_eq!(verify.pre_chain, 2);
-        assert_eq!(verify.chained, 1);
+        assert_eq!(verify.chained, 2); // 0004 genesis + 0005 migration events
         // Idempotent reopen.
         drop(store);
         let store = Store::open(&path).unwrap();
-        assert_eq!(crate::current_version(&store.conn).unwrap(), 4);
+        assert_eq!(crate::current_version(&store.conn).unwrap(), 5);
         assert!(store.audit_verify().unwrap().ok);
     }
 
@@ -3969,7 +4016,7 @@ mod tests {
         store.create_session("sess_B", "learn", "assisted").unwrap();
         let backup_path = dir.path().join("backup.db");
         let report = store.backup_to(&backup_path).unwrap();
-        assert_eq!(report.schema_version, 4);
+        assert_eq!(report.schema_version, 5);
         assert_eq!(report.sha256.len(), 64);
         #[cfg(unix)]
         {
@@ -4006,7 +4053,7 @@ mod tests {
 
         // data status/check incl. orphan + dangling detection.
         let status = store.data_status().unwrap();
-        assert_eq!(status.schema_version, 4);
+        assert_eq!(status.schema_version, 5);
         assert_eq!(status.sessions, 1);
         assert!(store.data_check().unwrap().ok);
         let orphan_dir = store.data_dir().join("evidence/sess_B");

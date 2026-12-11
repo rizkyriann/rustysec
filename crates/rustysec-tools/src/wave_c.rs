@@ -46,6 +46,7 @@ use crate::external::{
     cap_data, clean_field, descriptor, finding, parse_failed, parse_jsonl, run_argv,
     severity_counts, timeout_or_failed, tool_failed, validate_target, with_auth_label,
 };
+use crate::observations as obs;
 use crate::{
     PreparedCall, RateLimitClass, ScopeCheck, Tool, ToolContext, ToolError, ToolOutcome, ToolSpec,
 };
@@ -747,6 +748,41 @@ fn run_dalfox(adapter: &Adapter, validated: &ValidatedDalfox, ctx: &ToolContext)
                 error.exit_status = out.exit_status;
                 return error;
             }
+            if !incomplete {
+                // Wave A coverage derivation: a completed dalfox run
+                // tested xss on the pinned target/params; clean is
+                // tested-clean, never "secure". Session-lost and
+                // incomplete runs returned/warned above and must not
+                // mark coverage.
+                if let Some(ep) = obs::observe_endpoint(
+                    &mut outcome.observations,
+                    &validated.target,
+                    json!({"profile": validated.args.profile}),
+                ) {
+                    let finding = outcome.counts.total > 0;
+                    outcome.observations.coverage.push(obs::CoverageSignal {
+                        asset: ep.clone(),
+                        vuln_class: "xss".into(),
+                        finding,
+                    });
+                    for param in &validated.params {
+                        let name = param.split(':').next().unwrap_or(param);
+                        if !name.is_empty() {
+                            let param_asset = obs::parameter_asset(&ep, name);
+                            outcome.observations.asset(
+                                param_asset.clone(),
+                                Some(ep.clone()),
+                                json!({"name": name}),
+                            );
+                            outcome.observations.coverage.push(obs::CoverageSignal {
+                                asset: param_asset,
+                                vuln_class: "xss".into(),
+                                finding,
+                            });
+                        }
+                    }
+                }
+            }
             if incomplete {
                 outcome.warnings.push(
                     "dalfox reports the run incomplete (meta.incomplete); coverage is partial"
@@ -919,6 +955,27 @@ pub fn parse_dalfox(
             .then_with(|| a.url.cmp(&b.url))
     });
     let total = rows.len() as u64;
+    let mut observations = obs::Observations::default();
+    for row in &rows {
+        if let Some(ep) = obs::observe_endpoint(
+            &mut observations,
+            &row.url,
+            json!({"tier": row.tier, "param": row.param, "method": row.method}),
+        ) {
+            let asset = if row.param.is_empty() {
+                ep
+            } else {
+                let param = obs::parameter_asset(&ep, &row.param);
+                observations.asset(param.clone(), Some(ep), json!({"name": row.param}));
+                param
+            };
+            observations.coverage.push(obs::CoverageSignal {
+                asset,
+                vuln_class: "xss".into(),
+                finding: true,
+            });
+        }
+    }
     let by_tier = severity_counts(rows.iter().map(|r| r.tier.as_str()));
     let by_severity = severity_counts(rows.iter().map(|r| r.severity.as_str()));
     let mut findings = Vec::new();
@@ -1053,6 +1110,7 @@ pub fn parse_dalfox(
         }))
         .unwrap_or_default(),
     );
+    outcome.observations = observations;
     if malformed > 0 {
         outcome
             .warnings

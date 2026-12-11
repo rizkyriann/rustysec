@@ -2594,3 +2594,160 @@ fn wave_d_knowledge_prioritize_coverage_workflows() {
     assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
     assert!(stderr(&out).contains("--auth"), "{}", stderr(&out));
 }
+
+#[test]
+fn phase11_wave_a_engagement_graph_intent_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let scope = dir.path().join("scope.toml");
+    std::fs::write(
+        &scope,
+        "name=\"lab\"\nallowlist=[\"example.com\",\"*.example.com\"]\nexclusions=[\"admin.example.com\"]\n",
+    )
+    .unwrap();
+    let scope_arg = scope.to_str().unwrap().to_string();
+
+    // Create + list + show (offline, no API key).
+    let out = run(
+        dir.path(),
+        &[
+            "engagement",
+            "new",
+            "--name",
+            "example",
+            "--scope-file",
+            &scope_arg,
+            "--budget-tokens",
+            "100000",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("engagement"), "{}", stdout(&out));
+    // Duplicate name is a usage error.
+    let out = run(
+        dir.path(),
+        &[
+            "engagement",
+            "new",
+            "--name",
+            "example",
+            "--scope-file",
+            &scope_arg,
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+
+    let out = run(
+        dir.path(),
+        &["--json", "engagement", "show", "example"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let value: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(value["engagement"]["name"], "example");
+    assert_eq!(value["engagement"]["schema_version"], "engagement/v1");
+    assert_eq!(value["counts"]["assets"], 0);
+
+    // Empty graph surfaces are honest, exit 0.
+    for args in [
+        vec!["graph", "assets", "--engagement", "example"],
+        vec!["graph", "coverage", "--engagement", "example"],
+        vec!["graph", "gaps", "--engagement", "example"],
+        vec!["graph", "exploration", "--engagement", "example"],
+        vec!["intent", "list", "--engagement", "example"],
+    ] {
+        let out = run(dir.path(), &args, &[]);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {}", stderr(&out));
+    }
+    // Unknown engagement: exit 2.
+    let out = run(
+        dir.path(),
+        &["graph", "assets", "--engagement", "nope"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+
+    // Intent propose (no asset) -> approve -> list -> skip invalid.
+    let out = run(
+        dir.path(),
+        &[
+            "--json",
+            "intent",
+            "propose",
+            "--engagement",
+            "example",
+            "--kind",
+            "enumerate",
+            "--risk-class",
+            "network-passive",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let value: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let intent_id = value["intent"]["id"].as_str().unwrap().to_string();
+    assert_eq!(value["coalesced"], false);
+    // Duplicate coalesces.
+    let out = run(
+        dir.path(),
+        &[
+            "--json",
+            "intent",
+            "propose",
+            "--engagement",
+            "example",
+            "--kind",
+            "enumerate",
+            "--risk-class",
+            "network-passive",
+        ],
+        &[],
+    );
+    let value: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(value["coalesced"], true);
+    assert_eq!(value["intent"]["id"], intent_id.as_str());
+
+    let out = run(dir.path(), &["intent", "approve", &intent_id], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("approve-each"), "{}", stdout(&out));
+    let out = run(dir.path(), &["intent", "show", &intent_id], &[]);
+    assert!(stdout(&out).contains("approved"), "{}", stdout(&out));
+
+    // Export bundle is versioned JSON.
+    let out = run(dir.path(), &["engagement", "export", "example"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let value: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(value["schema_version"], "engagement-export/v1");
+
+    // Scan bound to the engagement with a mismatched scope exits 3
+    // before any provider/key check.
+    let other_scope = dir.path().join("other.toml");
+    std::fs::write(&other_scope, "allowlist=[\"other.example\"]\n").unwrap();
+    let out = run(
+        dir.path(),
+        &[
+            "--scope",
+            other_scope.to_str().unwrap(),
+            "scan",
+            "other.example",
+            "--engagement",
+            "example",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("Zero provider calls"),
+        "{}",
+        stderr(&out)
+    );
+
+    // Archive stops the engagement; list hides it without --all.
+    let out = run(dir.path(), &["engagement", "archive", "example"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let out = run(dir.path(), &["engagement", "list"], &[]);
+    assert!(!stdout(&out).contains("example"), "{}", stdout(&out));
+    let out = run(dir.path(), &["engagement", "list", "--all"], &[]);
+    assert!(stdout(&out).contains("archived"), "{}", stdout(&out));
+}

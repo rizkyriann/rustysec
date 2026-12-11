@@ -28,6 +28,7 @@ where, for how long, and how to delete it does not ship.
 | Usage / approvals / tool executions / audit | as before, plus hash-chained audit events | Audit detail is redacted; IDs/counts only for deletions |
 | Evidence files | raw (or parser-sanitized) tool output | Never sent to the provider; slices only |
 | Cache | redacted compact envelopes with TTL classes | `data cache list|clear` |
+| Engagements + graph (Phase 11 Wave A, schema v5) | engagement name/scope **hash**, canonical assets + edges, exploration rows (tool/outcome/evidence id/auth-state label), coverage cells, intents, proof links | Written deterministically from pre-cap parser observations; redacted attrs; auth material never stored (profile label only). See `docs/graph.md` |
 
 Target identifiers (hostnames, paths) **are** stored — findings are
 useless without them. That is exactly why deletion commands exist
@@ -46,6 +47,8 @@ default, `--apply` executes, audit-logged):
   only `idle`/`archived` sessions prune
 - cache: TTL classes + LRU as before; expired entries prune
 - backups (`.db.bak-*`): newest 3 kept
+- archived engagements: pruned with graph rows when
+  `session_retention_days > 0` (findings/sessions kept, links nulled)
 - **findings and memory are never auto-pruned** — operator delete only
 
 `0` means keep-forever for that class, never delete-everything.

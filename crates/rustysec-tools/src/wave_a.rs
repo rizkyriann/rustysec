@@ -16,6 +16,7 @@ use crate::external::{
     add_auth_disclosure, cap_data, clean_field, descriptor, finding, parse_failed, parse_jsonl,
     run_argv, timeout_or_failed, tool_failed, validate_targets, with_auth_label,
 };
+use crate::observations as obs;
 use crate::{
     PreparedCall, RateLimitClass, ScopeCheck, Tool, ToolContext, ToolError, ToolOutcome, ToolSpec,
 };
@@ -766,6 +767,56 @@ pub fn parse_nmap(bytes: &[u8], scope: &crate::scope::NetworkScope) -> Result<To
     }
     handoff.sort();
     handoff.dedup();
+    let mut observations = obs::Observations::default();
+    for host in &kept_hosts {
+        let identity = host.get("host").and_then(|v| v.as_str()).unwrap_or("");
+        let Some(host_asset) = obs::host_asset(identity) else {
+            continue;
+        };
+        let parent = obs::parent_domain(&host_asset);
+        observations.asset(
+            host_asset.clone(),
+            parent,
+            json!({"address": host.get("address"), "status": host.get("status")}),
+        );
+        if let Some(ports) = host.get("ports").and_then(|v| v.as_array()) {
+            for port in ports {
+                let portid = port.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
+                if portid == 0 || portid > 65535 {
+                    continue;
+                }
+                let proto = port
+                    .get("protocol")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("tcp");
+                let service = port.get("service").cloned().unwrap_or_else(|| json!({}));
+                let svc = obs::service_asset(identity, portid as u16, proto);
+                observations.asset(
+                    svc.clone(),
+                    Some(host_asset.clone()),
+                    json!({
+                        "state": port.get("state"),
+                        "service": service.get("name"),
+                        "product": service.get("product"),
+                        "version": service.get("version"),
+                    }),
+                );
+                observations.edge(host_asset.clone(), svc.clone(), "hosts");
+                let product = service
+                    .get("product")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if let Some(tech) = obs::technology_asset(product) {
+                    observations.asset(
+                        tech.clone(),
+                        None,
+                        json!({"version": service.get("version")}),
+                    );
+                    observations.edge(svc, tech, "runs-technology");
+                }
+            }
+        }
+    }
     let total_hosts = kept_hosts.len() as u64;
     let shown_hosts: Vec<Value> = kept_hosts.iter().take(25).cloned().collect();
     let shown = shown_hosts.len() as u64;
@@ -803,6 +854,7 @@ pub fn parse_nmap(bytes: &[u8], scope: &crate::scope::NetworkScope) -> Result<To
         Counts::new(total_hosts, shown),
         evidence,
     );
+    outcome.observations = observations;
     if dropped_ports > 0 {
         outcome.warnings.push(format!(
             "{dropped_ports} port(s) dropped by port-scoped scope/exclusions"
@@ -1371,6 +1423,50 @@ pub fn parse_katana(
     }
     technologies.sort();
     let endpoints: Vec<Value> = by_key.into_values().collect();
+    let mut observations = obs::Observations::default();
+    for endpoint in &endpoints {
+        let url = endpoint.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        let params: Vec<String> = endpoint
+            .get("params")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|p| p.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let full = if params.is_empty() {
+            url.to_string()
+        } else {
+            format!("{url}?{}", params.join("&"))
+        };
+        if let Some(ep) = obs::observe_endpoint(
+            &mut observations,
+            &full,
+            json!({
+                "method": endpoint.get("method"),
+                "status": endpoint.get("status"),
+                "class": endpoint.get("class"),
+            }),
+        ) {
+            let redirect = endpoint
+                .get("redirect_target")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !redirect.is_empty()
+                && scope.verdict(redirect).allowed()
+                && let Some((dst, _)) = obs::endpoint_asset(redirect)
+            {
+                observations.edge(ep, dst, "links-to");
+            }
+        }
+    }
+    for tech in &technologies {
+        if let Some(tech_asset) = obs::technology_asset(tech) {
+            observations.asset(tech_asset, None, json!({"source": "katana"}));
+        }
+    }
     let total = endpoints.len() as u64;
     let mut by_class: BTreeMap<String, u64> = BTreeMap::new();
     for endpoint in &endpoints {
@@ -1443,6 +1539,7 @@ pub fn parse_katana(
         Counts::new(total, shown),
         evidence,
     );
+    outcome.observations = observations;
     if malformed > 0 {
         outcome
             .warnings

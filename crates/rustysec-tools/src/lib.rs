@@ -13,6 +13,7 @@ pub mod envelope;
 pub mod evidence;
 pub mod external;
 pub mod fs_tools;
+pub mod observations;
 pub mod policy;
 pub mod ratelimit;
 pub mod registry;
@@ -33,6 +34,9 @@ use std::time::Duration;
 pub use cache::{CacheSettings, CacheStoreEntry, CachedEnvelope, ToolCache};
 pub use envelope::{CompactToolResult, Counts, ErrorCode, Status};
 pub use evidence::{EvidenceBlob, EvidenceProvider};
+pub use observations::{
+    AssetRef, CoverageSignal, GraphSink, GraphWrite, GraphWriteReport, Observations,
+};
 pub use policy::{
     ApprovalDecision, ApprovalHandler, ApprovalRequest, AuditRecord, AuditSink, EvidenceSink,
     GateConfig, GateOutcome, MemoryAuditSink, PolicyGate, SessionApproval,
@@ -115,6 +119,9 @@ pub struct ToolOutcome {
     /// Pre-existing evidence this outcome references (evidence_slice);
     /// the gate uses it when no new raw evidence is stored.
     pub evidence_id: Option<String>,
+    /// Phase 11 Wave A pre-cap parser observations for the graph
+    /// sink; never serialized into the envelope (not model-visible).
+    pub observations: Observations,
 }
 
 impl ToolOutcome {
@@ -131,6 +138,7 @@ impl ToolOutcome {
             contains_secret_patterns: false,
             exit_status: None,
             evidence_id: None,
+            observations: Observations::default(),
         }
     }
     pub fn error(code: ErrorCode, summary: impl Into<String>) -> Self {
@@ -146,6 +154,7 @@ impl ToolOutcome {
             contains_secret_patterns: false,
             exit_status: None,
             evidence_id: None,
+            observations: Observations::default(),
         }
     }
 }

@@ -1,6 +1,8 @@
 # RustySec Deep-Hunting Plan — Phase 11: Autonomous Hunting Depth
 
-Status: **plan only — nothing built.** Written 2026-12-11 after Rizky
+Status: **Wave A built 2026-12-11** (DH defaults approved by Rizky;
+decision 0014, `docs/graph.md`); Waves B–F remain plan only.
+Written 2026-12-11 after Rizky
 asked for "deep hunting seperti artex": hunting depth matching or
 exceeding ARTEX, on RustySec's own architecture.
 Predecessors: Phases 1–6, 8, 9, 10 implemented (11 typed adapters,

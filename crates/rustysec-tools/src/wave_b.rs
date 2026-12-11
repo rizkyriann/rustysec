@@ -23,6 +23,7 @@ use crate::external::{
     cap_data, clean_field, descriptor, finding, parse_failed, parse_jsonl, run_argv,
     severity_counts, timeout_or_failed, tool_failed, validate_target, with_auth_label,
 };
+use crate::observations as obs;
 use crate::{
     PreparedCall, RateLimitClass, ScopeCheck, Tool, ToolContext, ToolError, ToolOutcome, ToolSpec,
 };
@@ -930,6 +931,22 @@ pub fn parse_ffuf(bytes: &[u8], scope: &crate::scope::NetworkScope) -> Result<To
                 >= 5
     };
     let soft404_suspects = rows.iter().filter(|r| suspect(r)).count() as u64;
+    let mut observations = obs::Observations::default();
+    for row in &rows {
+        if let Some(ep) = obs::observe_endpoint(
+            &mut observations,
+            &row.url,
+            json!({
+                "status": row.status, "length": row.length,
+                "content_type": row.content_type,
+                "soft404_suspect": suspect(row),
+            }),
+        ) && !row.redirect.is_empty()
+            && let Some((dst, _)) = obs::endpoint_asset(&row.redirect)
+        {
+            observations.edge(ep, dst, "links-to");
+        }
+    }
     let total = rows.len() as u64;
     let by_status = severity_counts(
         rows.iter()
@@ -1061,6 +1078,7 @@ pub fn parse_ffuf(bytes: &[u8], scope: &crate::scope::NetworkScope) -> Result<To
             .warnings
             .push(format!("{malformed} malformed output line(s) skipped"));
     }
+    outcome.observations = observations;
     if redirect_out_of_scope > 0 {
         outcome.warnings.push(format!(
             "{redirect_out_of_scope} redirect target(s) out of scope (not followed, not shown)"
@@ -1471,6 +1489,20 @@ pub fn parse_whatweb(
             ));
         }
     }
+    let mut observations = obs::Observations::default();
+    if let Some(ep) = obs::observe_endpoint(
+        &mut observations,
+        target_url,
+        json!({"http_status": http_status}),
+    ) {
+        for row in plugins.values() {
+            let name = row.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(tech) = obs::technology_asset(name) {
+                observations.asset(tech.clone(), None, json!({"version": row.get("version")}));
+                observations.edge(ep.clone(), tech, "runs-technology");
+            }
+        }
+    }
     let shown_plugins: Vec<Value> = plugins.values().take(30).cloned().collect();
     let shown = shown_plugins.len() as u64;
     let data = cap_data(
@@ -1506,6 +1538,7 @@ pub fn parse_whatweb(
         Counts::new(total, shown),
         evidence,
     );
+    outcome.observations = observations;
     if redirect_out_of_scope > 0 {
         outcome.warnings.push(format!(
             "{redirect_out_of_scope} redirect target(s) out of scope (counted, not shown)"
@@ -2192,6 +2225,59 @@ pub fn parse_trivy(bytes: &[u8], root: &str) -> Result<ToolOutcome, String> {
         })
     });
     let total = findings.len() as u64;
+    let mut observations = obs::Observations::default();
+    for target in &targets_seen {
+        if let Some(asset) = obs::file_asset(target) {
+            observations.asset(asset, None, json!({"source": "trivy"}));
+        }
+    }
+    for finding in &findings {
+        let class = finding.get("class").and_then(|v| v.as_str()).unwrap_or("");
+        let pkg = finding
+            .get("package")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let installed = finding
+            .get("installed_version")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if let Some(asset) = obs::package_asset(pkg, installed) {
+            observations.asset(
+                asset.clone(),
+                None,
+                json!({"cve_id": finding.get("cve_id")}),
+            );
+            if finding.get("cve_id").is_some() {
+                observations.coverage.push(obs::CoverageSignal {
+                    asset,
+                    vuln_class: "cve".into(),
+                    finding: true,
+                });
+            }
+        } else {
+            let asset_field = finding.get("asset").and_then(|v| v.as_str()).unwrap_or("");
+            let file = asset_field
+                .rsplit_once(':')
+                .filter(|(_, tail)| tail.chars().all(|c| c.is_ascii_digit()))
+                .map(|(f, _)| f)
+                .unwrap_or(asset_field);
+            if let Some(asset) = obs::file_asset(file) {
+                observations.asset(asset.clone(), None, json!({"class": class}));
+                let vuln_class = match class {
+                    "secret" => Some("secrets"),
+                    "misconfig" => Some("misconfig"),
+                    _ => None,
+                };
+                if let Some(vuln_class) = vuln_class {
+                    observations.coverage.push(obs::CoverageSignal {
+                        asset,
+                        vuln_class: vuln_class.into(),
+                        finding: true,
+                    });
+                }
+            }
+        }
+    }
     let by_severity = severity_counts(
         findings
             .iter()
@@ -2229,6 +2315,7 @@ pub fn parse_trivy(bytes: &[u8], root: &str) -> Result<ToolOutcome, String> {
         serde_json::to_vec(&json!({"findings": findings})).unwrap_or_default(),
     );
     outcome.contains_secret_patterns = secret_findings > 0;
+    outcome.observations = observations;
     Ok(outcome)
 }
 

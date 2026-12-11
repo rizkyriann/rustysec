@@ -205,6 +205,12 @@ pub struct PolicyGate {
     )>,
     /// Phase 4 evidence fetch for `evidence_slice` (plan §8).
     evidence_provider: Option<Arc<dyn crate::evidence::EvidenceProvider>>,
+    /// Phase 11 Wave A graph-write seam: bound engagement sink.
+    /// `None` = no engagement; observations dropped, no writes.
+    graph_sink: Option<Box<dyn crate::observations::GraphSink>>,
+    /// Intent this execution serves (Wave B workers set it);
+    /// recorded on the exploration row.
+    intent_id: Option<String>,
 }
 
 /// Effective-root check for privileged profiles (nmap syn/udp/os,
@@ -279,6 +285,8 @@ impl PolicyGate {
             cancel: Arc::new(AtomicBool::new(false)),
             cache: None,
             evidence_provider: None,
+            graph_sink: None,
+            intent_id: None,
         }
     }
 
@@ -298,6 +306,19 @@ impl PolicyGate {
     /// enforced in the tool against the gate's session id.
     pub fn set_evidence_provider(&mut self, provider: Arc<dyn crate::evidence::EvidenceProvider>) {
         self.evidence_provider = Some(provider);
+    }
+
+    /// Bind an engagement graph sink (Phase 11 Wave A). Graph
+    /// writes happen deterministically after evidence storage and
+    /// before the envelope is returned to any caller/LLM; blocked
+    /// and cache-hit executions never write (a cache hit is not new
+    /// exploration and must not refresh last_seen/coverage).
+    pub fn set_graph_sink(&mut self, sink: Box<dyn crate::observations::GraphSink>) {
+        self.graph_sink = Some(sink);
+    }
+
+    pub fn set_intent(&mut self, intent_id: Option<String>) {
+        self.intent_id = intent_id;
     }
 
     /// Scope component of cache keys: the network scope hash when a
@@ -681,6 +702,12 @@ impl PolicyGate {
         };
         let args_redacted = redact_value(&prepared.args_redacted);
         let risk = prepared.risk_class;
+        // Coverage auth-state dimension (Appendix D): operator auth
+        // profile label only, never material.
+        let auth_state = match &prepared.auth {
+            Some(binding) => format!("authenticated:{}", binding.material.label()),
+            None => "unauthenticated".to_string(),
+        };
         let target_label = prepared
             .target
             .clone()
@@ -1157,6 +1184,59 @@ impl PolicyGate {
             }
         };
 
+        // Phase 11 Wave A graph-write seam: deterministic, pre-LLM.
+        // Failure is disclosed on the envelope + audit, never silent;
+        // the execution already happened under the full gate, so a
+        // graph failure does not fabricate a blocked result.
+        if let Some(sink) = &mut self.graph_sink {
+            let mut observations = outcome.observations.clone();
+            if observations.len() > crate::observations::MAX_OBSERVATIONS {
+                observations
+                    .assets
+                    .truncate(crate::observations::MAX_OBSERVATIONS);
+                observations.edges.clear();
+                observations.coverage.clear();
+                warnings.push(format!(
+                    "graph observations truncated at {} (pre-cap parser output exceeded bound)",
+                    crate::observations::MAX_OBSERVATIONS
+                ));
+            }
+            let write = crate::observations::GraphWrite {
+                tool: tool_name.to_string(),
+                target: prepared.target.clone(),
+                status: outcome.status.as_str().to_string(),
+                evidence_id: evidence_id.clone(),
+                execution_id: execution_id.clone(),
+                auth_state: auth_state.clone(),
+                intent_id: self.intent_id.clone(),
+                observations,
+            };
+            match sink.ingest(&write) {
+                Ok(report) => {
+                    let _ = self.write_audit(
+                        "graph-ingested",
+                        serde_json::json!({
+                            "tool": tool_name,
+                            "assets_upserted": report.assets_upserted,
+                            "assets_new": report.assets_new,
+                            "edges_upserted": report.edges_upserted,
+                            "coverage_cells_updated": report.coverage_cells_updated,
+                            "exploration_id": report.exploration_id,
+                        }),
+                    );
+                }
+                Err(e) => {
+                    warnings.push(crate::compact_summary(&format!(
+                        "graph write failed (engagement state may be stale): {e}"
+                    )));
+                    let _ = self.write_audit(
+                        "graph-write-failed",
+                        serde_json::json!({"tool": tool_name, "error": e}),
+                    );
+                }
+            }
+        }
+
         let envelope = CompactToolResult {
             schema_version: "tool-result/v1".into(),
             tool: tool_name.to_string(),
@@ -1311,12 +1391,18 @@ mod tests {
                 auth: None,
                 requires_privilege: false,
                 execute: Box::new(|_ctx: &ToolContext, _| {
-                    ToolOutcome::ok(
+                    let mut outcome = ToolOutcome::ok(
                         "dummy ok",
                         serde_json::json!({}),
                         crate::Counts::new(1, 1),
                         b"raw".to_vec(),
-                    )
+                    );
+                    outcome.observations.asset(
+                        crate::observations::AssetRef::new("host", "example.com"),
+                        None,
+                        serde_json::json!({}),
+                    );
+                    outcome
                 }),
             })
         }
@@ -1366,6 +1452,73 @@ mod tests {
             ("filesystem-write".into(), "approval".into()),
             ("shell-template".into(), "approval".into()),
         ])
+    }
+
+    #[derive(Default)]
+    struct RecordingGraphSink {
+        writes: std::sync::Arc<std::sync::Mutex<Vec<crate::observations::GraphWrite>>>,
+    }
+    impl crate::observations::GraphSink for RecordingGraphSink {
+        fn ingest(
+            &mut self,
+            write: &crate::observations::GraphWrite,
+        ) -> Result<crate::observations::GraphWriteReport, String> {
+            self.writes.lock().unwrap().push(write.clone());
+            Ok(crate::observations::GraphWriteReport {
+                assets_upserted: 1,
+                assets_new: 1,
+                edges_upserted: 0,
+                coverage_cells_updated: 0,
+                exploration_id: "expl_TEST".into(),
+            })
+        }
+    }
+
+    #[test]
+    fn graph_sink_writes_only_on_real_execution_before_envelope() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = NetworkScope::parse("allowlist=[\"example.com\"]\n").unwrap();
+        let writes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut g = gate(
+            dir.path(),
+            Autonomy::Assisted,
+            perms(),
+            Some(scope),
+            Some(DummyTool {
+                risk: RiskClass::NetworkActive,
+                network: true,
+            }),
+        );
+        g.set_graph_sink(Box::new(RecordingGraphSink {
+            writes: writes.clone(),
+        }));
+        // Denied: no execution, no graph write.
+        let mut h = CountingHandler {
+            decision: ApprovalDecision::Deny,
+            calls: 0,
+        };
+        let out = g.process("dummy_tool", r#"{"target":"example.com"}"#, &mut h, 0);
+        assert_eq!(out.envelope.status, crate::Status::Blocked);
+        assert!(writes.lock().unwrap().is_empty());
+        // Approved: exactly one write, with evidence + auth state,
+        // and observations never leak into the envelope.
+        let mut h = CountingHandler {
+            decision: ApprovalDecision::Once,
+            calls: 0,
+        };
+        let out = g.process("dummy_tool", r#"{"target":"example.com"}"#, &mut h, 0);
+        assert_eq!(out.envelope.status, crate::Status::Ok);
+        let writes = writes.lock().unwrap();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].tool, "dummy_tool");
+        assert_eq!(writes[0].auth_state, "unauthenticated");
+        assert!(writes[0].evidence_id.is_some());
+        assert_eq!(writes[0].observations.assets.len(), 1);
+        assert!(
+            !serde_json::to_string(&out.envelope)
+                .unwrap()
+                .contains("observations")
+        );
     }
 
     #[test]

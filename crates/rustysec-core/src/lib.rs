@@ -2,6 +2,7 @@
 //! No network/process I/O in this crate (Phase 1 plan §3.1).
 
 pub mod config;
+pub mod coverage;
 pub mod redact;
 
 use std::fmt;

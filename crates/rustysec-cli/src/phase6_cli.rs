@@ -722,6 +722,7 @@ pub fn session_command(cli: &Cli, action: &SessionAction) -> CliResult<u8> {
                 },
                 require_scope: false,
                 auth_profile: None,
+                engagement: None,
             };
             chat_command(cli, prompt, &options)
         }
@@ -2168,11 +2169,12 @@ pub fn data_command(cli: &Cli, action: &DataAction) -> CliResult<u8> {
                     );
                 } else {
                     println!(
-                        "prune dry-run (nothing deleted; re-run with --apply): evidence={} file(s)/{} bytes, audit_events={}, sessions={}, expired_cache={}, old_backups={} (findings/memory never auto-pruned)",
+                        "prune dry-run (nothing deleted; re-run with --apply): evidence={} file(s)/{} bytes, audit_events={}, sessions={}, archived_engagements={}, expired_cache={}, old_backups={} (findings/memory never auto-pruned)",
                         plan.evidence_ids.len(),
                         plan.evidence_bytes,
                         plan.audit_ids.len(),
                         plan.session_ids.len(),
+                        plan.engagement_ids.len(),
                         plan.cache_expired,
                         plan.backup_files.len()
                     );
@@ -2191,11 +2193,12 @@ pub fn data_command(cli: &Cli, action: &DataAction) -> CliResult<u8> {
                 );
             } else {
                 println!(
-                    "pruned: evidence={} (files {}), audit={}, sessions={}, cache={}, backups={} (audit-logged; audit chain re-anchored)",
+                    "pruned: evidence={} (files {}), audit={}, sessions={}, engagements={}, cache={}, backups={} (audit-logged; audit chain re-anchored)",
                     report.evidence_deleted,
                     report.evidence_files_removed,
                     report.audit_deleted,
                     report.sessions_deleted,
+                    report.engagements_deleted,
                     report.cache_deleted,
                     report.backups_deleted
                 );
@@ -2582,6 +2585,7 @@ pub fn make_finding_sink(
     session_id: String,
     task_id: Arc<Mutex<String>>,
     touched: Arc<Mutex<Touched>>,
+    engagement: Option<(String, String)>, // (engagement_id, auth_state)
 ) -> FindingSink {
     Arc::new(Mutex::new(move |envelope: &mut CompactToolResult| {
         let mut durable_notes: Vec<String> = Vec::new();
@@ -2642,8 +2646,48 @@ pub fn make_finding_sink(
                     evidence_id: envelope.evidence_id.clone(),
                     observed_at: None,
                 };
+                // Phase 11 Wave A: deterministic vuln class for
+                // coverage linkage (validation class / adapter
+                // class / template tag), never model opinion.
+                let vuln_class: Option<String> = obj
+                    .get("validation")
+                    .and_then(|v| v.get("class"))
+                    .and_then(|v| v.as_str())
+                    .map(|c| match c {
+                        "xss-reflected" | "xss-stored" => "xss".to_string(),
+                        other => other.to_string(),
+                    })
+                    .or_else(|| {
+                        obj.get("class").and_then(|v| v.as_str()).map(|c| match c {
+                            "secret" => "secrets".to_string(),
+                            other => other.to_string(),
+                        })
+                    })
+                    .or_else(|| {
+                        obj.get("tags").and_then(|v| v.as_array()).and_then(|tags| {
+                            tags.iter()
+                                .filter_map(|t| t.as_str())
+                                .find(|t| rustysec_core::coverage::KNOWN_VULN_CLASSES.contains(t))
+                                .map(|t| t.to_string())
+                        })
+                    })
+                    .filter(|c| rustysec_core::coverage::valid_vuln_class(c));
                 match store.lock().unwrap().upsert_finding(&input) {
                     Ok((row, _is_new)) => {
+                        if let Some((engagement_id, auth_state)) = &engagement {
+                            let mut store = store.lock().unwrap();
+                            if let Err(e) = store.link_finding_engagement(
+                                &row.id,
+                                engagement_id,
+                                vuln_class.as_deref(),
+                                auth_state,
+                            ) {
+                                envelope.warnings.push(format!(
+                                    "finding engagement link failed: {}",
+                                    redact(&e.to_string())
+                                ));
+                            }
+                        }
                         if let Some(obj) = finding.as_object_mut() {
                             obj.insert("id".into(), serde_json::Value::String(row.id.clone()));
                             obj.insert(

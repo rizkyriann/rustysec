@@ -12,6 +12,7 @@
 //! nuclei omit-raw flags injected (D5-11).
 
 use crate::envelope::{Counts, ErrorCode};
+use crate::observations as obs;
 use crate::{
     PreparedCall, RateLimitClass, ScopeCheck, Tool, ToolContext, ToolError, ToolOutcome, ToolSpec,
 };
@@ -988,6 +989,23 @@ pub fn parse_gitleaks(bytes: &[u8], suppressions: Vec<String>) -> Result<ToolOut
         ));
     }
     let total = findings.len() as u64;
+    // Wave A graph observations: full deduped list, pre-cap.
+    let mut observations = obs::Observations::default();
+    for record in &sanitized {
+        let file = record.get("File").and_then(|v| v.as_str()).unwrap_or("");
+        if let Some(asset) = obs::file_asset(file) {
+            observations.asset(
+                asset.clone(),
+                None,
+                json!({"rule": record.get("RuleID"), "line": record.get("StartLine")}),
+            );
+            observations.coverage.push(obs::CoverageSignal {
+                asset,
+                vuln_class: "secrets".into(),
+                finding: true,
+            });
+        }
+    }
     let by_rule = severity_counts(
         sanitized
             .iter()
@@ -1012,6 +1030,7 @@ pub fn parse_gitleaks(bytes: &[u8], suppressions: Vec<String>) -> Result<ToolOut
         serde_json::to_vec(&sanitized).unwrap_or_default(),
     );
     outcome.contains_secret_patterns = total > 0;
+    outcome.observations = observations;
     if !suppressions.is_empty() {
         outcome.warnings.push(
             "target-local gitleaks config/ignore present (untrusted): findings may be suppressed"
@@ -1290,6 +1309,17 @@ pub fn parse_semgrep(bytes: &[u8], suppressions: Vec<String>) -> Result<ToolOutc
         ));
     }
     let total = findings.len() as u64;
+    let mut observations = obs::Observations::default();
+    for finding in &findings {
+        let asset_field = finding.get("asset").and_then(|v| v.as_str()).unwrap_or("");
+        let file = asset_field
+            .rsplit_once(':')
+            .map(|(f, _)| f)
+            .unwrap_or(asset_field);
+        if let Some(asset) = obs::file_asset(file) {
+            observations.asset(asset, None, json!({"source": "semgrep"}));
+        }
+    }
     let shown_findings: Vec<Value> = findings.into_iter().take(25).collect();
     let shown = shown_findings.len() as u64;
     let data = cap_data(
@@ -1322,6 +1352,7 @@ pub fn parse_semgrep(bytes: &[u8], suppressions: Vec<String>) -> Result<ToolOutc
         Counts::new(total, shown),
         serde_json::to_vec(&json!({"results": sanitized})).unwrap_or_default(),
     );
+    outcome.observations = observations;
     if !suppressions.is_empty() {
         outcome.warnings.push(
             "target-local .semgrepignore present (untrusted): paths may be suppressed".into(),
@@ -1475,6 +1506,13 @@ pub fn parse_subfinder(
     let total_found = hosts.len() as u64;
     let (in_scope, dropped) = scope.post_filter(&hosts);
     let total = in_scope.len() as u64;
+    let mut observations = obs::Observations::default();
+    for host in &in_scope {
+        if let Some(asset) = obs::host_asset(host) {
+            let parent = obs::parent_domain(&asset);
+            observations.asset(asset, parent, json!({"source": "subfinder"}));
+        }
+    }
     let shown_hosts: Vec<String> = in_scope.iter().take(100).cloned().collect();
     let shown = shown_hosts.len() as u64;
     let data = cap_data(
@@ -1505,6 +1543,7 @@ pub fn parse_subfinder(
             .warnings
             .push(format!("{malformed} malformed output line(s) skipped"));
     }
+    outcome.observations = observations;
     Ok(outcome)
 }
 
@@ -1778,6 +1817,37 @@ pub fn parse_httpx(
     });
     hosts.dedup_by(|a, b| a.get("url") == b.get("url"));
     let total = hosts.len() as u64;
+    let mut observations = obs::Observations::default();
+    for host in &hosts {
+        let url = host.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        if url.is_empty() {
+            continue;
+        }
+        if let Some(endpoint) = obs::observe_endpoint(
+            &mut observations,
+            url,
+            json!({"status": host.get("status"), "title": host.get("title")}),
+        ) {
+            if let Some(techs) = host.get("tech").and_then(|v| v.as_array()) {
+                for tech in techs.iter().filter_map(|t| t.as_str()) {
+                    if let Some(tech_asset) = obs::technology_asset(tech) {
+                        observations.asset(tech_asset.clone(), None, json!({}));
+                        observations.edge(endpoint.clone(), tech_asset, "runs-technology");
+                    }
+                }
+            }
+            let redirect = host
+                .get("redirect_target")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !redirect.is_empty()
+                && scope.verdict(redirect).allowed()
+                && let Some((dst, _)) = obs::endpoint_asset(redirect)
+            {
+                observations.edge(endpoint, dst, "links-to");
+            }
+        }
+    }
     let shown_hosts: Vec<Value> = hosts.into_iter().take(50).collect();
     let shown = shown_hosts.len() as u64;
     let data = cap_data(
@@ -1806,6 +1876,7 @@ pub fn parse_httpx(
             .warnings
             .push(format!("{malformed} malformed output line(s) skipped"));
     }
+    outcome.observations = observations;
     Ok(outcome)
 }
 
@@ -2110,6 +2181,30 @@ pub fn parse_nuclei(
         findings.push(f);
     }
     let total = findings.len() as u64;
+    let mut observations = obs::Observations::default();
+    for finding in &findings {
+        let matched = finding.get("asset").and_then(|v| v.as_str()).unwrap_or("");
+        if let Some(endpoint) = obs::observe_endpoint(
+            &mut observations,
+            matched,
+            json!({"template": finding.get("template_id"), "severity": finding.get("severity")}),
+        ) {
+            // Coverage only from an explicit template tag naming a
+            // known vuln class; a nuclei run alone never marks a
+            // class tested-clean (tag allowlist != class coverage).
+            if let Some(tags) = finding.get("tags").and_then(|v| v.as_array()) {
+                for tag in tags.iter().filter_map(|t| t.as_str()) {
+                    if obs::KNOWN_VULN_CLASSES.contains(&tag) {
+                        observations.coverage.push(obs::CoverageSignal {
+                            asset: endpoint.clone(),
+                            vuln_class: tag.to_string(),
+                            finding: true,
+                        });
+                    }
+                }
+            }
+        }
+    }
     let shown_findings: Vec<Value> = findings.into_iter().take(25).collect();
     let shown = shown_findings.len() as u64;
     let data = cap_data(
@@ -2131,6 +2226,7 @@ pub fn parse_nuclei(
         Counts::new(total, shown),
         bytes.to_vec(),
     );
+    outcome.observations = observations;
     if malformed > 0 {
         outcome
             .warnings

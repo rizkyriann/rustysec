@@ -221,6 +221,29 @@ rustysec auth forget dvwa-lab
   opt-in per session. Retention, prune (dry-run by default), backup /
   restore, and audit-chain verification via `rustysec data`.
 
+### Engagement graph and coverage (Phase 11 Wave A)
+
+- `rustysec engagement new --name <name> --scope-file scope.toml`
+  binds durable hunting state to a scope hash. Bind runs with
+  `scan|chat|audit --engagement <name>` (scope-hash mismatch exits 3
+  before any provider/tool call).
+- All 11 adapters emit **pre-cap parser observations**; Rust writes
+  the asset graph (domain/subdomain/host/service/endpoint/parameter/
+  technology/file/package), exploration log, and coverage ledger
+  deterministically after the policy gate and evidence storage,
+  before any LLM sees the envelope. Blocked/cache-hit executions
+  never write; observations are never model-visible.
+- Coverage is **asset × vuln-class × auth-state**
+  (`unauthenticated` / `authenticated[:profile]`), derived from
+  evidence only: `rustysec graph assets|edges|coverage|gaps|exploration`.
+  `tested-clean` means tested with evidence, not secure.
+- Typed **intents** (`rustysec intent list|show|approve|skip|propose`)
+  are validated and dedup-coalesced in Rust; approving an intent
+  never pre-approves tool calls (intrusive stays approve-each).
+  Planner/worker loop, recording proxy, and deep-recon/active
+  probes are Waves B–E (plan only). See
+  [docs/graph.md](docs/graph.md).
+
 ### Reporting
 
 - Six report types (findings, session, project, bug-bounty submission,
@@ -504,6 +527,9 @@ rate limits, budgets, and tool advertisement are Rust code.
 - [Benchmarks](docs/benchmark/) — mock reports and live measurements
 - [Phase 10 expansion plan](docs/expansion-plan.md) (Waves A–D) and
   [decision 0013](docs/decisions/0013-phase-10-expansion.md)
+- [Phase 11 deep-hunting plan](docs/deep-hunting-plan.md) (Wave A
+  built; B–F planned), [decision 0014](docs/decisions/0014-phase-11-deep-hunting.md),
+  and the [engagement graph guide](docs/graph.md)
 - Live-smoke procedures: [Phase 4](docs/live-smoke-phase-4.md) ·
   [Phase 5](docs/live-smoke-phase-5.md) · [Phase 6](docs/live-smoke-phase-6.md) ·
   [Phase 8](docs/live-smoke-phase-8.md) · [Phase 9](docs/live-smoke-phase-9.md) ·
