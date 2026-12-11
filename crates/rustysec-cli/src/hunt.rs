@@ -1214,7 +1214,7 @@ pub fn tool_for_intent(
             let t = target.clone().ok_or("no target")?;
             Ok(call(
                 "nuclei_scan",
-                serde_json::json!({"targets": [t.clone()], "profile": "default"}),
+                serde_json::json!({"targets": [t.clone()], "profile": "hunt"}),
                 RiskClass::NetworkActive,
                 host_of(&t),
             ))

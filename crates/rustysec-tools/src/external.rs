@@ -28,6 +28,12 @@ use std::time::{Duration, Instant};
 pub const MAX_TARGETS: usize = 256;
 pub const NUCLEI_EXCLUDED_TAGS: &str = "dos,fuzz,intrusive,exploit,brute-force";
 pub const NUCLEI_ALLOWED_TAGS: &str = "cve,misconfig,exposure,tech,ssl,dns";
+/// Hunting profile tags: the default profile's `cve` tag alone
+/// matches thousands of templates (live DVWA: default profile did
+/// not finish in 15 min). Hunt runs exposure/misconfig/panel/tech
+/// plus operator/model-supplied technology slugs (validated), which
+/// pull that stack's CVE templates without the whole CVE corpus.
+pub const NUCLEI_HUNT_TAGS: &str = "exposure,misconfig,panel,tech";
 
 // ------------------------------------------------------------- settings
 
@@ -2071,8 +2077,21 @@ struct NucleiArgs {
     targets: Vec<String>,
     #[serde(default = "default_profile")]
     profile: String,
+    /// Technology slugs for the hunt profile (e.g. "php", "apache",
+    /// "wordpress"): validated tag slugs, never free-form argv.
+    #[serde(default)]
+    technologies: Vec<String>,
     #[serde(default)]
     revalidate: bool,
+}
+
+/// Valid nuclei tag slug for technology targeting.
+pub fn valid_tech_slug(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !s.starts_with('-')
 }
 fn default_profile() -> String {
     "default".into()
@@ -2083,10 +2102,11 @@ impl Tool for NucleiScan {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "nuclei_scan",
-            description: "Run nuclei templates (allowlisted tags, no OAST; sqli/ssti profiles intrusive) against in-scope targets.",
+            description: "Run nuclei templates (allowlisted tags, no OAST; hunt = fast exposure/misconfig/panel/tech subset + technology slugs; sqli/ssti profiles intrusive) against in-scope targets.",
             parameters: json!({"type":"object","properties":{
                 "targets":{"type":"array","items":{"type":"string"},"maxItems":256},
-                "profile":{"type":"string","enum":["default","custom","sqli","ssti"],"default":"default"},
+                "profile":{"type":"string","enum":["default","hunt","custom","sqli","ssti"],"default":"default"},
+                "technologies":{"type":"array","items":{"type":"string"},"maxItems":8,"default":[]},
                 "revalidate":{"type":"boolean","default":false}},
                 "required":["targets"],"additionalProperties":false}),
             risk_class: RiskClass::NetworkActive,
@@ -2105,9 +2125,17 @@ impl Tool for NucleiScan {
     fn prepare(&self, args: &Value) -> Result<PreparedCall, ToolError> {
         let a: NucleiArgs = serde_json::from_value(args.clone())
             .map_err(|e| ToolError::validation(format!("invalid arguments: {e}")))?;
-        if !matches!(a.profile.as_str(), "default" | "custom" | "sqli" | "ssti") {
+        if !matches!(
+            a.profile.as_str(),
+            "default" | "hunt" | "custom" | "sqli" | "ssti"
+        ) {
             return Err(ToolError::validation(
-                "profile must be default|custom|sqli|ssti",
+                "profile must be default|hunt|custom|sqli|ssti",
+            ));
+        }
+        if a.technologies.len() > 8 || !a.technologies.iter().all(|t| valid_tech_slug(t)) {
+            return Err(ToolError::validation(
+                "technologies must be <=8 lowercase tag slugs",
             ));
         }
         let targets = validate_targets(&a.targets)?;
@@ -2136,12 +2164,14 @@ impl Tool for NucleiScan {
         };
         let normalized = with_auth_label(
             &adapter,
-            json!({"targets": targets, "profile": a.profile, "revalidate": a.revalidate}),
+            json!({"targets": targets, "profile": a.profile,
+                   "technologies": a.technologies, "revalidate": a.revalidate}),
         );
         let label = format!("{} target(s) profile={}", targets.len(), a.profile);
         let mut cache_extra = vec![format!("nuclei@{}", adapter.version()), templates_hash];
         cache_extra.extend(adapter.auth_cache_extra());
         let profile = a.profile.clone();
+        let technologies = a.technologies.clone();
         Ok(PreparedCall {
             tool: "nuclei_scan".into(),
             risk_class: risk,
@@ -2154,7 +2184,9 @@ impl Tool for NucleiScan {
             revalidate: a.revalidate,
             auth: adapter.auth_binding(&targets),
             requires_privilege: false,
-            execute: Box::new(move |ctx, _resolved| run_nuclei(&adapter, &targets, &profile, ctx)),
+            execute: Box::new(move |ctx, _resolved| {
+                run_nuclei(&adapter, &targets, &profile, &technologies, ctx)
+            }),
         })
     }
 }
@@ -2163,6 +2195,7 @@ fn run_nuclei(
     adapter: &Adapter,
     intent: &[String],
     profile: &str,
+    technologies: &[String],
     ctx: &ToolContext,
 ) -> ToolOutcome {
     let Some(binary) = adapter.binary_path() else {
@@ -2196,7 +2229,7 @@ fn run_nuclei(
     };
     let target_s = target_file.to_string_lossy().to_string();
     // Wave E intrusive profiles keep the ≤10 req/s ceiling.
-    let rate = if matches!(profile, "sqli" | "ssti") {
+    let rate = if matches!(profile, "sqli" | "ssti" | "hunt") {
         adapter.rate_capped_10(ctx).to_string()
     } else {
         adapter.rate(ctx).to_string()
@@ -2215,6 +2248,7 @@ fn run_nuclei(
     // excluded intrusive classes, rate/concurrency caps, no
     // redirect following. Templates are user-installed only; there
     // is no download/update path in this code.
+    let concurrency = if profile == "hunt" { "25" } else { "10" };
     let mut argv: Vec<&str> = vec![
         "-l",
         &target_s,
@@ -2227,7 +2261,7 @@ fn run_nuclei(
         "-rl",
         &rate,
         "-c",
-        "10",
+        concurrency,
         "-bs",
         "10",
         "-severity",
@@ -2236,10 +2270,27 @@ fn run_nuclei(
         &excluded_tags,
         "-disable-redirects",
     ];
+    let hunt_tags;
     match profile {
         "default" => {
             argv.push("-tags");
             argv.push(NUCLEI_ALLOWED_TAGS);
+        }
+        "hunt" => {
+            // Fast subset + technology slugs; short per-request
+            // timeout, no retries, higher template concurrency
+            // inside the 10 req/s rate ceiling.
+            hunt_tags = if technologies.is_empty() {
+                NUCLEI_HUNT_TAGS.to_string()
+            } else {
+                format!("{NUCLEI_HUNT_TAGS},{}", technologies.join(","))
+            };
+            argv.push("-tags");
+            argv.push(&hunt_tags);
+            argv.push("-timeout");
+            argv.push("5");
+            argv.push("-retries");
+            argv.push("0");
         }
         // Wave E tier-1 detection profiles (plan §8.2/§8.3):
         // exactly one vuln-class tag, nothing model-chosen.
@@ -2881,7 +2932,42 @@ mod tests {
             assert!(argv_log.contains(flag), "missing {flag}: {argv_log}");
         }
         assert!(!argv_log.contains("-update"), "no template download path");
+
+        // Hunt profile: fast tag subset + technology slugs, rate
+        // capped, short timeout, no retries; bad slugs rejected.
+        let out = gate.process(
+            "nuclei_scan",
+            r#"{"targets":["www.example.com"],"profile":"hunt","technologies":["php","apache"]}"#,
+            &mut ApproveOnce,
+            0,
+        );
+        assert_eq!(out.envelope.status, crate::envelope::Status::Ok);
+        let argv_log = std::fs::read_to_string(dir.path().join("argv.log")).unwrap();
+        for flag in [
+            "exposure,misconfig,panel,tech,php,apache",
+            "-timeout",
+            "-retries",
+            "-c 25",
+        ] {
+            assert!(
+                argv_log.contains(flag),
+                "hunt argv missing {flag}: {argv_log}"
+            );
+        }
+        let last = argv_log.lines().last().unwrap_or("");
+        assert!(
+            !last.contains("cve,misconfig"),
+            "hunt must not run the full CVE tag: {last}"
+        );
+        let out = gate.process(
+            "nuclei_scan",
+            r#"{"targets":["www.example.com"],"profile":"hunt","technologies":["php;rm"]}"#,
+            &mut ApproveOnce,
+            0,
+        );
+        assert_eq!(out.envelope.error_code, Some(ErrorCode::Validation));
     }
+
     #[cfg(unix)]
     #[test]
     fn httpx_nuclei_port_targets_reach_target_file() {
