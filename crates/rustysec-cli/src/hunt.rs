@@ -802,6 +802,21 @@ pub fn plan_deterministic(input: &PlannerInput, limit: usize) -> Vec<PlannedInte
             && !static_asset(asset)
             && class_relevant(asset, class)
         {
+            // One nuclei run per asset, not one per gap class:
+            // cve/misconfig/info-disclosure gaps on the same service
+            // previously launched three identical parallel nuclei
+            // scans (live DVWA). The run marks no class tested, so
+            // coalescing loses nothing.
+            if out.iter().any(|p| {
+                p.proposal.kind == "validate"
+                    && p.proposal.asset_id.as_deref() == Some(asset.id.as_str())
+                    && matches!(
+                        p.proposal.vuln_class.as_deref(),
+                        Some("cve" | "misconfig" | "info-disclosure")
+                    )
+            }) {
+                continue;
+            }
             out.push(PlannedIntent {
                 proposal: proposal(
                     input,
@@ -809,11 +824,13 @@ pub fn plan_deterministic(input: &PlannerInput, limit: usize) -> Vec<PlannedInte
                     asset,
                     Some(class),
                     "network-active",
-                    40,
+                    25,
                     skills,
                     "planner",
                 ),
-                reason: format!("{class} coverage gap"),
+                reason: format!(
+                    "{class} coverage gap (one coalesced nuclei hunt-profile run per asset)"
+                ),
             });
         }
     }
@@ -3185,6 +3202,29 @@ mod tests {
             "idor gap must not be fake-tested: {kinds:?}"
         );
         assert!(kinds.contains(&("validate", Some("cve"), "network-active")));
+        // Nuclei gap classes coalesce to one run per asset.
+        let mut inp2 = input();
+        for class in ["misconfig", "info-disclosure"] {
+            inp2.gaps.push(CoverageGap {
+                asset_id: "a_svc".into(),
+                asset_kind: "service".into(),
+                asset: "www.example.com:443/https".into(),
+                vuln_class: class.into(),
+                auth_state: "unauthenticated".into(),
+                state: "untested".into(),
+            });
+        }
+        let planned2 = plan_deterministic(&inp2, 50);
+        assert_eq!(
+            planned2
+                .iter()
+                .filter(|p| {
+                    p.proposal.kind == "validate" && p.proposal.asset_id.as_deref() == Some("a_svc")
+                })
+                .count(),
+            1,
+            "one coalesced nuclei intent per asset"
+        );
         // Deterministic: same input, same plan.
         let again = plan_deterministic(&input(), 50);
         assert_eq!(
