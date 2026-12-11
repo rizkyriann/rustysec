@@ -608,10 +608,11 @@ fn run_ffuf(
     };
     // Ambient-config suppression (plan §6.1): an explicit controlled
     // config so a stray ffufrc cannot inject headers/options.
-    // (Config format/suppression semantics unverified against a
-    // real binary, Appendix C.)
-    let config_path = temp.0.join("ffuf.json");
-    if let Err(e) = std::fs::write(&config_path, "{}\n") {
+    // Verified live against ffuf 2.3.0 (2026-12-11): the config
+    // format is TOML; an empty file is a valid controlled config
+    // (a JSON `{}` is a parse error).
+    let config_path = temp.0.join("ffuf.toml");
+    if let Err(e) = std::fs::write(&config_path, "") {
         return ToolOutcome::error(
             ErrorCode::ToolFailed,
             format!("cannot write controlled ffuf config: {e}"),

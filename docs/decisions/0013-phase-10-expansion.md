@@ -912,3 +912,32 @@ and Phase 10 live verification is the consolidated opt-in
 procedure above. Deferred/non-goals unchanged: sqlmap (Phase 11
 detection-only), burp, interactsh/public OAST, amass, live CVE
 fetch, shipped knowledge catalog, skill authoring.
+
+## Live verification prep (2026-12-11, adapter-level, no LLM)
+
+Operator-approved install on the VM, official sources with
+checksum verification where published: katana 1.9.0, ffuf 2.3.0,
+dalfox 3.3.0, trivy 0.77.0 (GitHub releases, SHA-256 OK) into
+`~/.local/bin`; nmap 7.94 and whatweb 0.5.5 (Ruby 3.2) via apt
+(Ubuntu archive; system packages incl. PHP/MariaDB had been reset
+overnight and were reinstalled). DVWA restored localhost-only
+(127.0.0.1:8080/3306), login verified.
+
+Adapter-level live checks against DVWA (deterministic guided
+execution, synthesis pointed at a dead loopback provider so zero
+LLM calls): nmap 1 host/1 open port; whatweb 9 plugins;
+authenticated katana 48 endpoints; authenticated httpx 1 alive;
+dalfox reflected 1 unverified XSS finding (approve-each via PTY;
+an earlier dead session correctly surfaced SESSION_LOST);
+trivy typed DB-not-provisioned error (no download in scan).
+
+Two live-found defects fixed: ffuf controlled config must be
+empty TOML, not JSON `{}` (ffuf 2.3.0 parse error); katana
+session-loss heuristic now recognizes the login-only crawl shape
+(root + login + assets, all 200) and the summary discloses it.
+Authenticated ffuf then returned 6 in-scope results. Cookie
+material never appeared in logs.
+
+Remaining: LLM synthesis steps of the consolidated procedure
+(fresh env key), trivy DB provisioning as a separate operator
+step, TUI parity pass.

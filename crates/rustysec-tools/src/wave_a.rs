@@ -1175,17 +1175,55 @@ fn katana_session_lost(outcome: &ToolOutcome) -> bool {
     let Some(endpoints) = outcome.data.get("endpoints").and_then(|v| v.as_array()) else {
         return false;
     };
-    !endpoints.is_empty()
-        && endpoints.iter().all(|e| {
-            crate::auth::session_lost_heuristic(
-                e.get("status").and_then(|v| v.as_u64()).unwrap_or(0),
-                e.get("redirect_target")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(""),
-                "",
-                e.get("url").and_then(|v| v.as_str()).unwrap_or(""),
-            )
-        })
+    if endpoints.is_empty() {
+        return false;
+    }
+    // Verified live against DVWA (2026-12-11): an expired session
+    // crawls only `/`, the login page, and its assets (katana
+    // follows the login redirect, so statuses are 200), while an
+    // authenticated crawl also contains the login page among many
+    // application endpoints. Session loss therefore means: a login
+    // endpoint is present and every non-asset endpoint is the root
+    // or the login page itself — or every endpoint individually
+    // matches the redirect/401 heuristic.
+    let mut saw_login = false;
+    let mut saw_app_endpoint = false;
+    for e in endpoints {
+        let url = e.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        let path = url
+            .split_once("://")
+            .map(|(_, rest)| rest.split_once('/').map(|(_, p)| p).unwrap_or(""))
+            .unwrap_or("");
+        let path = path.split('?').next().unwrap_or("");
+        let is_asset = [
+            ".css", ".js", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".woff", ".woff2",
+        ]
+        .iter()
+        .any(|ext| path.to_ascii_lowercase().ends_with(ext));
+        if is_asset {
+            continue;
+        }
+        let is_login = path.to_ascii_lowercase().contains("login")
+            || path.to_ascii_lowercase().contains("signin");
+        if is_login {
+            saw_login = true;
+        } else if !path.is_empty() {
+            saw_app_endpoint = true;
+        }
+    }
+    if saw_login && !saw_app_endpoint {
+        return true;
+    }
+    endpoints.iter().all(|e| {
+        crate::auth::session_lost_heuristic(
+            e.get("status").and_then(|v| v.as_u64()).unwrap_or(0),
+            e.get("redirect_target")
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
+            "",
+            e.get("url").and_then(|v| v.as_str()).unwrap_or(""),
+        )
+    })
 }
 
 /// Normalized endpoint identity: scheme/host/port/path + sorted
@@ -1522,6 +1560,29 @@ mod tests {
         // Flat record shape also parses.
         let flat = b"{\"endpoint\":\"http://127.0.0.1:8080/x.php?a=1\",\"status_code\":200}\n";
         assert_eq!(parse_katana(flat, &lab).unwrap().counts.total, 1);
+    }
+
+    #[test]
+    fn katana_session_lost_login_only_crawl() {
+        // Live DVWA shape (2026-12-11): expired session crawls only
+        // root + login page + its CSS, all status 200.
+        let lab = NetworkScope::parse("name=\"dvwa\"\nallowlist=[\"127.0.0.1:8080\"]\n").unwrap();
+        let expired = concat!(
+            "{\"endpoint\":\"http://127.0.0.1:8080/\",\"status_code\":200}\n",
+            "{\"endpoint\":\"http://127.0.0.1:8080/login.php\",\"status_code\":200}\n",
+            "{\"endpoint\":\"http://127.0.0.1:8080/dvwa/css/login.css\",\"status_code\":200}\n",
+        );
+        let out = parse_katana(expired.as_bytes(), &lab).unwrap();
+        assert!(katana_session_lost(&out), "{}", out.data);
+        // Authenticated crawl also contains the login page, among
+        // application endpoints: not session loss.
+        let authed = concat!(
+            "{\"endpoint\":\"http://127.0.0.1:8080/\",\"status_code\":200}\n",
+            "{\"endpoint\":\"http://127.0.0.1:8080/login.php\",\"status_code\":200}\n",
+            "{\"endpoint\":\"http://127.0.0.1:8080/vulnerabilities/sqli/?id=1\",\"status_code\":200}\n",
+        );
+        let out = parse_katana(authed.as_bytes(), &lab).unwrap();
+        assert!(!katana_session_lost(&out), "{}", out.data);
     }
 
     #[cfg(unix)]

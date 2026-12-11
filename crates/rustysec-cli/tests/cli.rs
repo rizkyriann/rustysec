@@ -184,7 +184,17 @@ fn phase10_wave_b_doctor_and_guided_pins() {
     let text = stdout(&out);
     assert!(text.contains("\"ffuf_wordlist\""), "{text}");
     assert!(text.contains("\"trivy_db\""), "{text}");
-    // Pinned missing Wave B scanners: exit 6 with hint (hermetic PATH).
+    // Pinned missing Wave B scanners: exit 6 with hint. Point the
+    // tool paths at nonexistent files explicitly: hermetic PATH
+    // alone is not enough once an operator installs whatweb/nmap
+    // into /usr/bin via apt (live-verified 2026-12-11).
+    let config_dir = dir.path().join(".config/rustysec");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.toml"),
+        "[tools]\nffuf_path=\"/nonexistent/ffuf\"\nwhatweb_path=\"/nonexistent/whatweb\"\n",
+    )
+    .unwrap();
     let scope = dir.path().join("scope.toml");
     std::fs::write(&scope, "allowlist=[\"127.0.0.1:8080\"]\n").unwrap();
     let scope_arg = scope.to_string_lossy().to_string();

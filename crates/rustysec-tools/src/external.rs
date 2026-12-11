@@ -653,6 +653,13 @@ pub(crate) fn add_auth_disclosure(
                 "auth: session-lost (heuristic) for profile '{}' — results may be unauthenticated; re-add the profile",
                 material.label()
             ));
+            // Surface in the summary too: CLI progress lines show the
+            // summary, and a silent unauthenticated downgrade must
+            // never read as a clean authenticated result.
+            outcome.summary = format!(
+                "{} [auth session-lost: results may be unauthenticated]",
+                outcome.summary
+            );
         }
     }
 }
