@@ -3525,3 +3525,164 @@ fn phase11_wave_e_active_validation_doctor_and_pins() {
         stderr(&out)
     );
 }
+
+#[test]
+fn phase11_wave_f_chains_prioritize_report_synthesis() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let scope = home.join("scope.toml");
+    std::fs::write(
+        &scope,
+        "name=\"lab\"\nallowlist=[\"example.com\",\"*.example.com\"]\nexclusions=[]\n",
+    )
+    .unwrap();
+    let scope_arg = scope.to_str().unwrap().to_string();
+    let out = run(
+        home,
+        &[
+            "engagement",
+            "new",
+            "--name",
+            "example",
+            "--scope-file",
+            &scope_arg,
+            "--budget-tokens",
+            "100000",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    // Hunt plan-only: transparent score breakdown in reasons, zero
+    // provider calls (no API key in env).
+    let out = run(
+        home,
+        &[
+            "--scope",
+            &scope_arg,
+            "hunt",
+            "--engagement",
+            "example",
+            "--plan-only",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("score=") || stdout(&out).contains("no intents"),
+        "{}",
+        stdout(&out)
+    );
+
+    // Chains on an empty graph: honest, no fabricated chains.
+    let out = run(
+        home,
+        &["--json", "graph", "chains", "--engagement", "example"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["chains_validated"], 0);
+    assert!(v["note"].as_str().unwrap().contains("DH-18"));
+
+    // Propose + approve a chain intent (read-only correlation).
+    let out = run(
+        home,
+        &[
+            "--json",
+            "intent",
+            "propose",
+            "--engagement",
+            "example",
+            "--kind",
+            "chain",
+            "--risk-class",
+            "read-only",
+            "--priority",
+            "35",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let intent_id = v["intent"]["id"].as_str().unwrap().to_string();
+
+    // Prioritize shows disclosed components + formula.
+    let out = run(
+        home,
+        &["graph", "prioritize", "--engagement", "example"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("asset_value(0-25)"), "{text}");
+    assert!(text.contains(&intent_id), "{text}");
+    assert!(text.contains("components asset="), "{text}");
+    let out = run(home, &["intent", "approve", &intent_id], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    // Report bound to engagement carries synthesis sections (md+json).
+    let out = run(
+        home,
+        &[
+            "report",
+            "--engagement",
+            "example",
+            "--format",
+            "md",
+            "--out",
+            "-",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("Engagement synthesis"), "{text}");
+    assert!(text.contains("Coverage ledger"), "{text}");
+    assert!(text.contains("Proof and retest"), "{text}");
+    assert!(text.contains("Attack chains"), "{text}");
+    assert!(text.contains("Prioritized intents"), "{text}");
+
+    let out = run(
+        home,
+        &[
+            "report",
+            "--engagement",
+            "example",
+            "--type",
+            "bug-bounty",
+            "--format",
+            "json",
+            "--out",
+            "-",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    // Bug-bounty strips internal coverage/intent queue.
+    assert_eq!(v["synthesis"]["coverage"]["applicable_cells"], 0);
+    assert_eq!(
+        v["synthesis"]["prioritized_intents"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // Unknown engagement in report: usage error, no report.
+    let out = run(
+        home,
+        &[
+            "report",
+            "--engagement",
+            "nope",
+            "--format",
+            "md",
+            "--out",
+            "-",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+}

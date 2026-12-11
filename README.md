@@ -289,6 +289,18 @@ rustysec auth forget dvwa-lab
   scope/rate/budget gated, detection only, hunt-planner
   integrated. Findings stay `unverified` until proof-bound.
   See [docs/active-validation.md](docs/active-validation.md).
+- **Chaining, prioritization, synthesis (Wave F):** deterministic
+  correlation rules over graph+findings produce attack chains that
+  are `validated` only with proof per finding link (DH-18; LLM
+  hypotheses are validator-checked and cannot assert proof);
+  intent priority is a transparent score (asset value + coverage
+  gap + signal + cost efficiency) consumed by the planner and
+  shown with components; `graph chains|prioritize`,
+  `report --engagement` (coverage/proof/chain sections), and the
+  TUI Engage screen with proof viewer expose it all offline at
+  zero LLM tokens. See [docs/synthesis.md](docs/synthesis.md) and
+  [Phase 11 measurements](docs/benchmark/phase-11-measurements.md)
+  (mock vs live labeled; ARTEX comparison unmeasured).
 
 ### Reporting
 
@@ -312,8 +324,8 @@ rustysec auth forget dvwa-lab
 Dashboard/Usage (with coverage + prioritized next steps), live Agent
 screen with streaming and budget gauges, Sessions, Findings (knowledge
 mapping + priority; `v` validates via confirm modal), Tools doctor,
-Scope viewer, Report preview, and Auth profiles (labels/expiry only;
-`D` forgets, add via CLI). Guided scan/audit forms cover all Phase 10
+Scope viewer, Report preview, Auth profiles (labels/expiry only;
+`D` forgets, add via CLI), and Engage (coverage/budget/intent queue/chains; Enter proof viewer; A/S approve/skip intent via confirm). Guided scan/audit forms cover all Phase 10
 tools (dalfox intrusive approve-each; trivy in audit) plus an auth-label
 field.
 Browsing spends zero tokens. The approval modal defaults to **Deny**,
@@ -573,9 +585,11 @@ rate limits, budgets, and tool advertisement are Rust code.
 - [Benchmarks](docs/benchmark/) — mock reports and live measurements
 - [Phase 10 expansion plan](docs/expansion-plan.md) (Waves A–D) and
   [decision 0013](docs/decisions/0013-phase-10-expansion.md)
-- [Phase 11 deep-hunting plan](docs/deep-hunting-plan.md) (Waves A–D
-  built; E–F planned), [hunt guide](docs/hunt.md),
+- [Phase 11 deep-hunting plan](docs/deep-hunting-plan.md) (Waves A–F
+  built), [hunt guide](docs/hunt.md),
   [proxy/proof guide](docs/proxy.md), [deep-recon guide](docs/deep-recon.md),
+  [active-validation guide](docs/active-validation.md),
+  [synthesis guide](docs/synthesis.md),
   [decision 0014](docs/decisions/0014-phase-11-deep-hunting.md),
   and the [engagement graph guide](docs/graph.md)
 - Live-smoke procedures: [Phase 4](docs/live-smoke-phase-4.md) ·

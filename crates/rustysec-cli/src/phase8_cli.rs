@@ -39,6 +39,10 @@ pub struct ReportArgs {
     pub project: Option<String>,
     #[arg(long)]
     pub finding: Option<String>,
+    /// Bind report to an engagement: findings filtered to it and
+    /// Wave F synthesis (coverage/proof/chains/intents) included
+    #[arg(long)]
+    pub engagement: Option<String>,
     /// md|json|html|csv|sarif
     #[arg(long)]
     pub format: Option<String>,
@@ -187,6 +191,21 @@ fn gather(
         limit: Some(100_000),
     };
     let mut findings = store.list_findings(&filter).map_err(storage_err)?;
+    let synthesis = match &args.engagement {
+        Some(reference) => {
+            let syn =
+                rustysec_report::synthesis::from_store(&store, reference).map_err(storage_err)?;
+            let linked: std::collections::BTreeSet<String> = store
+                .list_engagement_findings(&syn.engagement_id, None, 100_000)
+                .map_err(storage_err)?
+                .into_iter()
+                .map(|f| f.id)
+                .collect();
+            findings.retain(|f| linked.contains(&f.id));
+            Some(syn)
+        }
+        None => None,
+    };
     if let Some(finding) = &args.finding {
         let row = store.get_finding(finding).map_err(storage_err)?;
         findings.retain(|f| f.id == row.id);
@@ -399,6 +418,7 @@ fn gather(
             audit_events,
             coverage_inputs: coverage,
             memory_texts,
+            synthesis,
         },
         &opts,
     );

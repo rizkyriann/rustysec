@@ -82,6 +82,14 @@ pub fn executive_projection(report: &Report) -> String {
         "finding_columns": ["id", "severity", "status", "asset", "unverified", "title"],
         "findings": findings,
         "findings_shown": findings.len(),
+        // Wave F: chains are citable by id with their proof status;
+        // unverified chains must be described as unverified.
+        "chains": report.synthesis.as_ref().map(|syn| {
+            syn.chains.iter().take(10).map(|c| serde_json::json!([
+                c.id, c.status, c.title.chars().take(80).collect::<String>()
+            ])).collect::<Vec<_>>()
+        }).unwrap_or_default(),
+        "coverage_tested_percent": report.synthesis.as_ref().map(|s| s.coverage.tested_percent),
         "limitations": report.limitations,
     }))
     .unwrap_or_default()
@@ -235,6 +243,24 @@ pub fn validate_narrative(report: &Report, narrative: &Narrative) -> Vec<String>
         }
         allowed_hosts.insert(asset.to_ascii_lowercase());
     }
+    if let Some(syn) = &report.synthesis {
+        for chain in &syn.chains {
+            for link in &chain.links {
+                for host in host_like_tokens(&link.asset) {
+                    let bare = host
+                        .split("://")
+                        .last()
+                        .unwrap_or(&host)
+                        .split('/')
+                        .next()
+                        .unwrap_or(&host)
+                        .to_string();
+                    allowed_hosts.insert(bare);
+                    allowed_hosts.insert(host);
+                }
+            }
+        }
+    }
 
     let mut texts: Vec<(&str, &str)> = Vec::new();
     if let Some(exec) = &narrative.executive {
@@ -271,6 +297,16 @@ pub fn validate_narrative(report: &Report, narrative: &Narrative) -> Vec<String>
         for id in extract_ids(text, "find_") {
             if !finding_ids.contains(&id) {
                 reasons.push(format!("{section} narrative cites unknown finding {id}"));
+            }
+        }
+        let chain_ids: BTreeSet<String> = report
+            .synthesis
+            .as_ref()
+            .map(|syn| syn.chains.iter().map(|c| c.id.clone()).collect())
+            .unwrap_or_default();
+        for id in extract_ids(text, "chain_") {
+            if !chain_ids.contains(&id) {
+                reasons.push(format!("{section} narrative cites unknown chain {id}"));
             }
         }
         for id in extract_ids(text, "ev_") {

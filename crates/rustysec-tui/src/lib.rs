@@ -362,6 +362,13 @@ async fn event_loop(
                         }
                     }
                     Effect::CancelTask => backend.cancel(),
+                    Effect::LoadEngagement(name) => {
+                        let patch = match loader.load_engagement(name.as_deref()) {
+                            Ok(data) => DataPatch::Engagement(Box::new(data)),
+                            Err(e) => DataPatch::Error(e),
+                        };
+                        next.extend(app.update(UiEvent::Data(patch)));
+                    }
                     Effect::Action(action) => {
                         let event = match backend.action(action) {
                             Ok(outcome) => UiEvent::ActionDone {
@@ -415,6 +422,10 @@ fn refresh_patch(loader: &Loader, app: &App, screen: Screen) -> DataPatch {
             Err(e) => DataPatch::Error(e),
         },
         Screen::Tools => DataPatch::Tools(loader.load_tools()),
+        Screen::Engagement => match loader.load_engagement(app.engagement.selected.as_deref()) {
+            Ok(data) => DataPatch::Engagement(Box::new(data)),
+            Err(e) => DataPatch::Error(e),
+        },
         Screen::Auth => DataPatch::Auth(loader.load_auth_profiles()),
         Screen::Report => match loader.load_report(&app.report_type, &app.report_format) {
             Ok(r) => DataPatch::Report(r),

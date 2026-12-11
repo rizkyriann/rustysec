@@ -571,3 +571,89 @@ was the pre-existing PHP fingerprint. Release binary
 20,235,512 bytes (19.3 MiB, +0.36 MiB vs Wave D). Operator skill
 files verified byte-identical against the pre-Wave-E hash
 manifest (249 files).
+
+### Wave F — chaining, prioritization, synthesis, final gate (built)
+
+- **Synthesis core** (`rustysec-report/src/synthesis.rs`, zero new
+  dependencies, no schema migration — synthesis is derived from the
+  existing graph/findings/proof tables): `engagement-synthesis/v1`
+  aggregates coverage summary (tested/applicable with per-class
+  matrix; gaps = applicable − tested), proof summary (validated,
+  proof-bound validated %, proof rows, latest-retest verdict counts),
+  attack chains, and prioritized open intents. Caps disclosed:
+  findings 500, chains 50, intents 50.
+- **Chaining (DH-18 proof-per-link):** deterministic correlation
+  rules over stored findings/assets (exposed-service→CVE→endpoint,
+  SSRF→internal service, IDOR→sensitive endpoint, secret→authenticated
+  surface, open-redirect→auth, same-host multi-class). A chain is
+  `validated` only when every finding link has bound proof; asset
+  links are context ("asset-observed"), never proof; missing proof is
+  listed per chain; false positives never form links. LLM-proposed
+  chains are validated against stored IDs (invented links dropped with
+  disclosure, <2 surviving links or no finding link rejected) and the
+  status is recomputed from stored proof — the model cannot assert a
+  validated chain.
+- **Transparent prioritization:** score = asset value (0–25) +
+  coverage gap (0–25) + signal strength (0–35) + cost efficiency
+  (0–15), every component and reason printed; envelope-token estimates
+  disclosed. The hunt planner (deterministic and LLM) now ranks by
+  this score; model priority is only a signal input, never the final
+  rank. The deterministic planner proposes a read-only `chain` intent
+  when ≥2 unverified findings exist; the executor correlates offline
+  with zero tokens and asserts no coverage.
+- **CLI:** `graph chains [--validated]`, `graph prioritize [--limit]`
+  (text + `--json`), synthesis line in `engagement show`,
+  `report --engagement <name|id>` (findings filtered to the
+  engagement, synthesis embedded; unknown engagement exits 2).
+- **Reporting:** Markdown/HTML render the engagement-synthesis
+  section (coverage ledger, proof + retest summary, chains with
+  per-link proof state, prioritized intents); JSON carries
+  `synthesis`. CSV/SARIF remain finding-row formats (no synthesis
+  section — disclosed). Bug-bounty reports keep only validated chains
+  and strip the coverage matrix/intent queue. Narrative projection
+  includes top chain IDs + coverage %; the grounding validator
+  rejects invented `chain_…` IDs.
+- **TUI:** screen 9 `Engage` — engagement summary, coverage matrix,
+  proof/retest counts, chain counts, prioritized queue with scores,
+  budget gauge; `Enter` opens the proof viewer (score reasons, chains
+  with per-link proof state, bound proof rows with redacted quotes and
+  retest verdicts); `A`/`S` approve/skip intents through the existing
+  confirm-modal discipline (arming delay, Enter never confirms;
+  approval is queue state only — intrusive tool calls still
+  approve-each); `[`/`]` switch engagement; finding detail shows bound
+  proof rows. Browsing creates no database.
+- **Benchmark (§12, mock, honest):** deterministic fixture engagement
+  (27 assets, 4 findings) in `benchmark --mock`: coverage 420/442 =
+  95.0% tested (scripted fixture state, disclosed — not a lab run),
+  proof-bound validated 2/2 = 100%, chains 4 (2 validated, 2
+  unverified), planner tokens/dispatch deterministic 0 vs LLM digest
+  est. 398, planner tokens/validated finding 0.0 vs 199.0, duplicate
+  intents on resume 0 (real storage dedup), false chain promotions 0
+  (incl. invented LLM chain), top-20 prioritized intents 705 est.
+  tokens, synthesis JSON 1,205 est. tokens. Phase 4 totals in the same
+  run: baseline 101,362 in / 27 calls / rubric 5/6; Phase 3 stack
+  37,339 / 22 / 4/6; optimized 30,460 / 18 calls / 8 cache hits / 6/6;
+  zero false positives. Full table:
+  `docs/benchmark/phase-11-measurements.md`. **ARTEX was not run,
+  installed, or measured** — "exceed ARTEX" is mechanism parity plus
+  typed-only execution; lower tokens vs ARTEX remains unmeasured.
+- **Verification:** 378 tests passing (372 → 378: synthesis unit
+  tests, Wave F CLI integration, TUI engagement/proof-viewer test,
+  benchmark assertions; the pre-existing D9-13 frame-render timing
+  test is marginal on this VM — 15–19 ms vs the 16 ms budget — and
+  fails intermittently at Wave E HEAD too, verified in a clean
+  worktree, so it is environment noise, not a Wave F regression); clippy `--workspace --all-targets -D
+  warnings` clean; `cargo fmt --check` clean; cargo-audit clean (318
+  dependencies, 1,640 advisories, zero vulnerabilities); zero new
+  dependencies. Release binary 20,619,384 B (19.66 MiB, +384 KB vs
+  Wave E), cold start `--version` median 5.8 ms (first run 155 ms
+  page-cache cold). Skills corpus byte-identical (249 files,
+  aggregate SHA-256 manifest unchanged).
+- **Deviations/deferred (disclosed):** no new schema migration;
+  CSV/SARIF carry no synthesis; bug-bounty synthesis strips coverage
+  matrix + intent queue; tokens/validated-finding counts planner
+  dispatch only, not envelope synthesis; mock coverage is scripted
+  fixture state — live ≥90% coverage remains unproven (Wave E live
+  DVWA: 71 tested cells, login-limited surface); Wave F generates no
+  new live traffic, so a fresh end-to-end live DVWA hunt + synthesis
+  pass remains operator verification.

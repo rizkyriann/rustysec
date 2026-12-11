@@ -12,6 +12,7 @@ pub mod model;
 pub mod narrative;
 pub mod remediation;
 pub mod render;
+pub mod synthesis;
 pub mod template;
 pub mod workflow;
 

@@ -129,11 +129,12 @@ fn footer_text(app: &App) -> String {
         Screen::Findings => " · s status v validate x export",
         Screen::Auth => " · D forget (add via CLI auth add)",
         Screen::Report => " · t type f format x export",
+        Screen::Engagement => " · Enter proof/chains A approve intent S skip [ ] engagement",
         Screen::Agent => " · i prompt s scan a audit",
         _ => "",
     };
     format!(
-        " 1-8/Tab screens · j/k move · / filter · r refresh · ? help · q quit{actions} · task budget remaining {remaining}{filter_note}"
+        " 1-9/Tab screens · j/k move · / filter · r refresh · ? help · q quit{actions} · task budget remaining {remaining}{filter_note}"
     )
 }
 
@@ -248,6 +249,252 @@ fn draw_screen(frame: &mut Frame, app: &App, area: Rect) {
         Screen::Auth => draw_auth(frame, app, area),
         Screen::Scope => draw_scope(frame, app, area),
         Screen::Report => draw_report(frame, app, area),
+        Screen::Engagement => draw_engagement(frame, app, area),
+    }
+}
+
+/// Wave F engagement view: coverage matrix summary, budget gauge,
+/// prioritized intent queue (transparent scores), chains, and a
+/// proof viewer detail (Enter). CLI parity: graph
+/// coverage|gaps|chains|prioritize, intent approve|skip, proof list.
+fn draw_engagement(frame: &mut Frame, app: &App, area: Rect) {
+    let data = &app.engagement;
+    let Some(syn) = &data.synthesis else {
+        draw_lines(
+            frame,
+            app,
+            area,
+            "Engagement (Wave F)",
+            vec![
+                Line::from("no engagements yet"),
+                Line::from(
+                    "create one: rustysec engagement new --name <name> --scope-file scope.toml",
+                ),
+                Line::from("then: rustysec hunt --scope scope.toml --engagement <name>"),
+                Line::from("browsing spends zero tokens"),
+            ],
+            0,
+        );
+        return;
+    };
+    if app.detail_open {
+        // Proof viewer: chains with per-link proof state + bound
+        // proof rows (redacted quotes) + selected intent reasons.
+        let mut lines: Vec<Line> = Vec::new();
+        if let Some(item) = app.selected_intent() {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "Intent {} score={}",
+                    sanitize_line(&item.intent_id),
+                    item.score
+                ),
+                app.theme.title,
+            )));
+            for reason in &item.reasons {
+                lines.push(Line::from(format!("  {}", sanitize_line(reason))));
+            }
+            lines.push(Line::from(""));
+        }
+        lines.push(Line::from(Span::styled(
+            format!(
+                "Chains ({} validated, {} unverified; validated = proof per finding link)",
+                syn.chains_validated, syn.chains_unverified
+            ),
+            app.theme.title,
+        )));
+        if syn.chains.is_empty() {
+            lines.push(Line::from(
+                "  no chains derived from current graph/findings",
+            ));
+        }
+        for chain in &syn.chains {
+            lines.push(Line::from(format!(
+                "[{}] {} {} (rule {})",
+                sanitize_line(&chain.status.to_ascii_uppercase()),
+                sanitize_line(&chain.id),
+                sanitize_line(&chain.title),
+                sanitize_line(&chain.rule)
+            )));
+            for link in &chain.links {
+                lines.push(Line::from(format!(
+                    "  {}: {} — {} [{}] proof={}",
+                    sanitize_line(&link.role),
+                    sanitize_line(&link.label),
+                    sanitize_line(&link.asset),
+                    sanitize_line(&link.proof_state),
+                    if link.proof_ids.is_empty() {
+                        "none".to_string()
+                    } else {
+                        link.proof_ids.join(",")
+                    }
+                )));
+            }
+            for missing in &chain.missing_proof {
+                lines.push(Line::from(format!(
+                    "  missing proof: {}",
+                    sanitize_line(missing)
+                )));
+            }
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!(
+                "Proof viewer ({} bound proof row(s), redacted quotes)",
+                data.proof.len()
+            ),
+            app.theme.title,
+        )));
+        if data.proof.is_empty() {
+            lines.push(Line::from(
+                "  no proof bound yet: proxy run + proof bind, or findings validate (CLI)",
+            ));
+        }
+        for proof in &data.proof {
+            lines.push(Line::from(format!(
+                "{} finding={} source={} capture={} at={} retest={}",
+                sanitize_line(&proof.proof_id),
+                sanitize_line(&proof.finding_id),
+                sanitize_line(&proof.source),
+                sanitize_line(proof.capture_id.as_deref().unwrap_or("-")),
+                sanitize_line(&proof.captured_at),
+                sanitize_line(proof.retest_verdict.as_deref().unwrap_or("-"))
+            )));
+            if let Some(quote) = &proof.verbatim_quote {
+                lines.push(Line::from(format!("  quote: \"{}\"", sanitize_line(quote))));
+            }
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(
+            "Esc back · CLI: graph chains|prioritize · intent approve|skip · proof list --finding <id>",
+        ));
+        draw_lines(
+            frame,
+            app,
+            area,
+            "Engagement proof/chains — Esc back",
+            lines,
+            app.scroll[Screen::Engagement.index()],
+        );
+        return;
+    }
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+        .split(area);
+    let mut summary: Vec<Line> = Vec::new();
+    summary.push(Line::from(format!(
+        "engagement {} [{}] · assets {} ({}) · open intents {} ({} awaiting approval)",
+        sanitize_line(&syn.engagement_name),
+        data.engagements
+            .iter()
+            .find(|(name, _)| name == &syn.engagement_name)
+            .map(|(_, status)| sanitize_line(status))
+            .unwrap_or_default(),
+        syn.assets_total,
+        syn.assets_by_kind
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(" "),
+        syn.open_intents,
+        syn.awaiting_approval
+    )));
+    summary.push(Line::from(format!(
+        "budget {}",
+        gauge(syn.usage_tokens, syn.budget_tokens.unwrap_or(0), 24)
+    )));
+    summary.push(Line::from(format!(
+        "coverage {:.1}% tested ({}/{} cells, {} gaps) — tested-clean = tested with evidence, not secure",
+        syn.coverage.tested_percent,
+        syn.coverage.tested_cells,
+        syn.coverage.applicable_cells,
+        syn.coverage.gap_cells
+    )));
+    // Coverage matrix: one compact line per vuln class.
+    let matrix: Vec<String> = syn
+        .coverage
+        .by_class
+        .iter()
+        .map(|(class, (tested, applicable))| format!("{class} {tested}/{applicable}"))
+        .collect();
+    for chunk in matrix.chunks(4) {
+        summary.push(Line::from(format!("  {}", chunk.join(" · "))));
+    }
+    summary.push(Line::from(format!(
+        "proof: validated {} ({} proof-bound, {:.1}%) · findings with proof {}/{} · retests {}",
+        syn.proof.validated_findings,
+        syn.proof.proof_bound_validated,
+        syn.proof.proof_bound_percent,
+        syn.proof.findings_with_proof,
+        syn.proof.findings_total,
+        if syn.proof.retests_by_verdict.is_empty() {
+            "none".to_string()
+        } else {
+            syn.proof
+                .retests_by_verdict
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        }
+    )));
+    summary.push(Line::from(format!(
+        "chains: {} validated / {} unverified (Enter = proof viewer)",
+        syn.chains_validated, syn.chains_unverified
+    )));
+    if data.engagements.len() > 1 {
+        summary.push(Line::from(format!(
+            "engagements: {} ([ ] switch)",
+            data.engagements
+                .iter()
+                .map(|(name, status)| format!("{name}[{status}]"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        )));
+    }
+    draw_lines(
+        frame,
+        app,
+        chunks[0],
+        "Engagement synthesis (deterministic, zero tokens)",
+        summary,
+        0,
+    );
+    let rows: Vec<Line> = syn
+        .prioritized_intents
+        .iter()
+        .map(|item| {
+            Line::from(format!(
+                "score={:<3} {:<10} {:<11} class={:<16} {:<15} {}",
+                item.score,
+                sanitize_line(&item.status),
+                sanitize_line(&item.kind),
+                sanitize_line(item.vuln_class.as_deref().unwrap_or("-")),
+                sanitize_line(&item.risk_class),
+                sanitize_line(item.asset.as_deref().unwrap_or("-"))
+            ))
+        })
+        .collect();
+    if rows.is_empty() {
+        draw_lines(
+            frame,
+            app,
+            chunks[1],
+            "Prioritized intents",
+            vec![Line::from(
+                "no open intents (hunt proposes from coverage gaps)",
+            )],
+            0,
+        );
+    } else {
+        draw_list(
+            frame,
+            app,
+            chunks[1],
+            "Prioritized intents (score = asset+gap+signal+cost; A approve S skip Enter detail)",
+            rows,
+            app.selected[Screen::Engagement.index()],
+        );
     }
 }
 
@@ -728,6 +975,27 @@ fn draw_findings(frame: &mut Frame, app: &App, area: Rect) {
                     None => "priority: not in top deterministic list".to_string(),
                 },
             ),
+            Line::from(match app.proof.get(&f.id) {
+                Some(rows) if !rows.is_empty() => format!(
+                    "proof: {}",
+                    rows.iter()
+                        .map(|p| format!(
+                            "{} source={} capture={} retest={}{}",
+                            sanitize_line(&p.proof_id),
+                            sanitize_line(&p.source),
+                            sanitize_line(p.capture_id.as_deref().unwrap_or("-")),
+                            sanitize_line(p.retest_verdict.as_deref().unwrap_or("-")),
+                            p.verbatim_quote
+                                .as_ref()
+                                .map(|q| format!(" quote=\"{}\"", sanitize_line(q)))
+                                .unwrap_or_default()
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                ),
+                _ => "proof: none bound (validated requires proof; CLI proof bind / findings validate)"
+                    .to_string(),
+            }),
             Line::from(""),
             Line::from(Span::styled("detail (redacted, capped)", app.theme.title)),
         ];
@@ -966,7 +1234,7 @@ fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
     let rect = centered(area, 80, 80);
     let q = app.keymap.key_for(crate::keys::Action::Quit).unwrap_or('q');
     let lines = vec![
-        Line::from("1-8 / Tab / Shift-Tab   switch screen (incl. Auth)"),
+        Line::from("1-9 / Tab / Shift-Tab   switch screen (incl. Auth, Engage)"),
         Line::from("j/k, arrows             move / scroll"),
         Line::from("d/u, PgUp/PgDn          page down/up"),
         Line::from("g/G, Home/End           top/bottom"),
@@ -979,6 +1247,10 @@ fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
         Line::from("Sessions: R resume e rename A archive D delete x export"),
         Line::from("Findings: s status (Tab cycle) v validate (confirm) x export json"),
         Line::from("Auth: labels/expiry only; D forget (confirm); add via CLI `auth add`"),
+        Line::from("Engage: coverage/budget/intent queue/chains; Enter proof viewer;"),
+        Line::from(
+            "        A approve intent S skip (confirm; intrusive still approve-each); [ ] switch engagement",
+        ),
         Line::from("Guided scan form: Tab tools -> auth label; dalfox intrusive approve-each"),
         Line::from("Esc/Ctrl-C              cancel running task; again to exit"),
         Line::from(format!("{q}                       quit (idle)")),
@@ -990,7 +1262,9 @@ fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
         Line::from("  keys arm 300 ms after the modal opens; focus starts on Deny."),
         Line::from(""),
         Line::from("Browsing spends zero tokens; provider built only on submit."),
-        Line::from("CLI parity: usage / chat / session / findings / tools doctor / report."),
+        Line::from(
+            "CLI parity: usage / chat / session / findings / tools doctor / report / graph chains|prioritize / intent.",
+        ),
         Line::from(""),
         Line::from("Esc or ? closes help."),
     ];

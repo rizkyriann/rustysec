@@ -1,4 +1,4 @@
-# Reporting (Phase 8 + Phase 10 Wave D knowledge layer)
+# Reporting (Phase 8 + Wave D knowledge + Phase 11 Wave F synthesis)
 
 Deterministic-first reports from the findings store (FR-SEC-4/5/6).
 The default path is **offline with zero LLM calls** (D8-2). Phase 7
@@ -127,6 +127,20 @@ JSON carries `prioritization`/`coverage`/`knowledge_notes`;
 CSV adds CWE/CVE/package/fixed columns; SARIF adds CWE/CVE
 properties and includes trivy code findings. The same data is
 available offline via `rustysec findings prioritize|coverage`.
+
+## Engagement synthesis (Phase 11 Wave F)
+
+`report --engagement <name|id>` filters findings to that
+engagement and embeds deterministic synthesis: coverage-ledger
+summary (tested/applicable per class), proof/retest summary,
+attack chains with per-link proof state (validated only with
+proof per finding link, DH-18), and prioritized intents with
+disclosed score components. Markdown/HTML render the section;
+JSON carries `synthesis`; CSV/SARIF stay finding-row formats.
+Bug-bounty reports keep validated chains + proof counts only —
+coverage matrix and intent queue are internal and stripped.
+Narrative grounding rejects invented chain ids. See
+`docs/synthesis.md`.
 
 ## Config
 

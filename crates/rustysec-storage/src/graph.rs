@@ -1722,6 +1722,8 @@ impl Store {
 pub struct EngagementFinding {
     pub id: String,
     pub title: String,
+    /// Wave F: deterministic vuln-class derivation input.
+    pub rule_id: Option<String>,
     pub severity: String,
     pub status: String,
     pub asset: String,
@@ -1900,7 +1902,7 @@ impl Store {
         limit: u64,
     ) -> Result<Vec<EngagementFinding>, StorageError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, title, severity, status, asset, asset_id FROM findings
+            "SELECT id, title, severity, status, asset, asset_id, rule_id FROM findings
              WHERE engagement_id = ?1 AND (?2 IS NULL OR status = ?2)
              ORDER BY created_at, id LIMIT ?3",
         )?;
@@ -1912,6 +1914,7 @@ impl Store {
                 status: row.get(3)?,
                 asset: row.get(4)?,
                 asset_id: row.get(5)?,
+                rule_id: row.get(6)?,
             })
         })?;
         let mut out = Vec::new();

@@ -81,6 +81,21 @@ pub enum GraphAction {
         #[arg(long, default_value_t = 200)]
         limit: u64,
     },
+    /// Wave F attack chains (deterministic correlation, proof-per-link)
+    Chains {
+        #[arg(long)]
+        engagement: String,
+        /// Only validated chains (proof per finding link)
+        #[arg(long)]
+        validated: bool,
+    },
+    /// Wave F prioritized open intents (transparent score components)
+    Prioritize {
+        #[arg(long)]
+        engagement: String,
+        #[arg(long, default_value_t = 20)]
+        limit: u64,
+    },
     /// Exploration log (one row per gated execution)
     Exploration {
         #[arg(long)]
@@ -284,6 +299,19 @@ pub fn engagement_command(cli: &Cli, action: &EngagementAction) -> CliResult<u8>
                     counts.coverage_tested,
                     counts.findings
                 );
+                if let Ok(syn) = rustysec_report::synthesis::from_store(&store, &eng.id) {
+                    println!(
+                        "  synthesis: coverage {:.1}% tested ({}/{}) chains={} ({} validated) proof-bound validated {}/{} usage_tokens={}",
+                        syn.coverage.tested_percent,
+                        syn.coverage.tested_cells,
+                        syn.coverage.applicable_cells,
+                        syn.chains.len(),
+                        syn.chains_validated,
+                        syn.proof.proof_bound_validated,
+                        syn.proof.validated_findings,
+                        syn.usage_tokens
+                    );
+                }
                 println!("  created={} updated={}", eng.created_at, eng.updated_at);
             }
             Ok(0)
@@ -431,6 +459,133 @@ pub fn graph_command(cli: &Cli, action: &GraphAction) -> CliResult<u8> {
                     "{} gap(s) shown (applicable cells not yet tested)",
                     rows.len()
                 );
+            }
+            Ok(0)
+        }
+        GraphAction::Chains {
+            engagement,
+            validated,
+        } => {
+            let syn =
+                rustysec_report::synthesis::from_store(&store, engagement).map_err(storage_err)?;
+            let chains: Vec<_> = syn
+                .chains
+                .iter()
+                .filter(|c| !validated || c.status == "validated")
+                .collect();
+            if cli.json {
+                print_json(&serde_json::json!({
+                    "engagement": syn.engagement_name,
+                    "chains_validated": syn.chains_validated,
+                    "chains_unverified": syn.chains_unverified,
+                    "coverage": syn.coverage,
+                    "proof": syn.proof,
+                    "chains": chains,
+                    "note": "validated requires proof per finding link (DH-18); asset links are graph observations",
+                }));
+            } else {
+                println!(
+                    "engagement '{}': coverage {:.1}% tested ({}/{} cells), proof-bound validated {}/{}, chains {} validated / {} unverified",
+                    syn.engagement_name,
+                    syn.coverage.tested_percent,
+                    syn.coverage.tested_cells,
+                    syn.coverage.applicable_cells,
+                    syn.proof.proof_bound_validated,
+                    syn.proof.validated_findings,
+                    syn.chains_validated,
+                    syn.chains_unverified
+                );
+                if chains.is_empty() {
+                    println!(
+                        "no chains derived (correlation needs findings plus graph surface; nothing is fabricated)"
+                    );
+                }
+                for chain in chains {
+                    println!(
+                        "[{}] {} {} (rule {}, source {}, severity hint {})",
+                        chain.status.to_ascii_uppercase(),
+                        chain.id,
+                        chain.title,
+                        chain.rule,
+                        chain.source,
+                        chain.severity_hint
+                    );
+                    for link in &chain.links {
+                        println!(
+                            "  - {}: {} — {} [{}]{} proof={}",
+                            link.role,
+                            link.label,
+                            link.asset,
+                            link.proof_state,
+                            link.finding_id
+                                .as_ref()
+                                .map(|id| format!(" finding={id}"))
+                                .unwrap_or_default(),
+                            if link.proof_ids.is_empty() {
+                                "none".to_string()
+                            } else {
+                                link.proof_ids.join(",")
+                            }
+                        );
+                    }
+                    for missing in &chain.missing_proof {
+                        println!("  - missing proof: {missing}");
+                    }
+                }
+            }
+            Ok(0)
+        }
+        GraphAction::Prioritize { engagement, limit } => {
+            let syn =
+                rustysec_report::synthesis::from_store(&store, engagement).map_err(storage_err)?;
+            let items: Vec<_> = syn
+                .prioritized_intents
+                .iter()
+                .take(*limit as usize)
+                .collect();
+            if cli.json {
+                print_json(&serde_json::json!({
+                    "engagement": syn.engagement_name,
+                    "open_intents": syn.open_intents,
+                    "awaiting_approval": syn.awaiting_approval,
+                    "formula": "score = asset_value(0-25) + coverage_gap(0-25) + signal_strength(0-35) + cost_efficiency(0-15)",
+                    "prioritized_intents": items,
+                }));
+            } else {
+                println!(
+                    "prioritized open intents for '{}' ({} open, {} awaiting approval)",
+                    syn.engagement_name, syn.open_intents, syn.awaiting_approval
+                );
+                println!(
+                    "score = asset_value(0-25) + coverage_gap(0-25) + signal_strength(0-35) + cost_efficiency(0-15); disclosed tables, not model-ranked"
+                );
+                if items.is_empty() {
+                    println!("no open intents");
+                }
+                for item in items {
+                    println!(
+                        "score={:<3} {} {:<10} {:<11} class={:<16} risk={:<15} asset={}",
+                        item.score,
+                        item.intent_id,
+                        item.status,
+                        item.kind,
+                        item.vuln_class.as_deref().unwrap_or("-"),
+                        item.risk_class,
+                        item.asset.as_deref().unwrap_or("-")
+                    );
+                    println!(
+                        "         components asset={} gap={} signal={} cost={} est_tokens={} base_priority={}",
+                        item.components.asset_value,
+                        item.components.coverage_gap,
+                        item.components.signal_strength,
+                        item.components.cost_efficiency,
+                        item.estimated_cost_tokens,
+                        item.base_priority
+                    );
+                    for reason in &item.reasons {
+                        println!("         - {reason}");
+                    }
+                }
             }
             Ok(0)
         }

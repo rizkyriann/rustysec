@@ -1,4 +1,4 @@
-# Planner–worker hunt loop (Phase 11 Wave B)
+# Planner–worker hunt loop (Phase 11 Waves B + F)
 
 Plan: `docs/deep-hunting-plan.md` §5. Decision:
 `docs/decisions/0014-phase-11-deep-hunting.md` (Wave B section).
@@ -16,6 +16,8 @@ rustysec hunt --scope scope.toml --engagement example --planner llm \
 rustysec hunt --scope scope.toml --engagement example --auth alice --auth-b bob
 rustysec intent list --engagement example --status proposed   # awaiting approval
 rustysec intent approve <intent-id>                            # intrusive, approve-each
+rustysec graph chains --engagement example       # Wave F correlation, proof-per-link
+rustysec graph prioritize --engagement example   # transparent intent scores
 ```
 
 ## How it works
@@ -96,6 +98,20 @@ summary (`hunt-summary/v1` with `--json`) and a resumable state.
 - **Auth.** `--auth <profile>` binds the vault profile; intents
   carry `authenticated:<label>` and a run/intent auth-state
   mismatch blocks instead of mislabeling coverage.
+
+- **Wave F prioritization + chaining.** Stored intent priority is
+  a transparent score (asset value + coverage gap + signal +
+  cost efficiency; `docs/synthesis.md`), recomputed by Rust for
+  deterministic and LLM proposals alike — model priority is only
+  the signal input. With ≥2 unverified findings the planner
+  proposes a read-only `chain` intent; the LLM planner may also
+  propose `chain` (read-only only). Chain execution is
+  deterministic correlation over graph+findings+proof (zero
+  tokens, no tool call, no coverage assertion); a chain is
+  validated only with proof per finding link (DH-18). The hunt
+  summary (text and `--json` graph.synthesis) reports coverage %,
+  chains validated/unverified, proof-bound validated counts, and
+  top scored intents.
 
 Exit codes: 0 normal stop (including `awaiting_approval` /
 `no_valid_intents` / coverage target), 2 usage, 3 scope/engagement

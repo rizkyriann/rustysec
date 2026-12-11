@@ -79,5 +79,5 @@ rustysec proof list --finding <id>         # proof + retest history
 Deferred (disclosed, not faked): `scan`/`hunt --proxy` adapter
 plumbing (point operator-run tools at the proxy with their own
 proxy/CA flags meanwhile), WebSocket/h2c recording, streaming
-bodies beyond the buffer caps, foreign-CA loading, TUI proof
-viewer (Wave F).
+bodies beyond the buffer caps, foreign-CA loading. (TUI proof viewer landed in Wave F:
+Engage screen Enter, `docs/synthesis.md`.)

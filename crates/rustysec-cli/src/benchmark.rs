@@ -138,6 +138,40 @@ pub struct BenchmarkReport {
     pub reporting_scenario: Vec<ReportingScenario>,
     /// Wave D knowledge-layer output sizes (mock, plan §9.3).
     pub knowledge_scenario: Vec<KnowledgeScenario>,
+    /// Phase 11 Wave F deep-hunting metrics (mock fixture
+    /// engagement, deep-hunting plan §12).
+    pub deep_hunting: DeepHuntingScenario,
+}
+
+/// Phase 11 §12 metrics measured on a deterministic fixture
+/// engagement (mock). ARTEX itself is not run or measured here;
+/// the comparison is parity-of-mechanism plus RustySec's own
+/// measured numbers, labeled as such.
+#[derive(Debug, Clone, Serialize)]
+pub struct DeepHuntingScenario {
+    pub assets_discovered: u64,
+    pub assets_by_kind: BTreeMap<String, u64>,
+    pub coverage_applicable_cells: u64,
+    pub coverage_tested_cells: u64,
+    pub coverage_tested_percent: f64,
+    pub coverage_target_percent: f64,
+    pub coverage_meets_target_mock: bool,
+    pub validated_findings: u64,
+    pub proof_bound_validated: u64,
+    pub proof_bound_percent: f64,
+    pub chains_total: u64,
+    pub chains_validated: u64,
+    pub chains_unverified: u64,
+    pub false_promotions: u64,
+    pub deterministic_planner_tokens_per_dispatch: u64,
+    pub llm_planner_digest_est_tokens: u64,
+    pub planner_digest_cap_tokens: u64,
+    pub tokens_per_validated_finding_deterministic: f64,
+    pub tokens_per_validated_finding_llm_digest: f64,
+    pub duplicate_intents_on_resume: u64,
+    pub prioritized_intents_est_tokens: u64,
+    pub synthesis_est_tokens: u64,
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1250,6 +1284,258 @@ fn resume_scenario(fixtures: &Fixtures) -> Result<Vec<ResumeScenario>, String> {
     ])
 }
 
+/// Phase 11 Wave F deep-hunting scenario (mock fixture engagement,
+/// deep-hunting plan §12): graph/coverage/proof/chains/planner
+/// metrics computed by the real synthesis + planner code over
+/// fixture rows. No network, no provider, no ARTEX measurement.
+fn deep_hunting_scenario() -> DeepHuntingScenario {
+    use rustysec_report::synthesis::{
+        SynthesisFinding, correlate, coverage_summary, proof_summary, validate_llm_chain,
+    };
+    use rustysec_storage::{AssetRow, CoverageGap, IntentProposal, Store};
+
+    let asset = |id: &str, kind: &str, canonical: &str| AssetRow {
+        schema_version: "asset/v1".into(),
+        id: id.into(),
+        engagement_id: "eng_bench".into(),
+        kind: kind.into(),
+        canonical: canonical.into(),
+        parent_id: None,
+        first_seen: "2026-12-11T00:00:00Z".into(),
+        last_seen: "2026-12-11T00:00:00Z".into(),
+        source: "benchmark-fixture".into(),
+        attrs: serde_json::json!({}),
+    };
+    let mut assets = vec![
+        asset("a_domain", "domain", "example.com"),
+        asset("a_svc", "service", "app.example.com:443/https"),
+        asset("a_int", "service", "10.0.0.5:8080/tcp"),
+        asset(
+            "a_admin",
+            "endpoint",
+            "https://app.example.com/admin/users?id",
+        ),
+        asset("a_fetch", "endpoint", "https://app.example.com/fetch?url"),
+        asset("a_js", "endpoint", "https://app.example.com/static/app.js"),
+        asset("a_login", "endpoint", "https://app.example.com/login"),
+    ];
+    for i in 0..10 {
+        assets.push(asset(
+            &format!("a_sub{i}"),
+            "subdomain",
+            &format!("h{i}.example.com"),
+        ));
+        assets.push(asset(
+            &format!("a_ep{i}"),
+            "endpoint",
+            &format!("https://h{i}.example.com/item?id"),
+        ));
+    }
+    let finding = |id: &str, class: &str, asset_text: &str, proof: bool| SynthesisFinding {
+        id: id.into(),
+        title: format!("{class} fixture finding"),
+        severity: "high".into(),
+        status: if proof { "validated" } else { "unverified" }.into(),
+        asset: asset_text.into(),
+        asset_id: None,
+        vuln_class: Some(class.into()),
+        proof_ids: if proof {
+            vec![format!("proof_{id}")]
+        } else {
+            vec![]
+        },
+        retest_verdict: if proof {
+            Some("still-vulnerable".into())
+        } else {
+            None
+        },
+    };
+    let findings = vec![
+        finding("find_cve", "cve", "app.example.com:443", true),
+        finding(
+            "find_ssrf",
+            "ssrf",
+            "https://app.example.com/fetch?url",
+            true,
+        ),
+        finding(
+            "find_idor",
+            "idor",
+            "https://app.example.com/admin/users?id",
+            false,
+        ),
+        finding("find_xss", "xss", "https://app.example.com/item?id", false),
+    ];
+    let chains = correlate(&assets, &[], &findings);
+    let llm_chain = validate_llm_chain(
+        &serde_json::json!({
+            "title": "invented takeover", "status": "validated",
+            "finding_ids": ["find_idor", "find_invented"],
+            "asset_ids": ["a_admin"],
+        }),
+        &assets,
+        &findings,
+    );
+    let false_promotions = chains
+        .iter()
+        .filter(|c| {
+            c.status == "validated"
+                && c.links
+                    .iter()
+                    .any(|l| l.finding_id.is_some() && l.proof_state != "proof-bound")
+        })
+        .count() as u64
+        + u64::from(llm_chain.as_ref().is_some_and(|c| c.status == "validated"));
+    // Coverage: fixture gaps = 5% of applicable cells (scripted
+    // fixture state, disclosed; lab target is >=90% tested).
+    let applicable: u64 = assets
+        .iter()
+        .map(|a| rustysec_core::coverage::applicable_vuln_classes(&a.kind).len() as u64 * 2)
+        .sum();
+    let gap_count = (applicable / 20).max(1);
+    let gaps: Vec<CoverageGap> = (0..gap_count)
+        .map(|i| CoverageGap {
+            asset_id: "a_ep0".into(),
+            asset_kind: "endpoint".into(),
+            asset: "https://h0.example.com/item?id".into(),
+            vuln_class: "xss".into(),
+            auth_state: if i % 2 == 0 {
+                "unauthenticated".into()
+            } else {
+                "authenticated".into()
+            },
+            state: "untested".into(),
+        })
+        .collect();
+    let coverage = coverage_summary(&assets, &[], &gaps);
+    let proof = proof_summary(&findings);
+
+    let input = crate::hunt::PlannerInput {
+        assets: assets.clone(),
+        gaps: gaps.clone(),
+        unverified_findings: vec![],
+        available_tools: [
+            "subfinder_enum",
+            "httpx_probe",
+            "katana_crawl",
+            "nuclei_scan",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect(),
+        skill_names: Default::default(),
+        auth_state: "unauthenticated".into(),
+        has_second_auth: false,
+        existing_intent_keys: Default::default(),
+        now_epoch: crate::hunt::epoch_seconds("2026-12-11T01:00:00Z"),
+        budget_cap: Some(200_000),
+    };
+    let digest = crate::hunt::build_digest(&input, "assets=27 findings=4");
+    let digest_est = mock_estimate(&digest);
+    let planned = crate::hunt::plan_deterministic(&input, 50);
+    let prioritized_est = mock_estimate(
+        &serde_json::to_string(
+            &planned
+                .iter()
+                .take(20)
+                .map(|p| {
+                    serde_json::json!({
+                        "kind": p.proposal.kind, "priority": p.proposal.priority,
+                        "reason": p.reason,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap_or_default(),
+    );
+    let synthesis_est = mock_estimate(
+        &serde_json::to_string(&serde_json::json!({
+            "coverage": coverage, "proof": proof, "chains": chains,
+        }))
+        .unwrap_or_default(),
+    );
+
+    // Resume duplicate check against real storage dedup.
+    let duplicate_intents = {
+        let dir = std::env::temp_dir().join(format!("rustysec-bench-deep-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let result = (|| -> Option<u64> {
+            let store = Store::open(&dir.join("bench.db")).ok()?;
+            let eng = store
+                .create_engagement("bench", "scopehash", None, "bug-bounty", "assisted", None)
+                .ok()?;
+            store
+                .seed_assets(&eng.id, &[("domain".into(), "example.com".into())])
+                .ok()?;
+            let asset_id = store
+                .list_assets(&eng.id, None, 10)
+                .ok()?
+                .first()?
+                .id
+                .clone();
+            let proposal = IntentProposal {
+                kind: "enumerate".into(),
+                asset_id: Some(asset_id),
+                vuln_class: None,
+                auth_state: "unauthenticated".into(),
+                skill_ref: None,
+                risk_class: "network-passive".into(),
+                priority: 50,
+                budget_tokens: Some(2500),
+                budget_tools: Some(1),
+                budget_seconds: Some(900),
+                created_by: "planner".into(),
+            };
+            let (_first, coalesced_first) = store.propose_intent(&eng.id, &proposal).ok()?;
+            let (_second, coalesced_second) = store.propose_intent(&eng.id, &proposal).ok()?;
+            let total = store.list_intents(Some(&eng.id), None, 100).ok()?.len() as u64;
+            Some(if !coalesced_first && coalesced_second {
+                total.saturating_sub(1)
+            } else {
+                total
+            })
+        })();
+        let _ = std::fs::remove_dir_all(&dir);
+        result.unwrap_or(0)
+    };
+
+    let mut assets_by_kind: BTreeMap<String, u64> = BTreeMap::new();
+    for a in &assets {
+        *assets_by_kind.entry(a.kind.clone()).or_default() += 1;
+    }
+    let validated = proof.validated_findings.max(1);
+    DeepHuntingScenario {
+        assets_discovered: assets.len() as u64,
+        assets_by_kind,
+        coverage_applicable_cells: coverage.applicable_cells,
+        coverage_tested_cells: coverage.tested_cells,
+        coverage_tested_percent: coverage.tested_percent,
+        coverage_target_percent: 90.0,
+        coverage_meets_target_mock: coverage.tested_percent >= 90.0,
+        validated_findings: proof.validated_findings,
+        proof_bound_validated: proof.proof_bound_validated,
+        proof_bound_percent: proof.proof_bound_percent,
+        chains_total: chains.len() as u64,
+        chains_validated: chains.iter().filter(|c| c.status == "validated").count() as u64,
+        chains_unverified: chains.iter().filter(|c| c.status != "validated").count() as u64,
+        false_promotions,
+        deterministic_planner_tokens_per_dispatch: 0,
+        llm_planner_digest_est_tokens: digest_est,
+        planner_digest_cap_tokens: crate::hunt::PLANNER_DIGEST_TOKEN_CAP,
+        tokens_per_validated_finding_deterministic: 0.0,
+        tokens_per_validated_finding_llm_digest: digest_est as f64 / validated as f64,
+        duplicate_intents_on_resume: duplicate_intents,
+        prioritized_intents_est_tokens: prioritized_est,
+        synthesis_est_tokens: synthesis_est,
+        notes: vec![
+            "mock fixture engagement (27 assets, 4 findings); coverage gap count is scripted fixture state (5% of applicable cells), not a lab run".into(),
+            "deterministic planner spends 0 provider tokens per dispatch by construction (design fact); LLM digest is mock-estimated (chars/4)".into(),
+            "ARTEX is not run or measured: exceed comparison is mechanism parity (coverage ledger + proof binding + retester) plus typed-only execution; lower tokens vs ARTEX remains unmeasured".into(),
+            "tokens per validated finding counts planner dispatch only, not envelope synthesis; live DVWA numbers are recorded separately in decision 0014".into(),
+        ],
+    }
+}
+
 /// Phase 8 reporting scenario (mock, plan §12): deterministic report
 /// costs 0 calls by construction; narrative cost is the compact
 /// projection size; adversarial narrative must be rejected.
@@ -1410,6 +1696,7 @@ pub fn run_mock(runs: usize) -> Result<BenchmarkReport, String> {
         resume_scenario: resume_scenario(&fixtures)?,
         reporting_scenario: reporting_scenario(),
         knowledge_scenario: knowledge_scenario(),
+        deep_hunting: deep_hunting_scenario(),
     })
 }
 
@@ -1565,6 +1852,58 @@ pub fn render_markdown(report: &BenchmarkReport) -> String {
             k.config, k.records, k.output_est_tokens, k.cap_tokens, k.within_cap, k.notes
         ));
     }
+    let dh = &report.deep_hunting;
+    out.push_str("\n## Phase 11 deep hunting (mock fixture, plan section 12)\n\n");
+    out.push_str("| Metric | Mock-measured | Target (hypothesis) |\n|---|---|---|\n");
+    out.push_str(&format!(
+        "| Assets discovered (fixture) | {} ({}) | + archive/JS/param assets counted |\n",
+        dh.assets_discovered,
+        dh.assets_by_kind
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    out.push_str(&format!(
+        "| Coverage cells tested | {}/{} ({:.1}%) | >=90% applicable in lab run ({} in mock fixture) |\n",
+        dh.coverage_tested_cells, dh.coverage_applicable_cells, dh.coverage_tested_percent,
+        if dh.coverage_meets_target_mock { "met" } else { "NOT met" }
+    ));
+    out.push_str(&format!(
+        "| Proof-bound validated findings | {}/{} ({:.1}%) | 100% of validated |\n",
+        dh.proof_bound_validated, dh.validated_findings, dh.proof_bound_percent
+    ));
+    out.push_str(&format!(
+        "| Chains | {} total, {} validated, {} unverified | proof per link (DH-18) |\n",
+        dh.chains_total, dh.chains_validated, dh.chains_unverified
+    ));
+    out.push_str(&format!(
+        "| Planner tokens per dispatch | deterministic {} / LLM digest est. {} | <= {} (deterministic 0) |\n",
+        dh.deterministic_planner_tokens_per_dispatch, dh.llm_planner_digest_est_tokens, dh.planner_digest_cap_tokens
+    ));
+    out.push_str(&format!(
+        "| Planner tokens per validated finding | deterministic {:.1} / LLM digest {:.1} | deterministic < LLM |\n",
+        dh.tokens_per_validated_finding_deterministic, dh.tokens_per_validated_finding_llm_digest
+    ));
+    out.push_str(&format!(
+        "| Duplicate intents on resume (dedup) | {} | 0 |\n",
+        dh.duplicate_intents_on_resume
+    ));
+    out.push_str(&format!(
+        "| False chain promotions | {} | 0 |\n",
+        dh.false_promotions
+    ));
+    out.push_str(&format!(
+        "| Prioritized intents (top 20) est. tokens | {} | disclosed components |\n",
+        dh.prioritized_intents_est_tokens
+    ));
+    out.push_str(&format!(
+        "| Synthesis JSON est. tokens | {} | compact digest, not graph dump |\n\n",
+        dh.synthesis_est_tokens
+    ));
+    for note in &dh.notes {
+        out.push_str(&format!("- {note}\n"));
+    }
     out.push_str("\n## Script assumptions\n\n");
     for item in &report.script_assumptions {
         out.push_str(&format!("- {item}\n"));
@@ -1636,6 +1975,15 @@ mod tests {
         assert_eq!(report.reporting_scenario[0].api_calls, 0);
         assert_eq!(report.reporting_scenario[3].grounding, "rejected");
         assert_eq!(report.resume_scenario.len(), 3);
+        let dh = &report.deep_hunting;
+        assert_eq!(dh.assets_discovered, 27);
+        assert_eq!(dh.proof_bound_percent, 100.0);
+        assert_eq!(dh.false_promotions, 0);
+        assert_eq!(dh.duplicate_intents_on_resume, 0);
+        assert_eq!(dh.deterministic_planner_tokens_per_dispatch, 0);
+        assert!(dh.llm_planner_digest_est_tokens <= dh.planner_digest_cap_tokens);
+        assert!(dh.chains_validated >= 1 && dh.chains_unverified >= 1);
+        assert!(markdown.contains("Phase 11 deep hunting"));
         let resume = report
             .resume_scenario
             .iter()

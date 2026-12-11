@@ -22,6 +22,8 @@ rustysec intent propose --engagement example --kind validate \
   --risk-class intrusive
 rustysec intent approve <intent-id>
 rustysec engagement export example --out example-engagement.json
+rustysec graph chains --engagement example       # Wave F, see docs/synthesis.md
+rustysec graph prioritize --engagement example   # transparent scores
 ```
 
 Rules that matter:

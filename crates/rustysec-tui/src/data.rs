@@ -10,6 +10,7 @@ use rustysec_report::model::{
     EvidenceMeta, ReportData, ReportFormat, ReportOptions, ReportType, assemble,
 };
 use rustysec_report::render::{redaction_gate, render};
+use rustysec_report::synthesis::EngagementSynthesis;
 use rustysec_storage::{FindingFilter, FindingRow, SessionRow, Store, TaskRow, TaskSummaryRow};
 use rustysec_tools::external::{ExternalSettings, adapter_presence, descriptors};
 use rustysec_tools::registry::phase2_registry;
@@ -63,12 +64,38 @@ pub struct AuthRow {
     pub hosts: Vec<String>,
 }
 
+/// One bound proof row for the proof viewer (Wave F): redacted
+/// quote/source/capture only, never raw traffic.
+#[derive(Debug, Clone)]
+pub struct ProofView {
+    pub finding_id: String,
+    pub proof_id: String,
+    pub source: String,
+    pub capture_id: Option<String>,
+    pub verbatim_quote: Option<String>,
+    pub captured_at: String,
+    pub retest_verdict: Option<String>,
+}
+
+/// Wave F engagement view data: engagement list + deterministic
+/// synthesis (coverage/proof/chains/prioritized intents) + proof rows.
+#[derive(Debug, Clone, Default)]
+pub struct EngagementData {
+    /// (name, status) in store order.
+    pub engagements: Vec<(String, String)>,
+    pub selected: Option<String>,
+    pub synthesis: Option<EngagementSynthesis>,
+    pub proof: Vec<ProofView>,
+}
+
 /// Findings + Wave D knowledge bundle (prioritization/coverage).
 #[derive(Debug, Clone, Default)]
 pub struct FindingsBundle {
     pub findings: Vec<FindingRow>,
     pub prioritized: Vec<PrioritizedFinding>,
     pub coverage: CoverageReport,
+    /// Wave F proof rows by finding id (proof viewer).
+    pub proof: BTreeMap<String, Vec<ProofView>>,
 }
 
 #[derive(Debug, Clone)]
@@ -118,6 +145,8 @@ pub struct Snapshot {
     pub tools: Option<Vec<ToolRow>>,
     pub prioritized: Vec<PrioritizedFinding>,
     pub coverage: CoverageReport,
+    pub proof: BTreeMap<String, Vec<ProofView>>,
+    pub engagement: EngagementData,
     pub auth_profiles: Vec<AuthRow>,
     pub scope: Option<ScopeData>,
     pub report: ReportPreview,
@@ -129,6 +158,7 @@ pub enum DataPatch {
     Dashboard(DashboardData),
     Sessions(Vec<SessionRow>),
     Findings(FindingsBundle),
+    Engagement(Box<EngagementData>),
     Auth(Vec<AuthRow>),
     Tools(Vec<ToolRow>),
     Report(ReportPreview),
@@ -149,6 +179,38 @@ pub struct Loader {
     pub scope: Option<NetworkScope>,
     pub scope_source: Option<String>,
     pub mode: String,
+}
+
+fn proof_views<'a>(
+    store: &Store,
+    finding_ids: impl Iterator<Item = &'a str>,
+) -> BTreeMap<String, Vec<ProofView>> {
+    let mut out: BTreeMap<String, Vec<ProofView>> = BTreeMap::new();
+    for finding_id in finding_ids {
+        let retest = store
+            .list_retests(finding_id)
+            .unwrap_or_default()
+            .last()
+            .map(|r| r.verdict.clone());
+        let rows: Vec<ProofView> = store
+            .list_proof(finding_id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| ProofView {
+                finding_id: finding_id.to_string(),
+                proof_id: p.id,
+                source: p.source,
+                capture_id: p.capture_id,
+                verbatim_quote: p.verbatim_quote,
+                captured_at: p.captured_at,
+                retest_verdict: retest.clone(),
+            })
+            .collect();
+        if !rows.is_empty() {
+            out.insert(finding_id.to_string(), rows);
+        }
+    }
+    out
 }
 
 impl Loader {
@@ -337,10 +399,15 @@ impl Loader {
             None => Vec::new(),
         };
         let (inputs, memory_texts) = self.coverage_inputs(store.as_ref());
+        let proof = match &store {
+            Some(store) => proof_views(store, findings.iter().map(|f| f.id.as_str())),
+            None => BTreeMap::new(),
+        };
         Ok(FindingsBundle {
             prioritized: rustysec_report::knowledge::prioritize(&findings, &memory_texts, 10),
             coverage: rustysec_report::knowledge::coverage(&findings, &inputs),
             findings,
+            proof,
         })
     }
 
@@ -488,6 +555,53 @@ impl Loader {
         })
     }
 
+    /// Wave F engagement view: list + synthesis + proof rows for
+    /// the selected (or first active) engagement. Offline, zero
+    /// tokens; browsing never creates a database.
+    pub fn load_engagement(&self, selected: Option<&str>) -> Result<EngagementData, String> {
+        let Some(store) = self.open_store()? else {
+            return Ok(EngagementData::default());
+        };
+        let rows = store.list_engagements(true).map_err(|e| e.to_string())?;
+        let engagements: Vec<(String, String)> = rows
+            .iter()
+            .map(|e| (e.name.clone(), e.status.clone()))
+            .collect();
+        let chosen = selected
+            .filter(|name| rows.iter().any(|e| &e.name == name))
+            .map(|name| name.to_string())
+            .or_else(|| {
+                rows.iter()
+                    .find(|e| e.status == "active")
+                    .or_else(|| rows.first())
+                    .map(|e| e.name.clone())
+            });
+        let (synthesis, proof) = match &chosen {
+            Some(name) => {
+                let syn = rustysec_report::synthesis::from_store(&store, name)
+                    .map_err(|e| e.to_string())?;
+                let finding_ids: Vec<String> = store
+                    .list_engagement_findings(&syn.engagement_id, None, 200)
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .map(|f| f.id)
+                    .collect();
+                let proof = proof_views(&store, finding_ids.iter().map(|id| id.as_str()))
+                    .into_values()
+                    .flatten()
+                    .collect();
+                (Some(syn), proof)
+            }
+            None => (None, Vec::new()),
+        };
+        Ok(EngagementData {
+            engagements,
+            selected: chosen,
+            synthesis,
+            proof,
+        })
+    }
+
     /// Initial snapshot for the first frame. Tools stay unloaded
     /// (lazy) so version probes never delay startup.
     pub fn load_initial(&self, report_type: &str, report_format: &str) -> Snapshot {
@@ -498,6 +612,8 @@ impl Loader {
             findings: bundle.findings,
             prioritized: bundle.prioritized,
             coverage: bundle.coverage,
+            proof: bundle.proof,
+            engagement: self.load_engagement(None).unwrap_or_default(),
             auth_profiles: self.load_auth_profiles(),
             tools: None,
             scope: self.scope_data(),

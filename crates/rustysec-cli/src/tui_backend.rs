@@ -375,6 +375,31 @@ impl CliBackend {
                     session_id: None,
                 })
             }
+            ActionRequest::IntentApprove { id } => {
+                let (_l, store) = phase6_cli::open_store(cli).map_err(err)?;
+                let row = store
+                    .approve_intent(&id)
+                    .map_err(|e| err(phase6_cli::storage_err(e)))?;
+                Ok(ActionOutcome {
+                    notice: format!(
+                        "intent {} approved (queue state only; intrusive tool calls still approve-each at the gate)",
+                        row.id
+                    ),
+                    refresh: Some(Screen::Engagement),
+                    session_id: None,
+                })
+            }
+            ActionRequest::IntentSkip { id } => {
+                let (_l, store) = phase6_cli::open_store(cli).map_err(err)?;
+                let row = store
+                    .skip_intent(&id)
+                    .map_err(|e| err(phase6_cli::storage_err(e)))?;
+                Ok(ActionOutcome {
+                    notice: format!("intent {} skipped", row.id),
+                    refresh: Some(Screen::Engagement),
+                    session_id: None,
+                })
+            }
             ActionRequest::ReportExport {
                 report_type,
                 format,

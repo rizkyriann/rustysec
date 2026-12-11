@@ -33,6 +33,7 @@ cargo build --release --no-default-features    # TUI-free minimal build
 | 8 | Auth | `auth list/show/forget` | Profiles label/kind/expiry/hosts only (values never rendered); `D` forget (destructive confirm); add via CLI `auth add` (material never typed into the TUI) |
 | 6 | Scope | scope matcher via `scan` validation | Read-only viewer + test-target input using the gate's matcher; editing stays in your editor |
 | 7 | Report | `report` | Deterministic preview via rustysec-report; `t` type, `f` format, `x` export (Phase 8 path: atomic 0600, audit event, redaction gate blocks) |
+| 9 | Engage | `graph chains\|prioritize`, `intent approve\|skip`, `proof list` | Wave F: coverage matrix summary, budget gauge, proof/chain counts, prioritized intent queue with transparent scores; `Enter` proof viewer (chains per-link proof state + bound proof quotes/retests), `A` approve / `S` skip intent (confirm modal; intrusive still approve-each), `[`/`]` switch engagement |
 
 Data loads on entry and on `r` refresh only. There is no polling
 timer; an idle TUI consumes ~0 CPU and stays quiet over SSH.
@@ -83,7 +84,7 @@ mouse can never confirm).
 
 | Key | Action |
 |-----|--------|
-| `1`–`8`, `Tab`/`Shift-Tab` | Switch screen (8 = Auth) |
+| `1`–`9`, `Tab`/`Shift-Tab` | Switch screen (8 = Auth, 9 = Engage) |
 | `j`/`k`, arrows | Move / scroll |
 | `d`/`u`, `PgUp`/`PgDn` | Page down/up |
 | `g`/`G`, `Home`/`End` | Top/bottom |
@@ -95,6 +96,7 @@ mouse can never confirm).
 | `R` / `e` / `A` / `D` / `x` | Sessions: resume / rename / archive / delete / export |
 | `s` / `v` / `x` | Findings: status / validate (confirm) / export · Agent (nav): scan form / — / — |
 | `D` | Auth: forget profile (confirm) |
+| `A` / `S` / `[` `]` | Engage: approve intent / skip intent (confirm) / switch engagement; `Enter` proof viewer |
 | `a` | Agent (nav): guided audit form |
 | `?` | Help overlay |
 | `q` | Quit (idle, navigation mode) |

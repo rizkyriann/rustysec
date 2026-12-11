@@ -7,6 +7,7 @@
 use crate::cvss;
 use crate::knowledge::{CoverageInputs, CoverageReport, KnowledgeMapping, PrioritizedFinding};
 use crate::remediation::remediation_for;
+use crate::synthesis::EngagementSynthesis;
 use rustysec_core::redact::redact;
 use rustysec_storage::{FindingRow, SessionRow, TaskRow, UsageRow};
 use serde::{Deserialize, Serialize};
@@ -241,6 +242,11 @@ pub struct Report {
     /// Wave D knowledge freshness/provenance notes.
     #[serde(default)]
     pub knowledge_notes: Vec<String>,
+    /// Wave F engagement synthesis (coverage ledger summary, proof
+    /// summary, chains, prioritized intents) when the report is
+    /// bound to an engagement (`report --engagement`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synthesis: Option<EngagementSynthesis>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -362,6 +368,8 @@ pub struct ReportData {
     pub memory_texts: Vec<String>,
     /// Wave C proof rows by finding id (CLI-gathered).
     pub proof_by_finding: BTreeMap<String, Vec<ProofMeta>>,
+    /// Wave F engagement synthesis (CLI-gathered, deterministic).
+    pub synthesis: Option<EngagementSynthesis>,
 }
 
 pub fn severity_rank(sev: &str) -> u8 {
@@ -960,6 +968,19 @@ pub fn assemble(data: ReportData, opts: &ReportOptions) -> Report {
         prioritization,
         coverage,
         knowledge_notes,
+        synthesis: data.synthesis.as_ref().map(|synthesis| {
+            let mut synthesis = synthesis.clone();
+            if opts.report_type == ReportType::BugBounty {
+                // Bug-bounty submissions carry validated chains and
+                // proof counts only; coverage matrix and intent
+                // queue are internal engagement data.
+                synthesis.chains.retain(|c| c.status == "validated");
+                synthesis.chains_unverified = 0;
+                synthesis.prioritized_intents.clear();
+                synthesis.coverage = Default::default();
+            }
+            synthesis
+        }),
     };
     report.report_id = report_id(&report);
     report

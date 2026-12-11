@@ -729,3 +729,123 @@ fn loader_without_db_is_empty_not_created() {
     assert!(snapshot.sessions.is_empty());
     assert!(!db_path.exists(), "browsing must not create a database");
 }
+
+#[test]
+fn engagement_screen_proof_viewer_and_intent_confirm() {
+    use rustysec_report::synthesis::{
+        ChainHypothesis, ChainLink, CoverageSummary, EngagementSynthesis, ProofSummary,
+        ScoreComponents, ScoredIntent,
+    };
+    use rustysec_tui::app::ActionRequest;
+    use rustysec_tui::data::{EngagementData, ProofView};
+    let mut app = fixture_app();
+    app.engagement = EngagementData {
+        engagements: vec![("example".into(), "active".into())],
+        selected: Some("example".into()),
+        synthesis: Some(EngagementSynthesis {
+            engagement_name: "example".into(),
+            assets_total: 3,
+            coverage: CoverageSummary {
+                applicable_cells: 100,
+                tested_cells: 95,
+                gap_cells: 5,
+                tested_percent: 95.0,
+                ..Default::default()
+            },
+            proof: ProofSummary {
+                findings_total: 2,
+                validated_findings: 1,
+                proof_bound_validated: 1,
+                proof_bound_percent: 100.0,
+                findings_with_proof: 1,
+                proof_rows: 1,
+                ..Default::default()
+            },
+            chains: vec![ChainHypothesis {
+                schema_version: "chain/v1".into(),
+                id: "chain_abc".into(),
+                rule: "ssrf-internal-service".into(),
+                title: "SSRF reaching internal service".into(),
+                status: "validated".into(),
+                source: "deterministic".into(),
+                severity_hint: "high".into(),
+                links: vec![ChainLink {
+                    role: "weakness".into(),
+                    label: "ssrf finding".into(),
+                    finding_id: Some("find_1".into()),
+                    asset_id: None,
+                    asset: "https://app.example.com/fetch?url".into(),
+                    vuln_class: Some("ssrf".into()),
+                    proof_ids: vec!["proof_1".into()],
+                    proof_state: "proof-bound".into(),
+                }],
+                missing_proof: vec![],
+                rationale: "fixture".into(),
+            }],
+            chains_validated: 1,
+            prioritized_intents: vec![ScoredIntent {
+                intent_id: "intent_1".into(),
+                kind: "validate".into(),
+                status: "proposed".into(),
+                asset: Some("https://app.example.com/admin".into()),
+                asset_kind: Some("endpoint".into()),
+                vuln_class: Some("idor".into()),
+                risk_class: "intrusive".into(),
+                base_priority: 48,
+                score: 80,
+                components: ScoreComponents {
+                    asset_value: 25,
+                    coverage_gap: 25,
+                    signal_strength: 25,
+                    cost_efficiency: 5,
+                },
+                estimated_cost_tokens: 850,
+                reasons: vec!["asset_value=25 (endpoint asset, sensitive path)".into()],
+            }],
+            open_intents: 1,
+            awaiting_approval: 1,
+            budget_tokens: Some(100_000),
+            usage_tokens: 1_200,
+            ..Default::default()
+        }),
+        proof: vec![ProofView {
+            finding_id: "find_1".into(),
+            proof_id: "proof_1".into(),
+            source: "proxy".into(),
+            capture_id: Some("cap_1".into()),
+            verbatim_quote: Some("internal service banner".into()),
+            captured_at: "2026-12-11T00:00:00Z".into(),
+            retest_verdict: Some("still-vulnerable".into()),
+        }],
+    };
+    // Screen 9 renders coverage/budget/intent queue.
+    ch(&mut app, '9');
+    assert_eq!(app.screen, Screen::Engagement);
+    let text = render_to_string(&app, 200, 60);
+    assert!(text.contains("coverage 95.0% tested"), "{text}");
+    assert!(text.contains("score=80"), "{text}");
+    assert!(text.contains("chains: 1 validated"), "{text}");
+    // Enter opens proof viewer with chain links + bound proof quote.
+    key(&mut app, KeyCode::Enter);
+    assert!(app.detail_open);
+    let text = render_to_string(&app, 200, 60);
+    assert!(text.contains("Proof viewer"), "{text}");
+    assert!(text.contains("internal service banner"), "{text}");
+    assert!(text.contains("proof-bound"), "{text}");
+    key(&mut app, KeyCode::Esc);
+    assert!(!app.detail_open);
+    // A opens confirm (arming + Enter never confirms); y after
+    // arming emits the intent-approve action.
+    ch_at(&mut app, 'A', 20_000);
+    assert!(app.confirm.is_some());
+    let effects = key_at(&mut app, KeyCode::Enter, 21_000);
+    assert!(effects.is_empty(), "Enter never confirms: {effects:?}");
+    assert!(app.confirm.is_some());
+    let effects = ch_at(&mut app, 'y', 21_000);
+    assert_eq!(
+        effects,
+        vec![Effect::Action(ActionRequest::IntentApprove {
+            id: "intent_1".into()
+        })]
+    );
+}

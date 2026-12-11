@@ -7,7 +7,8 @@
 
 use crate::bridge::{AgentUiEvent, SubmitRequest};
 use crate::data::{
-    AuthRow, DashboardData, DataPatch, ReportPreview, ScopeData, SessionDetail, Snapshot, ToolRow,
+    AuthRow, DashboardData, DataPatch, EngagementData, ProofView, ReportPreview, ScopeData,
+    SessionDetail, Snapshot, ToolRow,
 };
 use crate::keys::{Action, Keymap, approval};
 use crate::sanitize::{sanitize_delta, sanitize_line, sanitize_text};
@@ -16,6 +17,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent
 use rustysec_report::knowledge::{CoverageReport, PrioritizedFinding};
 use rustysec_storage::{FindingRow, SessionRow};
 use rustysec_tools::policy::{ApprovalDecision, ApprovalRequest};
+use std::collections::BTreeMap;
 use std::collections::VecDeque;
 
 /// Approval arming delay (D9-6): decision keys arriving sooner are
@@ -32,10 +34,11 @@ pub enum Screen {
     Scope,
     Report,
     Auth,
+    Engagement,
 }
 
 impl Screen {
-    pub const ALL: [Screen; 8] = [
+    pub const ALL: [Screen; 9] = [
         Screen::Dashboard,
         Screen::Agent,
         Screen::Sessions,
@@ -44,6 +47,7 @@ impl Screen {
         Screen::Scope,
         Screen::Report,
         Screen::Auth,
+        Screen::Engagement,
     ];
     pub fn label(&self) -> &'static str {
         match self {
@@ -55,6 +59,7 @@ impl Screen {
             Screen::Auth => "Auth",
             Screen::Scope => "Scope",
             Screen::Report => "Report",
+            Screen::Engagement => "Engage",
         }
     }
     pub fn index(&self) -> usize {
@@ -185,6 +190,15 @@ pub enum ActionRequest {
     AuthForget {
         label: String,
     },
+    /// Wave F: approve a proposed intent (queue state only;
+    /// intrusive tool calls still approve-each at the gate).
+    IntentApprove {
+        id: String,
+    },
+    /// Wave F: skip an open intent.
+    IntentSkip {
+        id: String,
+    },
 }
 
 /// Destructive-action confirm (§7.4): same discipline as the
@@ -281,6 +295,8 @@ pub enum Effect {
     Submit(SubmitRequest),
     /// Cancel the running task (first Esc/Ctrl-C, D9-16).
     CancelTask,
+    /// Wave F: load another engagement's synthesis view.
+    LoadEngagement(Option<String>),
     /// Operator action for the backend (session/finding/report).
     Action(ActionRequest),
     /// Operator decision for the bridge to return to the gate.
@@ -317,15 +333,17 @@ pub struct App {
     pub tools: Option<Vec<ToolRow>>,
     pub prioritized: Vec<PrioritizedFinding>,
     pub coverage: CoverageReport,
+    pub proof: BTreeMap<String, Vec<ProofView>>,
+    pub engagement: EngagementData,
     pub auth_profiles: Vec<AuthRow>,
     pub scope: Option<ScopeData>,
     pub report: ReportPreview,
     pub session_detail: Option<SessionDetail>,
 
     /// Selected row per screen (index into the filtered list).
-    pub selected: [usize; 8],
+    pub selected: [usize; 9],
     /// Scroll offset (lines) per screen for text screens.
-    pub scroll: [usize; 8],
+    pub scroll: [usize; 9],
     pub detail_open: bool,
     pub filter: String,
 
@@ -386,13 +404,15 @@ impl App {
             findings: snapshot.findings,
             prioritized: snapshot.prioritized,
             coverage: snapshot.coverage,
+            proof: snapshot.proof,
+            engagement: snapshot.engagement,
             auth_profiles: snapshot.auth_profiles,
             tools: snapshot.tools,
             scope: snapshot.scope,
             report: snapshot.report,
             session_detail: None,
-            selected: [0; 8],
-            scroll: [0; 8],
+            selected: [0; 9],
+            scroll: [0; 9],
             detail_open: false,
             filter: String::new(),
             input_mode: InputMode::Normal,
@@ -502,6 +522,12 @@ impl App {
             Screen::Findings => self.filtered_findings().len(),
             Screen::Tools => self.filtered_tools().len(),
             Screen::Auth => self.auth_profiles.len(),
+            Screen::Engagement => self
+                .engagement
+                .synthesis
+                .as_ref()
+                .map(|s| s.prioritized_intents.len())
+                .unwrap_or(0),
             _ => 0,
         }
     }
@@ -518,6 +544,13 @@ impl App {
         self.filtered_sessions()
             .get(self.selected[Screen::Sessions.index()])
             .map(|&i| &self.sessions[i])
+    }
+
+    pub fn selected_intent(&self) -> Option<&rustysec_report::synthesis::ScoredIntent> {
+        self.engagement.synthesis.as_ref().and_then(|syn| {
+            syn.prioritized_intents
+                .get(self.selected[Screen::Engagement.index()])
+        })
     }
 
     pub fn selected_finding(&self) -> Option<&FindingRow> {
@@ -810,6 +843,12 @@ impl App {
                 self.findings = bundle.findings;
                 self.prioritized = bundle.prioritized;
                 self.coverage = bundle.coverage;
+                self.proof = bundle.proof;
+            }
+            DataPatch::Engagement(data) => {
+                self.engagement = *data;
+                self.selected[Screen::Engagement.index()] = 0;
+                self.scroll[Screen::Engagement.index()] = 0;
             }
             DataPatch::Auth(rows) => self.auth_profiles = rows,
             DataPatch::Tools(t) => self.tools = Some(t),
@@ -924,7 +963,7 @@ impl App {
     fn move_selection(&mut self, delta: isize) -> Vec<Effect> {
         let idx = self.screen.index();
         match self.screen {
-            Screen::Sessions | Screen::Findings | Screen::Tools => {
+            Screen::Sessions | Screen::Findings | Screen::Tools | Screen::Engagement => {
                 let len = self.list_len(self.screen);
                 if len > 0 {
                     let cur = self.selected[idx] as isize;
@@ -1289,7 +1328,7 @@ impl App {
                     }
                     Vec::new()
                 }
-                Screen::Findings | Screen::Tools => {
+                Screen::Findings | Screen::Tools | Screen::Engagement => {
                     self.detail_open = !self.detail_open;
                     Vec::new()
                 }
@@ -1308,7 +1347,7 @@ impl App {
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
-                if ('1'..='8').contains(&c) {
+                if ('1'..='9').contains(&c) {
                     let idx = c as usize - '1' as usize;
                     return self.switch_screen(Screen::from_index(idx));
                 }
@@ -1566,6 +1605,58 @@ impl App {
                             auth_input: String::new(),
                             auth_focus: false,
                         });
+                    }
+                    (Screen::Engagement, 'A') => {
+                        if let Some(item) = self.selected_intent() {
+                            let (id, kind, risk) = (
+                                item.intent_id.clone(),
+                                item.kind.clone(),
+                                item.risk_class.clone(),
+                            );
+                            return self.open_confirm(
+                                "Approve intent".to_string(),
+                                format!(
+                                    "Approve intent {id} ({kind}, {risk})? This is queue state only: execution still passes scope/approval/rate/budget gates and intrusive tool calls remain approve-each. y confirm · n/Esc keep"
+                                ),
+                                ActionRequest::IntentApprove { id },
+                                self.last_now_ms,
+                            );
+                        }
+                    }
+                    (Screen::Engagement, 'S') => {
+                        if let Some(item) = self.selected_intent() {
+                            let id = item.intent_id.clone();
+                            return self.open_confirm(
+                                "Skip intent".to_string(),
+                                format!(
+                                    "Skip intent {id}? It will not execute. y confirm · n/Esc keep"
+                                ),
+                                ActionRequest::IntentSkip { id },
+                                self.last_now_ms,
+                            );
+                        }
+                    }
+                    (Screen::Engagement, '[') | (Screen::Engagement, ']') => {
+                        let names: Vec<String> = self
+                            .engagement
+                            .engagements
+                            .iter()
+                            .map(|(name, _)| name.clone())
+                            .collect();
+                        if names.len() > 1 {
+                            let cur = self
+                                .engagement
+                                .selected
+                                .as_ref()
+                                .and_then(|sel| names.iter().position(|n| n == sel))
+                                .unwrap_or(0);
+                            let next = if c == ']' {
+                                (cur + 1) % names.len()
+                            } else {
+                                (cur + names.len() - 1) % names.len()
+                            };
+                            return vec![Effect::LoadEngagement(Some(names[next].clone()))];
+                        }
                     }
                     _ => {}
                 }

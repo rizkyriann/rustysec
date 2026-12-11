@@ -567,6 +567,7 @@ pub fn render_markdown(report: &Report) -> String {
             out.push_str(&format!("- Knowledge: {}\n", escape_md(note)));
         }
     }
+    md_synthesis(&mut out, report);
     out.push_str("\n## Limitations\n\n");
     if report.limitations.is_empty() {
         out.push_str("- None recorded.\n");
@@ -624,6 +625,227 @@ pub fn render_markdown(report: &Report) -> String {
         ));
     }
     out
+}
+
+/// Wave F engagement synthesis section (plan §9): coverage ledger
+/// summary, proof/retest summary, chains with proof-per-link state,
+/// prioritized intents with disclosed score components. Bug-bounty
+/// reports arrive here pre-filtered to validated chains (model).
+fn md_synthesis(out: &mut String, report: &Report) {
+    let Some(syn) = &report.synthesis else { return };
+    out.push_str(&format!(
+        "\n## Engagement synthesis — {} (deterministic, Wave F)\n\n",
+        escape_md(&syn.engagement_name)
+    ));
+    out.push_str(&format!(
+        "Assets: {} ({}) · Open intents: {} ({} awaiting approval) · Usage: {} tokens{}\n\n",
+        syn.assets_total,
+        syn.assets_by_kind
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        syn.open_intents,
+        syn.awaiting_approval,
+        syn.usage_tokens,
+        syn.budget_tokens
+            .map(|b| format!(" of {b} budget"))
+            .unwrap_or_default()
+    ));
+    if report.report_type != ReportType::BugBounty {
+        out.push_str(&format!(
+            "### Coverage ledger\n\nTested {} of {} applicable cells ({:.1}%); {} gap cell(s). {}\n\n",
+            syn.coverage.tested_cells,
+            syn.coverage.applicable_cells,
+            syn.coverage.tested_percent,
+            syn.coverage.gap_cells,
+            escape_md(&syn.coverage.note)
+        ));
+        for (class, (tested, applicable)) in &syn.coverage.by_class {
+            out.push_str(&format!("- {class}: {tested}/{applicable} tested\n"));
+        }
+        if !syn.coverage.by_state.is_empty() {
+            out.push_str(&format!(
+                "- Cell states: {}\n",
+                syn.coverage
+                    .by_state
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+    out.push_str(&format!(
+        "\n### Proof and retest\n\nValidated findings: {} ({} proof-bound, {:.1}%); findings with proof: {}/{}; proof rows: {}. Retests (latest per finding): {}\n",
+        syn.proof.validated_findings,
+        syn.proof.proof_bound_validated,
+        syn.proof.proof_bound_percent,
+        syn.proof.findings_with_proof,
+        syn.proof.findings_total,
+        syn.proof.proof_rows,
+        if syn.proof.retests_by_verdict.is_empty() {
+            "none".to_string()
+        } else {
+            syn.proof
+                .retests_by_verdict
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    ));
+    out.push_str(&format!(
+        "\n### Attack chains ({} validated, {} unverified)\n\nA chain is validated only with proof per finding link (DH-18); asset links are graph observations.\n\n",
+        syn.chains_validated, syn.chains_unverified
+    ));
+    if syn.chains.is_empty() {
+        out.push_str("No correlation chains derived from the current graph/findings.\n");
+    }
+    for chain in &syn.chains {
+        out.push_str(&format!(
+            "- [{}] `{}` {} (rule {}, source {}, severity hint {})\n",
+            chain.status.to_ascii_uppercase(),
+            chain.id,
+            escape_md(&chain.title),
+            chain.rule,
+            chain.source,
+            chain.severity_hint
+        ));
+        for link in &chain.links {
+            out.push_str(&format!(
+                "  - {}: {} — {} [{}]{} proof: {}{}\n",
+                escape_md(&link.role),
+                escape_md(&link.label),
+                escape_md(&link.asset),
+                link.proof_state,
+                link.finding_id
+                    .as_ref()
+                    .map(|id| format!(" finding `{id}`"))
+                    .unwrap_or_default(),
+                if link.proof_ids.is_empty() {
+                    "none".to_string()
+                } else {
+                    link.proof_ids.join(", ")
+                },
+                link.vuln_class
+                    .as_ref()
+                    .map(|c| format!(" class={c}"))
+                    .unwrap_or_default()
+            ));
+        }
+        for missing in &chain.missing_proof {
+            out.push_str(&format!("  - Missing proof: {}\n", escape_md(missing)));
+        }
+    }
+    if report.report_type != ReportType::BugBounty && !syn.prioritized_intents.is_empty() {
+        out.push_str("\n### Prioritized intents (transparent scoring)\n\nscore = asset_value + coverage_gap + signal_strength + cost_efficiency (disclosed tables, not model-ranked).\n\n");
+        for item in syn.prioritized_intents.iter().take(20) {
+            out.push_str(&format!(
+                "- score={} `{}` {} class={} risk={} asset={} components: asset={} gap={} signal={} cost={} (est. {} tokens)\n",
+                item.score,
+                item.intent_id,
+                item.kind,
+                item.vuln_class.as_deref().unwrap_or("-"),
+                item.risk_class,
+                escape_md(item.asset.as_deref().unwrap_or("-")),
+                item.components.asset_value,
+                item.components.coverage_gap,
+                item.components.signal_strength,
+                item.components.cost_efficiency,
+                item.estimated_cost_tokens
+            ));
+        }
+    }
+}
+
+fn html_synthesis(out: &mut String, report: &Report) {
+    let Some(syn) = &report.synthesis else { return };
+    out.push_str(&format!(
+        "<h2>Engagement synthesis — {} (deterministic, Wave F)</h2>",
+        escape_html(&syn.engagement_name)
+    ));
+    out.push_str(&format!(
+        "<p>Assets {} · Open intents {} ({} awaiting approval) · Usage {} tokens</p>",
+        syn.assets_total, syn.open_intents, syn.awaiting_approval, syn.usage_tokens
+    ));
+    if report.report_type != ReportType::BugBounty {
+        out.push_str(&format!(
+            "<h3>Coverage ledger</h3><p>Tested {} of {} applicable cells ({:.1}%); {} gap cell(s). {}</p><ul>",
+            syn.coverage.tested_cells,
+            syn.coverage.applicable_cells,
+            syn.coverage.tested_percent,
+            syn.coverage.gap_cells,
+            escape_html(&syn.coverage.note)
+        ));
+        for (class, (tested, applicable)) in &syn.coverage.by_class {
+            out.push_str(&format!(
+                "<li>{}: {tested}/{applicable} tested</li>",
+                escape_html(class)
+            ));
+        }
+        out.push_str("</ul>");
+    }
+    out.push_str(&format!(
+        "<h3>Proof and retest</h3><p>Validated {} ({} proof-bound, {:.1}%); findings with proof {}/{}; proof rows {}.</p>",
+        syn.proof.validated_findings,
+        syn.proof.proof_bound_validated,
+        syn.proof.proof_bound_percent,
+        syn.proof.findings_with_proof,
+        syn.proof.findings_total,
+        syn.proof.proof_rows
+    ));
+    out.push_str(&format!(
+        "<h3>Attack chains ({} validated, {} unverified)</h3><p>Validated requires proof per finding link (DH-18).</p><ul>",
+        syn.chains_validated, syn.chains_unverified
+    ));
+    for chain in &syn.chains {
+        out.push_str(&format!(
+            "<li>[{}] <code>{}</code> {} (rule {})<ul>",
+            escape_html(&chain.status.to_ascii_uppercase()),
+            escape_html(&chain.id),
+            escape_html(&chain.title),
+            escape_html(&chain.rule)
+        ));
+        for link in &chain.links {
+            out.push_str(&format!(
+                "<li>{}: {} — {} [{}] proof: {}</li>",
+                escape_html(&link.role),
+                escape_html(&link.label),
+                escape_html(&link.asset),
+                escape_html(&link.proof_state),
+                escape_html(&if link.proof_ids.is_empty() {
+                    "none".to_string()
+                } else {
+                    link.proof_ids.join(", ")
+                })
+            ));
+        }
+        for missing in &chain.missing_proof {
+            out.push_str(&format!("<li>Missing proof: {}</li>", escape_html(missing)));
+        }
+        out.push_str("</ul></li>");
+    }
+    out.push_str("</ul>");
+    if report.report_type != ReportType::BugBounty && !syn.prioritized_intents.is_empty() {
+        out.push_str("<h3>Prioritized intents (transparent scoring)</h3><ul>");
+        for item in syn.prioritized_intents.iter().take(20) {
+            out.push_str(&format!(
+                "<li>score={} <code>{}</code> {} class={} risk={} asset={} (asset={} gap={} signal={} cost={})</li>",
+                item.score,
+                escape_html(&item.intent_id),
+                escape_html(&item.kind),
+                escape_html(item.vuln_class.as_deref().unwrap_or("-")),
+                escape_html(&item.risk_class),
+                escape_html(item.asset.as_deref().unwrap_or("-")),
+                item.components.asset_value,
+                item.components.coverage_gap,
+                item.components.signal_strength,
+                item.components.cost_efficiency
+            ));
+        }
+        out.push_str("</ul>");
+    }
 }
 
 // ------------------------------------------------------------ html
@@ -719,6 +941,7 @@ pub fn render_html(report: &Report) -> String {
         }
         out.push_str("</ul>");
     }
+    html_synthesis(&mut out, report);
     out.push_str("<h2>Limitations</h2><ul>");
     for l in &report.limitations {
         out.push_str(&format!("<li>{}</li>", escape_html(l)));
