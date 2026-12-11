@@ -1390,7 +1390,7 @@ fn deep_hunting_scenario() -> DeepHuntingScenario {
     // fixture state, disclosed; lab target is >=90% tested).
     let applicable: u64 = assets
         .iter()
-        .map(|a| rustysec_core::coverage::applicable_vuln_classes(&a.kind).len() as u64 * 2)
+        .map(|a| rustysec_core::coverage::applicable_cells(&a.kind, &a.canonical).len() as u64)
         .sum();
     let gap_count = (applicable / 20).max(1);
     let gaps: Vec<CoverageGap> = (0..gap_count)

@@ -1389,35 +1389,65 @@ impl Store {
                 "tested-clean" | "finding" | "validated" | "false-positive" | "not-applicable"
             ) {
                 tested.insert(key);
-                if cell.auth_state.starts_with("authenticated:") {
+                if cell.auth_state.starts_with("authenticated") {
                     tested.insert((
                         cell.asset_id.clone(),
                         cell.vuln_class.clone(),
                         "authenticated".to_string(),
                     ));
+                    // Single-auth-state classes count once in the
+                    // denominator; authenticated evidence satisfies
+                    // that one cell.
+                    if rustysec_core::coverage::applicable_auth_states(&cell.vuln_class).len() == 1
+                    {
+                        tested.insert((
+                            cell.asset_id.clone(),
+                            cell.vuln_class.clone(),
+                            "unauthenticated".to_string(),
+                        ));
+                    }
                 }
             }
         }
         let mut gaps = Vec::new();
         for asset in &assets {
-            for class in rustysec_core::coverage::applicable_vuln_classes(&asset.kind) {
-                for auth in auth_states {
-                    let key = (asset.id.clone(), class.to_string(), auth.clone());
-                    if !tested.contains(&key) {
-                        gaps.push(CoverageGap {
-                            asset_id: asset.id.clone(),
-                            asset_kind: asset.kind.clone(),
-                            asset: asset.canonical.clone(),
-                            vuln_class: class.to_string(),
-                            auth_state: auth.clone(),
-                            state: states
-                                .get(&key)
-                                .cloned()
-                                .unwrap_or_else(|| "untested".into()),
-                        });
-                        if gaps.len() as u64 >= limit {
-                            return Ok(gaps);
-                        }
+            // Relevance-filtered cells (static assets carry none).
+            // Each denominator cell maps to at most one requested
+            // auth-state: exact match preferred, otherwise an
+            // authenticated request maps onto the cell (profile
+            // labels included), so planner calls with a single
+            // profile auth-state still see their gaps exactly once.
+            for (class, cell_auth) in
+                rustysec_core::coverage::applicable_cells(&asset.kind, &asset.canonical)
+            {
+                let chosen = auth_states
+                    .iter()
+                    .find(|a| a.as_str() == cell_auth)
+                    .or_else(|| {
+                        auth_states.iter().find(|a| {
+                            (cell_auth == "authenticated" && a.starts_with("authenticated:"))
+                                || (cell_auth == "unauthenticated"
+                                    && rustysec_core::coverage::applicable_auth_states(class).len()
+                                        == 1
+                                    && a.starts_with("authenticated"))
+                        })
+                    });
+                let Some(auth) = chosen else { continue };
+                let key = (asset.id.clone(), class.to_string(), cell_auth.to_string());
+                if !tested.contains(&key) {
+                    gaps.push(CoverageGap {
+                        asset_id: asset.id.clone(),
+                        asset_kind: asset.kind.clone(),
+                        asset: asset.canonical.clone(),
+                        vuln_class: class.to_string(),
+                        auth_state: auth.clone(),
+                        state: states
+                            .get(&key)
+                            .cloned()
+                            .unwrap_or_else(|| "untested".into()),
+                    });
+                    if gaps.len() as u64 >= limit {
+                        return Ok(gaps);
                     }
                 }
             }
@@ -2060,7 +2090,9 @@ mod tests {
         assert_eq!(coverage.len(), 1);
         assert_eq!(coverage[0].state, "finding");
         assert_eq!(coverage[0].auth_state, "unauthenticated");
-        // Authenticated cell is a distinct gap dimension.
+        // XSS is a single-auth-state class in the relevance
+        // denominator: one cell, satisfied by the finding above.
+        // IDOR keeps both auth dimensions.
         let gaps = store
             .coverage_gaps(
                 &eng.id,
@@ -2069,10 +2101,16 @@ mod tests {
             )
             .unwrap();
         assert!(
-            gaps.iter().any(|g| g.vuln_class == "xss"
+            !gaps
+                .iter()
+                .any(|g| g.vuln_class == "xss" && g.asset.ends_with("#id")),
+            "single-state xss cell already satisfied: {gaps:?}"
+        );
+        assert!(
+            gaps.iter().any(|g| g.vuln_class == "idor"
                 && g.auth_state == "authenticated"
                 && g.asset.ends_with("#id")),
-            "authenticated xss gap expected: {gaps:?}"
+            "authenticated idor gap expected: {gaps:?}"
         );
         assert!(
             !gaps.iter().any(|g| g.vuln_class == "xss"

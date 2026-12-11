@@ -736,14 +736,19 @@ pub fn coverage_summary(
     for cell in cells {
         *by_state.entry(cell.state.clone()).or_default() += 1;
     }
-    // Applicable = asset × applicable class × {unauth, auth}, the
-    // same derivation coverage_gaps uses; tested = applicable − gaps.
+    // Applicable = relevance-filtered (class, auth-state) cells,
+    // the same derivation coverage_gaps uses (static assets carry
+    // no cells; auth dimension only where it changes the test).
+    // Gaps passed in must come from coverage_gaps with both auth
+    // states; tested = applicable − gaps.
     let mut by_class: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     let mut applicable = 0u64;
     for asset in assets {
-        for class in rustysec_core::coverage::applicable_vuln_classes(&asset.kind) {
-            applicable += 2;
-            by_class.entry((*class).to_string()).or_default().1 += 2;
+        for (class, _auth) in
+            rustysec_core::coverage::applicable_cells(&asset.kind, &asset.canonical)
+        {
+            applicable += 1;
+            by_class.entry(class.to_string()).or_default().1 += 1;
         }
     }
     let gap_cells = gaps.len() as u64;
@@ -766,7 +771,7 @@ pub fn coverage_summary(
         },
         by_state,
         by_class,
-        note: "tested-clean means tested with evidence, not secure; applicable = asset x class x {unauthenticated, authenticated}".into(),
+        note: "tested-clean means tested with evidence, not secure; applicable = relevance-filtered asset x class x auth-state cells (static assets excluded)".into(),
     }
 }
 

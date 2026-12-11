@@ -394,6 +394,16 @@ fn parameterized(asset: &AssetRow) -> bool {
     (asset.kind == "endpoint" && asset.canonical.contains('?')) || asset.kind == "parameter"
 }
 
+/// Static content has no testable surface: planner never proposes
+/// crawl/params/probes for it (live-found DVWA waste).
+fn static_asset(asset: &AssetRow) -> bool {
+    asset.kind == "endpoint" && rustysec_core::coverage::is_static_asset(&asset.canonical)
+}
+
+fn class_relevant(asset: &AssetRow, class: &str) -> bool {
+    rustysec_core::coverage::class_applicable(&asset.kind, &asset.canonical, class)
+}
+
 /// Wave F transparent prioritization (plan §9): recompute every
 /// proposal's priority from disclosed components (asset value,
 /// coverage gap, signal strength, cost efficiency). The planner's
@@ -503,7 +513,11 @@ pub fn plan_deterministic(input: &PlannerInput, limit: usize) -> Vec<PlannedInte
                     finding.id
                 ),
             });
-        } else if tool("nuclei_scan") && asset.kind != "technology" && asset.kind != "package" {
+        } else if tool("nuclei_scan")
+            && asset.kind != "technology"
+            && asset.kind != "package"
+            && !static_asset(asset)
+        {
             out.push(PlannedIntent {
                 proposal: proposal(
                     input,
@@ -618,6 +632,9 @@ pub fn plan_deterministic(input: &PlannerInput, limit: usize) -> Vec<PlannedInte
                 ),
                 reason: "service not yet fingerprinted".into(),
             }),
+            "endpoint" if static_asset(asset) => {
+                // Static file: no crawl, no param discovery.
+            }
             "endpoint" => {
                 let is_js = asset
                     .canonical
@@ -748,11 +765,15 @@ pub fn plan_deterministic(input: &PlannerInput, limit: usize) -> Vec<PlannedInte
             // approve-each intents; parameterized surface required
             // for ssrf/ssti/sqli, endpoint for the rest, second
             // auth profile required for idor.
-            let surface_ok = match class {
-                "ssrf" | "ssti" | "sqli" => parameterized(asset),
-                "idor" => asset.kind == "endpoint" && input.has_second_auth,
-                _ => asset.kind == "endpoint",
-            };
+            let surface_ok = class_relevant(asset, class)
+                && match class {
+                    "ssrf" | "ssti" | "sqli" => parameterized(asset),
+                    "idor" => asset.kind == "endpoint" && input.has_second_auth,
+                    // Smuggling is a service property; race/cache
+                    // need a dynamic endpoint (relevance-checked).
+                    "smuggling" => matches!(asset.kind.as_str(), "service" | "endpoint"),
+                    _ => asset.kind == "endpoint",
+                };
             if surface_ok && tool(probe) {
                 out.push(PlannedIntent {
                     proposal: proposal(
@@ -778,6 +799,8 @@ pub fn plan_deterministic(input: &PlannerInput, limit: usize) -> Vec<PlannedInte
                 asset.kind.as_str(),
                 "service" | "endpoint" | "host" | "subdomain"
             )
+            && !static_asset(asset)
+            && class_relevant(asset, class)
         {
             out.push(PlannedIntent {
                 proposal: proposal(
@@ -798,6 +821,9 @@ pub fn plan_deterministic(input: &PlannerInput, limit: usize) -> Vec<PlannedInte
     // 4. Stale assets -> re-enumeration (freshness TTL).
     for asset in &input.assets {
         if input.now_epoch - epoch_seconds(&asset.last_seen) < STALE_ASSET_SECONDS {
+            continue;
+        }
+        if static_asset(asset) {
             continue;
         }
         let (kind, risk, tool_name) = match asset.kind.as_str() {
@@ -1155,11 +1181,12 @@ pub fn tool_for_intent(
                 ))
             }
         }
-        ("validate", "endpoint")
+        ("validate", "endpoint" | "service")
             if matches!(
                 intent.vuln_class.as_deref(),
                 Some("idor" | "race" | "cache" | "smuggling")
-            ) =>
+            ) && (asset.kind == "endpoint"
+                || intent.vuln_class.as_deref() == Some("smuggling")) =>
         {
             let class = intent.vuln_class.as_deref().unwrap_or("");
             let url = asset_url(asset).ok_or("no url")?;
@@ -3070,6 +3097,56 @@ mod tests {
     }
 
     #[test]
+    fn planner_never_proposes_probes_for_static_assets() {
+        let mut inp = input();
+        inp.assets.push(asset(
+            "a_css",
+            "endpoint",
+            "https://www.example.com/css/main.css",
+        ));
+        inp.assets.push(asset(
+            "a_readme",
+            "endpoint",
+            "https://www.example.com/README.md",
+        ));
+        for class in ["idor", "race", "cache", "xss", "sqli"] {
+            inp.gaps.push(CoverageGap {
+                asset_id: "a_css".into(),
+                asset_kind: "endpoint".into(),
+                asset: "https://www.example.com/css/main.css".into(),
+                vuln_class: class.into(),
+                auth_state: "unauthenticated".into(),
+                state: "untested".into(),
+            });
+        }
+        inp.has_second_auth = true;
+        for tool in [
+            "idor_probe",
+            "race_probe",
+            "cache_probe",
+            "param_discover",
+            "js_analyze",
+        ] {
+            inp.available_tools.insert(tool.into());
+        }
+        let planned = plan_deterministic(&inp, 100);
+        assert!(
+            planned
+                .iter()
+                .all(|p| { !matches!(p.proposal.asset_id.as_deref(), Some("a_css" | "a_readme")) }),
+            "static assets must get zero intents: {:?}",
+            planned
+                .iter()
+                .map(|p| (
+                    p.proposal.asset_id.clone(),
+                    p.proposal.kind.clone(),
+                    p.proposal.vuln_class.clone()
+                ))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn deterministic_planner_priority_and_no_fake_coverage() {
         let planned = plan_deterministic(&input(), 50);
         let kinds: Vec<(&str, Option<&str>, &str)> = planned
@@ -3285,11 +3362,57 @@ mod tests {
         ] {
             input.available_tools.insert(tool.to_string());
         }
-        for class in ["ssrf", "ssti", "sqli", "race", "cache", "smuggling"] {
+        // Relevance: injection/cache on the parameterized endpoint,
+        // race only on a state-changing surface, smuggling only at
+        // service level; the race gap on /item must not be planned.
+        input.assets.push(asset(
+            "a_login",
+            "endpoint",
+            "https://www.example.com/login.php",
+        ));
+        for (asset_id, kind, canonical, class) in [
+            (
+                "a_ep",
+                "endpoint",
+                "https://www.example.com/item?id",
+                "ssrf",
+            ),
+            (
+                "a_ep",
+                "endpoint",
+                "https://www.example.com/item?id",
+                "ssti",
+            ),
+            (
+                "a_ep",
+                "endpoint",
+                "https://www.example.com/item?id",
+                "sqli",
+            ),
+            (
+                "a_ep",
+                "endpoint",
+                "https://www.example.com/item?id",
+                "cache",
+            ),
+            (
+                "a_ep",
+                "endpoint",
+                "https://www.example.com/item?id",
+                "race",
+            ),
+            (
+                "a_login",
+                "endpoint",
+                "https://www.example.com/login.php",
+                "race",
+            ),
+            ("a_svc", "service", "www.example.com:443/https", "smuggling"),
+        ] {
             input.gaps.push(CoverageGap {
-                asset_id: "a_ep".into(),
-                asset_kind: "endpoint".into(),
-                asset: "https://www.example.com/item?id".into(),
+                asset_id: asset_id.into(),
+                asset_kind: kind.into(),
+                asset: canonical.into(),
                 vuln_class: class.into(),
                 auth_state: "unauthenticated".into(),
                 state: "untested".into(),
