@@ -299,9 +299,15 @@ pub fn applicable_classes_for(kind: &str, canonical: &str) -> Vec<&'static str> 
             if is_state_changing(canonical) {
                 classes.push("race");
             }
-            // Cache deception/poisoning needs a dynamic response;
-            // smuggling is a service-level property, not per-endpoint.
-            classes.extend(["cache", "info-disclosure"]);
+            // Cache deception/poisoning needs an authenticated or
+            // parameterized dynamic response; info-disclosure cells
+            // only where disclosure is plausible (auth/API/param
+            // surface) — host-level exposure is covered by the
+            // service/host cells. Smuggling is service-level.
+            if parameterized || is_auth_surface(canonical) {
+                classes.push("cache");
+                classes.push("info-disclosure");
+            }
             classes
         }
         "service" => vec!["cve", "misconfig", "info-disclosure", "smuggling"],
@@ -387,7 +393,7 @@ mod relevance_tests {
         assert!(!classes.contains(&"xss"));
         assert!(!classes.contains(&"idor"));
         assert!(!classes.contains(&"race"));
-        assert!(classes.contains(&"info-disclosure"));
+        assert!(classes.is_empty(), "plain page: {classes:?}");
     }
 
     #[test]
