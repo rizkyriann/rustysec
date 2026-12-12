@@ -361,6 +361,15 @@ Without the TUI:
 cargo build --release --no-default-features
 ```
 
+Optional external pentest tools (Debian/Ubuntu/Kali, sudo, checksum-verified
+official releases, fail-closed):
+
+```sh
+./scripts/install-tools.sh --dry-run   # preview
+./scripts/install-tools.sh --core      # or --deep / --all
+rustysec tools doctor                  # verify adapters
+```
+
 ## Configure
 
 ```sh
