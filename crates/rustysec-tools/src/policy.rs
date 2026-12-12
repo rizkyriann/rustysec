@@ -8,6 +8,7 @@ use crate::ratelimit::RateLimiter;
 use crate::registry::Registry;
 use crate::scope::{NetworkScope, ScopeVerdict, resolve_confined};
 use crate::{PreparedCall, ScopeCheck, ToolContext};
+use rustysec_core::methodology::{ProgramRules, is_active_risk};
 use rustysec_core::{Autonomy, Mode, RiskClass};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -215,6 +216,10 @@ pub struct PolicyGate {
     /// Intent this execution serves (Wave B workers set it);
     /// recorded on the exploration row.
     intent_id: Option<String>,
+    /// bb-methodology Wave A program rules bound to this run's
+    /// engagement. Enforcement fields are checked before approval;
+    /// `None` = no program bound (legacy/local runs).
+    program: Option<ProgramRules>,
 }
 
 /// Effective-root check for privileged profiles (nmap syn/udp/os,
@@ -292,6 +297,7 @@ impl PolicyGate {
             graph_sink: None,
             output_exporter: None,
             intent_id: None,
+            program: None,
         }
     }
 
@@ -421,6 +427,13 @@ impl PolicyGate {
 
     pub fn set_intent(&mut self, intent_id: Option<String>) {
         self.intent_id = intent_id;
+    }
+
+    /// Bind program rules (Wave A): ineligible classes, prohibited
+    /// techniques, required headers/UA, and the testing window are
+    /// enforced in `process` before approval.
+    pub fn set_program(&mut self, program: Option<ProgramRules>) {
+        self.program = program;
     }
 
     /// Scope component of cache keys: the network scope hash when a
@@ -981,6 +994,100 @@ impl PolicyGate {
                         );
                     }
                 }
+            }
+        }
+
+        // 2c. bb-methodology Wave A program rules (plan §3): operator
+        // RoE enforcement before approval. Ineligible classes and
+        // prohibited techniques block; active network work must carry
+        // every required header/UA (via the operator auth profile
+        // header channel) and run inside the testing window.
+        if let Some(program) = &self.program {
+            let mut arg_tokens: Vec<String> = vec![tool_name.to_string()];
+            fn collect(value: &Value, out: &mut Vec<String>) {
+                match value {
+                    Value::String(s) => out.push(s.clone()),
+                    Value::Array(items) => items.iter().for_each(|v| collect(v, out)),
+                    Value::Object(map) => map.values().for_each(|v| collect(v, out)),
+                    _ => {}
+                }
+            }
+            collect(&prepared.normalized_args, &mut arg_tokens);
+            let tokens: Vec<String> = arg_tokens
+                .iter()
+                .flat_map(|s| {
+                    s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+                        .map(|t| t.to_string())
+                        .collect::<Vec<_>>()
+                })
+                .filter(|t| !t.is_empty())
+                .collect();
+            let mut program_block: Option<String> = None;
+            if is_active_risk(risk.as_str())
+                && !program.within_testing_window(&rustysec_core::now_rfc3339())
+            {
+                program_block = Some(
+                    "Blocked: outside the program testing window; active work is refused".into(),
+                );
+            }
+            if program_block.is_none() {
+                for token in &tokens {
+                    if program.class_ineligible(token) {
+                        program_block = Some(format!(
+                            "Blocked: vuln class '{token}' is ineligible under the program rules"
+                        ));
+                        break;
+                    }
+                    if program.technique_prohibited(token) {
+                        program_block = Some(format!(
+                            "Blocked: technique '{token}' is prohibited under the program rules"
+                        ));
+                        break;
+                    }
+                }
+            }
+            if program_block.is_none() && is_active_risk(risk.as_str()) {
+                let present: Vec<(&str, &str)> = prepared
+                    .auth
+                    .as_ref()
+                    .map(|binding| {
+                        binding
+                            .materials
+                            .iter()
+                            .flat_map(|m| m.header_pairs())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for required in program.required_header_pairs() {
+                    let carried = present.iter().any(|(name, value)| {
+                        name.eq_ignore_ascii_case(&required.name) && *value == required.value
+                    });
+                    if !carried {
+                        program_block = Some(format!(
+                            "Blocked: program requires header '{}' on active requests;                              add it to the operator auth profile (--auth) so adapters carry it",
+                            required.name
+                        ));
+                        break;
+                    }
+                }
+            }
+            if let Some(summary) = program_block {
+                let _ = self.write_audit(
+                    "program-blocked",
+                    serde_json::json!({"tool": tool_name, "target": target_label, "summary": summary}),
+                );
+                return self.finish_blocked(
+                    &execution_id,
+                    tool_name,
+                    risk,
+                    &args_redacted,
+                    prepared.target.clone(),
+                    verdict,
+                    ErrorCode::Scope,
+                    summary,
+                    None,
+                    false,
+                );
             }
         }
 
@@ -1604,6 +1711,59 @@ mod tests {
                 exploration_id: "expl_TEST".into(),
             })
         }
+    }
+
+    #[test]
+    fn wave_a_program_rules_block_before_approval() {
+        use rustysec_core::methodology::RequiredHeader;
+        let dir = tempfile::tempdir().unwrap();
+        let scope = NetworkScope::parse("allowlist=[\"example.com\"]\n").unwrap();
+        let mut g = gate(
+            dir.path(),
+            Autonomy::Assisted,
+            perms(),
+            Some(scope),
+            Some(DummyTool {
+                risk: RiskClass::NetworkActive,
+                network: true,
+            }),
+        );
+        // Required header not carried -> blocked, approval never asked.
+        g.set_program(Some(ProgramRules {
+            required_headers: vec![RequiredHeader {
+                name: "X-Bug-Bounty".into(),
+                value: "researcher".into(),
+            }],
+            ..Default::default()
+        }));
+        let mut h = CountingHandler {
+            decision: ApprovalDecision::Once,
+            calls: 0,
+        };
+        let out = g.process("dummy_tool", r#"{"target":"example.com"}"#, &mut h, 0);
+        assert_eq!(out.envelope.status, crate::Status::Blocked);
+        assert!(
+            out.envelope.summary.contains("X-Bug-Bounty"),
+            "{}",
+            out.envelope.summary
+        );
+        assert_eq!(h.calls, 0, "program block precedes approval");
+        // Prohibited technique matching the tool identifier blocks too.
+        g.set_program(Some(ProgramRules {
+            prohibited_techniques: vec!["dummy".into()],
+            ..Default::default()
+        }));
+        let out = g.process("dummy_tool", r#"{"target":"example.com"}"#, &mut h, 0);
+        assert_eq!(out.envelope.status, crate::Status::Blocked);
+        assert!(
+            out.envelope.summary.contains("prohibited"),
+            "{}",
+            out.envelope.summary
+        );
+        // No program bound: normal approval flow.
+        g.set_program(None);
+        let out = g.process("dummy_tool", r#"{"target":"example.com"}"#, &mut h, 0);
+        assert_eq!(out.envelope.status, crate::Status::Ok);
     }
 
     #[test]

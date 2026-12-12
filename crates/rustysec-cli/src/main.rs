@@ -4511,6 +4511,11 @@ pub(crate) fn prepare_chat(
                 store: store.clone(),
                 engagement_id: engagement_id.clone(),
             }));
+            // Wave A: program rules bound to the engagement are
+            // enforced by the policy gate on every tool call.
+            if let Ok(eng) = store.lock().unwrap().get_engagement(engagement_id) {
+                gate.set_program(Some(eng.program));
+            }
         }
         if let Some(exporter) = output_exporter {
             gate.set_output_exporter(exporter);

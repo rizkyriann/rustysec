@@ -14,6 +14,10 @@
 
 use crate::{AuditEventRow, StorageError, Store};
 use rusqlite::{OptionalExtension, params};
+use rustysec_core::methodology::{
+    EngagementType, ObservationClass, ProgramRules, SessionDefinition, classify_observation,
+    is_active_risk, is_hygiene_observation,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -149,6 +153,40 @@ pub struct EngagementRow {
     pub status: String,
     pub created_at: String,
     pub updated_at: String,
+    /// bb-methodology Wave A (BM-1): None = unset (legacy row);
+    /// active intents are refused until the operator sets it.
+    pub engagement_type: Option<String>,
+    /// Program model (migration 0007); enforcement fields are read
+    /// by planner/policy, never by the model as authority.
+    pub program: ProgramRules,
+}
+
+/// Define/Select/Execute hunt-session record (BM-4/BM-5).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HuntSessionRow {
+    pub schema_version: String,
+    pub id: String,
+    pub engagement_id: String,
+    pub session_id: Option<String>,
+    pub definition: SessionDefinition,
+    pub previous_id: Option<String>,
+    pub widening_reason: Option<String>,
+    /// First line of hunt notes = engagement type (Part 0).
+    pub notes_first_line: String,
+    pub created_at: String,
+}
+
+/// Hygiene observation recorded as context, never a finding (BM-3).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextObservationRow {
+    pub id: String,
+    pub engagement_id: String,
+    pub finding_id: Option<String>,
+    pub title: String,
+    pub asset: String,
+    pub vuln_class: Option<String>,
+    pub detail: Value,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -161,6 +199,8 @@ pub struct EngagementCounts {
     pub coverage_cells: u64,
     pub coverage_tested: u64,
     pub findings: u64,
+    pub context_observations: u64,
+    pub hunt_sessions: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -333,8 +373,15 @@ pub struct GraphIngestReport {
 }
 
 fn engagement_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EngagementRow> {
+    let parse_list = |idx: usize| -> Vec<String> {
+        row.get::<_, Option<String>>(idx)
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    };
     Ok(EngagementRow {
-        schema_version: "engagement/v1".into(),
+        schema_version: "engagement/v2".into(),
         id: row.get(0)?,
         name: row.get(1)?,
         scope_hash: row.get(2)?,
@@ -345,10 +392,48 @@ fn engagement_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EngagementRo
         status: row.get(7)?,
         created_at: row.get(8)?,
         updated_at: row.get(9)?,
+        engagement_type: row.get(10)?,
+        program: ProgramRules {
+            platform: row.get(11)?,
+            ineligible_classes: parse_list(12),
+            required_headers: row
+                .get::<_, Option<String>>(13)
+                .ok()
+                .flatten()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default(),
+            required_user_agent: row.get(14)?,
+            test_account_rules: row.get(15)?,
+            prohibited_techniques: parse_list(16),
+            severity_reward: row.get(17)?,
+            disclosure_notes: row.get(18)?,
+            testing_window_start: row.get(19)?,
+            testing_window_end: row.get(20)?,
+            roe_notes: row.get(21)?,
+        },
     })
 }
 
-const ENGAGEMENT_COLS: &str = "id, name, scope_hash, scope_label, mode, autonomy, budget_tokens, status, created_at, updated_at";
+const ENGAGEMENT_COLS: &str = "id, name, scope_hash, scope_label, mode, autonomy, budget_tokens, status, created_at, updated_at, engagement_type, platform, ineligible_classes_json, required_headers_json, required_user_agent, test_account_rules, prohibited_techniques_json, severity_reward, disclosure_notes, testing_window_start, testing_window_end, roe_notes";
+
+fn hunt_session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HuntSessionRow> {
+    Ok(HuntSessionRow {
+        schema_version: "hunt-session/v1".into(),
+        id: row.get(0)?,
+        engagement_id: row.get(1)?,
+        session_id: row.get(2)?,
+        definition: SessionDefinition {
+            target: row.get(3)?,
+            impact: row.get(4)?,
+            selected_classes: serde_json::from_str(&row.get::<_, String>(5)?).unwrap_or_default(),
+            route: row.get(6)?,
+        },
+        previous_id: row.get(7)?,
+        widening_reason: row.get(8)?,
+        notes_first_line: row.get(9)?,
+        created_at: row.get(10)?,
+    })
+}
 
 impl Store {
     fn audit_graph(&self, event_type: &str, detail: Value) -> Result<(), StorageError> {
@@ -367,6 +452,8 @@ impl Store {
 
     // ------------------------------------------------------ engagements
 
+    /// Legacy creation: engagement_type is derived from the explicit
+    /// operation mode (operator/config choice, not a guess).
     #[allow(clippy::too_many_arguments)]
     pub fn create_engagement(
         &self,
@@ -376,6 +463,34 @@ impl Store {
         mode: &str,
         autonomy: &str,
         budget_tokens: Option<u64>,
+    ) -> Result<EngagementRow, StorageError> {
+        let derived = EngagementType::from_mode(mode).map(|t| t.as_str().to_string());
+        self.create_engagement_typed(
+            name,
+            scope_hash,
+            scope_label,
+            mode,
+            autonomy,
+            budget_tokens,
+            derived.as_deref(),
+            &ProgramRules::default(),
+        )
+    }
+
+    /// Wave A creation with explicit engagement type + program model.
+    /// `engagement_type: None` creates an unset engagement: hunt
+    /// refuses active intents until the operator sets it (BM-1).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_engagement_typed(
+        &self,
+        name: &str,
+        scope_hash: &str,
+        scope_label: Option<&str>,
+        mode: &str,
+        autonomy: &str,
+        budget_tokens: Option<u64>,
+        engagement_type: Option<&str>,
+        program: &ProgramRules,
     ) -> Result<EngagementRow, StorageError> {
         let name = name.trim();
         if name.is_empty() || name.len() > 120 || name.chars().any(|c| c.is_control()) {
@@ -394,6 +509,16 @@ impl Store {
         if !matches!(autonomy, "manual" | "assisted" | "autonomous") {
             return Err(validation(format!("invalid autonomy '{autonomy}'")));
         }
+        let engagement_type = match engagement_type {
+            Some(raw) => Some(
+                raw.parse::<EngagementType>()
+                    .map_err(validation)?
+                    .as_str()
+                    .to_string(),
+            ),
+            None => None,
+        };
+        program.validate().map_err(validation)?;
         if self.conn.query_row(
             "SELECT COUNT(*) FROM engagements WHERE name = ?1",
             params![name],
@@ -408,8 +533,11 @@ impl Store {
         let id = rustysec_core::new_id("eng");
         self.conn.execute(
             "INSERT INTO engagements(id, name, scope_hash, scope_label, mode, autonomy,
-                budget_tokens, status, created_at, updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,'active',?8,?8)",
+                budget_tokens, status, created_at, updated_at, engagement_type, platform,
+                ineligible_classes_json, required_headers_json, required_user_agent,
+                test_account_rules, prohibited_techniques_json, severity_reward,
+                disclosure_notes, testing_window_start, testing_window_end, roe_notes)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,'active',?8,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
             params![
                 id,
                 name,
@@ -418,14 +546,325 @@ impl Store {
                 mode,
                 autonomy,
                 budget_tokens.map(|v| v as i64),
-                now
+                now,
+                engagement_type,
+                program.platform,
+                serde_json::to_string(&program.ineligible_classes).unwrap_or_else(|_| "[]".into()),
+                serde_json::to_string(&program.required_headers).unwrap_or_else(|_| "[]".into()),
+                program.required_user_agent.as_deref().map(redact_text),
+                program.test_account_rules.as_deref().map(redact_text),
+                serde_json::to_string(&program.prohibited_techniques).unwrap_or_else(|_| "[]".into()),
+                program.severity_reward.as_deref().map(redact_text),
+                program.disclosure_notes.as_deref().map(redact_text),
+                program.testing_window_start,
+                program.testing_window_end,
+                program.roe_notes.as_deref().map(redact_text),
             ],
         )?;
         self.audit_graph(
             "engagement_created",
-            serde_json::json!({"engagement_id": id, "name": name, "scope_hash": scope_hash}),
+            serde_json::json!({
+                "engagement_id": id, "name": name, "scope_hash": scope_hash,
+                "engagement_type": engagement_type,
+                "platform": program.platform,
+            }),
         )?;
         self.get_engagement(&id)
+    }
+
+    /// Operator sets/confirms the engagement type (BM-1 ask-once
+    /// resolution). Audited; planner/model code never calls this.
+    pub fn set_engagement_type(
+        &self,
+        id_or_name: &str,
+        engagement_type: &str,
+    ) -> Result<EngagementRow, StorageError> {
+        let eng = self.get_engagement(id_or_name)?;
+        let parsed = engagement_type
+            .parse::<EngagementType>()
+            .map_err(validation)?;
+        self.conn.execute(
+            "UPDATE engagements SET engagement_type = ?2, mode = ?3, updated_at = ?4 WHERE id = ?1",
+            params![
+                eng.id,
+                parsed.as_str(),
+                parsed.mode_str(),
+                rustysec_core::now_rfc3339()
+            ],
+        )?;
+        self.audit_graph(
+            "engagement_type_set",
+            serde_json::json!({
+                "engagement_id": eng.id,
+                "from": eng.engagement_type,
+                "to": parsed.as_str(),
+            }),
+        )?;
+        self.get_engagement(&eng.id)
+    }
+
+    /// Replace the program model (operator-supplied RoE). Header
+    /// values are never audit-logged, only counts.
+    pub fn update_program(
+        &self,
+        id_or_name: &str,
+        program: &ProgramRules,
+    ) -> Result<EngagementRow, StorageError> {
+        let eng = self.get_engagement(id_or_name)?;
+        program.validate().map_err(validation)?;
+        self.conn.execute(
+            "UPDATE engagements SET platform = ?2, ineligible_classes_json = ?3,
+                required_headers_json = ?4, required_user_agent = ?5,
+                test_account_rules = ?6, prohibited_techniques_json = ?7,
+                severity_reward = ?8, disclosure_notes = ?9,
+                testing_window_start = ?10, testing_window_end = ?11,
+                roe_notes = ?12, updated_at = ?13 WHERE id = ?1",
+            params![
+                eng.id,
+                program.platform,
+                serde_json::to_string(&program.ineligible_classes).unwrap_or_else(|_| "[]".into()),
+                serde_json::to_string(&program.required_headers).unwrap_or_else(|_| "[]".into()),
+                program.required_user_agent.as_deref().map(redact_text),
+                program.test_account_rules.as_deref().map(redact_text),
+                serde_json::to_string(&program.prohibited_techniques)
+                    .unwrap_or_else(|_| "[]".into()),
+                program.severity_reward.as_deref().map(redact_text),
+                program.disclosure_notes.as_deref().map(redact_text),
+                program.testing_window_start,
+                program.testing_window_end,
+                program.roe_notes.as_deref().map(redact_text),
+                rustysec_core::now_rfc3339(),
+            ],
+        )?;
+        self.audit_graph(
+            "engagement_program_updated",
+            serde_json::json!({
+                "engagement_id": eng.id,
+                "platform": program.platform,
+                "ineligible_classes": program.ineligible_classes,
+                "required_header_names": program.required_headers.iter().map(|h| h.name.clone()).collect::<Vec<_>>(),
+                "prohibited_techniques": program.prohibited_techniques,
+            }),
+        )?;
+        self.get_engagement(&eng.id)
+    }
+
+    /// Record a Define/Select/Execute session (BM-4). A definition
+    /// differing from the latest is a widening/redefinition and
+    /// requires an explicit operator reason; it is recorded in the
+    /// exploration graph either way.
+    pub fn define_hunt_session(
+        &self,
+        engagement_id: &str,
+        session_id: Option<&str>,
+        definition: &SessionDefinition,
+        widening_reason: Option<&str>,
+    ) -> Result<HuntSessionRow, StorageError> {
+        let eng = self.get_engagement(engagement_id)?;
+        if eng.status != "active" {
+            return Err(validation(format!(
+                "engagement '{}' is {}; session definition requires an active engagement",
+                eng.name, eng.status
+            )));
+        }
+        let Some(engagement_type) = eng.engagement_type.as_deref() else {
+            return Err(validation(format!(
+                "engagement '{}' has no engagement_type set; confirm it first                  (bug-bounty|red-team|pentest|internal-audit|lab|learn) —                  ambiguous instructions propose bug-bounty discipline but still ask (BM-1/BM-2)",
+                eng.name
+            )));
+        };
+        definition.validate().map_err(validation)?;
+        for class in &definition.selected_classes {
+            if eng.program.class_ineligible(class) {
+                return Err(validation(format!(
+                    "selected class '{class}' is ineligible under the program rules"
+                )));
+            }
+        }
+        let previous = self.latest_hunt_session(&eng.id)?;
+        let changed = previous
+            .as_ref()
+            .is_some_and(|prev| prev.definition != *definition);
+        let reason = widening_reason.map(str::trim).filter(|r| !r.is_empty());
+        if changed && reason.is_none() {
+            return Err(validation(
+                "session redefinition/widening requires an explicit operator reason                  (--widen-reason); the previous definition stays in force (BM-4)",
+            ));
+        }
+        let now = rustysec_core::now_rfc3339();
+        let id = rustysec_core::new_id("huntsess");
+        let notes_first_line = format!("engagement_type: {engagement_type}");
+        self.conn.execute(
+            "INSERT INTO hunt_sessions(id, engagement_id, session_id, target, impact,
+                selected_classes_json, route, previous_id, widening_reason,
+                notes_first_line, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            params![
+                id,
+                eng.id,
+                session_id,
+                redact_text(definition.target.trim()),
+                definition.impact,
+                serde_json::to_string(&definition.selected_classes).unwrap_or_else(|_| "[]".into()),
+                definition.route,
+                previous.as_ref().map(|p| p.id.clone()),
+                reason.map(redact_text),
+                notes_first_line,
+                now,
+            ],
+        )?;
+        // Exploration-graph record (widening is explicit + recorded).
+        self.conn.execute(
+            "INSERT INTO exploration(id, engagement_id, intent_id, asset_id, action, outcome,
+                evidence_id, finding_id, tool_execution_id, auth_state, detail_json, created_at)
+             VALUES (?1,?2,NULL,NULL,?3,'recorded',NULL,NULL,NULL,'unauthenticated',?4,?5)",
+            params![
+                rustysec_core::new_id("expl"),
+                eng.id,
+                if changed {
+                    "session-redefined"
+                } else {
+                    "session-defined"
+                },
+                redact_json(&serde_json::json!({
+                    "hunt_session_id": id,
+                    "notes_first_line": notes_first_line,
+                    "definition": definition,
+                    "previous_id": previous.as_ref().map(|p| p.id.clone()),
+                    "widening_reason": reason,
+                }))
+                .to_string(),
+                now,
+            ],
+        )?;
+        self.audit_graph(
+            if changed {
+                "hunt_session_redefined"
+            } else {
+                "hunt_session_defined"
+            },
+            serde_json::json!({
+                "engagement_id": eng.id, "hunt_session_id": id,
+                "engagement_type": engagement_type,
+                "selected_classes": definition.selected_classes,
+                "route": definition.route, "impact": definition.impact,
+                "widening_reason": reason,
+            }),
+        )?;
+        self.latest_hunt_session(&eng.id)?
+            .ok_or_else(|| StorageError::NotFound("hunt session".into()))
+    }
+
+    pub fn latest_hunt_session(
+        &self,
+        engagement_id: &str,
+    ) -> Result<Option<HuntSessionRow>, StorageError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, engagement_id, session_id, target, impact,
+                        selected_classes_json, route, previous_id,
+                        widening_reason, notes_first_line, created_at
+                 FROM hunt_sessions WHERE engagement_id = ?1
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                params![engagement_id],
+                hunt_session_from_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn list_hunt_sessions(
+        &self,
+        engagement_id: &str,
+        limit: u64,
+    ) -> Result<Vec<HuntSessionRow>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, engagement_id, session_id, target, impact,
+                    selected_classes_json, route, previous_id,
+                    widening_reason, notes_first_line, created_at
+             FROM hunt_sessions WHERE engagement_id = ?1
+             ORDER BY created_at DESC, rowid DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![engagement_id, limit as i64], hunt_session_from_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_context_observations(
+        &self,
+        engagement_id: &str,
+        limit: u64,
+    ) -> Result<Vec<ContextObservationRow>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, engagement_id, finding_id, title, asset, vuln_class,
+                    detail_json, created_at
+             FROM context_observations WHERE engagement_id = ?1
+             ORDER BY created_at DESC, id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![engagement_id, limit as i64], |row| {
+            Ok(ContextObservationRow {
+                id: row.get(0)?,
+                engagement_id: row.get(1)?,
+                finding_id: row.get(2)?,
+                title: row.get(3)?,
+                asset: row.get(4)?,
+                vuln_class: row.get(5)?,
+                detail: serde_json::from_str(&row.get::<_, String>(6)?)
+                    .unwrap_or_else(|_| serde_json::json!({})),
+                created_at: row.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Finding classification + control mapping (BM-3).
+    pub fn finding_classification(
+        &self,
+        finding_id: &str,
+    ) -> Result<(String, Option<String>), StorageError> {
+        let id = self.resolve_id("findings", finding_id)?;
+        self.conn
+            .query_row(
+                "SELECT classification, control_mapping FROM findings WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| StorageError::NotFound(format!("finding {id}")))
+    }
+
+    /// Operator sets the audit control mapping; a finding held as
+    /// needs-control-mapping becomes a finding (BM-3).
+    pub fn set_finding_control_mapping(
+        &self,
+        finding_id: &str,
+        control_mapping: &str,
+    ) -> Result<(), StorageError> {
+        let mapping = control_mapping.trim();
+        if mapping.is_empty() || mapping.len() > 512 {
+            return Err(validation("control mapping must be 1-512 chars"));
+        }
+        let id = self.resolve_id("findings", finding_id)?;
+        self.conn.execute(
+            "UPDATE findings SET control_mapping = ?2,
+                classification = CASE WHEN classification = 'needs-control-mapping'
+                                      THEN 'finding' ELSE classification END,
+                updated_at = ?3 WHERE id = ?1",
+            params![id, redact_text(mapping), rustysec_core::now_rfc3339()],
+        )?;
+        self.audit_graph(
+            "finding_control_mapping_set",
+            serde_json::json!({"finding_id": id, "control_mapping": mapping}),
+        )?;
+        Ok(())
     }
 
     pub fn list_engagements(
@@ -519,7 +958,14 @@ impl Store {
                 "SELECT COUNT(*) FROM coverage WHERE engagement_id = ?1
                  AND state IN ('tested-clean','finding','validated','false-positive')",
             )?,
-            findings: count("SELECT COUNT(*) FROM findings WHERE engagement_id = ?1")?,
+            findings: count(
+                "SELECT COUNT(*) FROM findings WHERE engagement_id = ?1
+                 AND classification != 'context'",
+            )?,
+            context_observations: count(
+                "SELECT COUNT(*) FROM context_observations WHERE engagement_id = ?1",
+            )?,
+            hunt_sessions: count("SELECT COUNT(*) FROM hunt_sessions WHERE engagement_id = ?1")?,
         })
     }
 
@@ -1049,6 +1495,84 @@ impl Store {
                 "intent budget_tokens {budget} exceeds engagement budget {cap}"
             )));
         }
+        // bb-methodology Wave A enforcement (BM-1/BM-3/BM-4 + program
+        // rules): storage is the choke point for planner, LLM, and
+        // operator proposals alike.
+        if is_active_risk(&proposal.risk_class) {
+            if eng.engagement_type.is_none() {
+                return Err(validation(format!(
+                    "engagement '{}' has no engagement_type set; active intents are refused                      until the operator confirms it (bug-bounty|red-team|pentest|internal-audit|lab|learn).                      Ambiguous instructions propose bug-bounty discipline but still ask (BM-1/BM-2)",
+                    eng.name
+                )));
+            }
+            if !eng
+                .program
+                .within_testing_window(&rustysec_core::now_rfc3339())
+            {
+                return Err(validation(
+                    "outside the program testing window; active intents are refused",
+                ));
+            }
+        }
+        if let Some(class) = &proposal.vuln_class
+            && eng.program.class_ineligible(class)
+        {
+            return Err(validation(format!(
+                "vuln class '{class}' is ineligible under the program rules"
+            )));
+        }
+        for identifier in [
+            Some(proposal.kind.as_str()),
+            proposal.vuln_class.as_deref(),
+            proposal.skill_ref.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if eng.program.technique_prohibited(identifier) {
+                return Err(validation(format!(
+                    "technique '{identifier}' is prohibited under the program rules"
+                )));
+            }
+        }
+        // Define/Select constraint: class-bearing intents must be in
+        // the selected 1-2 classes; deep-route classless surface work
+        // stays on the defined target (chain/report are read-only).
+        if let Some(session) = self.latest_hunt_session(&eng.id)? {
+            let def = &session.definition;
+            match &proposal.vuln_class {
+                Some(class) if !def.selects(class) => {
+                    return Err(validation(format!(
+                        "vuln class '{class}' is not selected for this hunt session                          (select: {}); widening requires an explicit session redefinition (BM-4)",
+                        def.selected_classes.join(",")
+                    )));
+                }
+                None if def.route == "deep"
+                    && is_active_risk(&proposal.risk_class)
+                    && !matches!(proposal.kind.as_str(), "chain" | "report") =>
+                {
+                    let on_target = match &proposal.asset_id {
+                        Some(asset_id) => self
+                            .conn
+                            .query_row(
+                                "SELECT canonical FROM assets WHERE id = ?1",
+                                params![asset_id],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .optional()?
+                            .is_some_and(|canonical| def.asset_on_target(&canonical)),
+                        None => false,
+                    };
+                    if !on_target {
+                        return Err(validation(format!(
+                            "deep route: classless {} intent is off the defined target '{}';                              widening requires an explicit session redefinition (BM-4/BM-5)",
+                            proposal.kind, def.target
+                        )));
+                    }
+                }
+                _ => {}
+            }
+        }
         let dedup_key = crate::sha256_hex(
             format!(
                 "{}|{}|{}|{}|{}",
@@ -1505,17 +2029,33 @@ impl Store {
         vuln_class: Option<&str>,
         auth_state: &str,
     ) -> Result<(), StorageError> {
-        let asset_text: Option<String> = self
+        let finding_row: Option<(String, String, Option<String>, Option<String>)> = self
             .conn
             .query_row(
-                "SELECT asset FROM findings WHERE id = ?1",
+                "SELECT asset, title, rule_id, control_mapping FROM findings WHERE id = ?1",
                 params![finding_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let Some(asset_text) = asset_text else {
+        let Some((asset_text, title, rule_id, control_mapping)) = finding_row else {
             return Err(StorageError::NotFound(format!("finding '{finding_id}'")));
         };
+        // BM-3 hygiene classification by engagement type.
+        let eng = self.get_engagement(engagement_id)?;
+        let engagement_type = eng
+            .engagement_type
+            .as_deref()
+            .and_then(|raw| raw.parse::<EngagementType>().ok());
+        let hygiene = is_hygiene_observation(
+            vuln_class,
+            &format!("{} {}", title, rule_id.as_deref().unwrap_or("")),
+        );
+        let classification =
+            match classify_observation(engagement_type, hygiene, control_mapping.as_deref()) {
+                ObservationClass::Finding => "finding",
+                ObservationClass::Context => "context",
+                ObservationClass::NeedsControlMapping => "needs-control-mapping",
+            };
         // Candidate canonical forms: raw, URL-normalized without
         // query values, host:port service form, file path w/o line.
         let mut candidates: Vec<String> = vec![asset_text.clone()];
@@ -1545,10 +2085,38 @@ impl Store {
         let now = rustysec_core::now_rfc3339();
         let tx = self.conn.transaction()?;
         tx.execute(
-            "UPDATE findings SET engagement_id = ?2, asset_id = COALESCE(?3, asset_id)
+            "UPDATE findings SET engagement_id = ?2, asset_id = COALESCE(?3, asset_id),
+                classification = ?4
              WHERE id = ?1",
-            params![finding_id, engagement_id, asset_id],
+            params![finding_id, engagement_id, asset_id, classification],
         )?;
+        if classification == "context" {
+            // Recorded as context, never a finding (BM-3); coverage
+            // is not marked 'finding' for hygiene in bug-bounty mode.
+            tx.execute(
+                "INSERT INTO context_observations(id, engagement_id, finding_id, title,
+                    asset, vuln_class, detail_json, created_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+                 ON CONFLICT(engagement_id, finding_id) DO UPDATE SET
+                    title = excluded.title, asset = excluded.asset,
+                    vuln_class = excluded.vuln_class",
+                params![
+                    rustysec_core::new_id("ctx"),
+                    engagement_id,
+                    finding_id,
+                    redact_text(&title),
+                    redact_text(&asset_text),
+                    vuln_class,
+                    redact_json(&serde_json::json!({
+                        "engagement_type": eng.engagement_type,
+                        "hygiene": hygiene,
+                        "classification": "context",
+                    }))
+                    .to_string(),
+                    now,
+                ],
+            )?;
+        }
         if let (Some(asset_id), Some(class)) = (&asset_id, vuln_class)
             && rustysec_core::coverage::valid_vuln_class(class)
             && rustysec_core::coverage::valid_auth_state(auth_state)
@@ -1560,7 +2128,7 @@ impl Store {
                     |r| r.get(0),
                 )
                 .optional()?;
-            if evidence.is_some() {
+            if evidence.is_some() && classification == "finding" {
                 apply_coverage(
                     &tx,
                     engagement_id,
@@ -1706,7 +2274,7 @@ impl Store {
         let coverage = self.list_coverage(&eng.id, 1_000_000)?;
         let exploration = self.list_exploration(&eng.id, 100_000)?;
         let mut stmt = self.conn.prepare(
-            "SELECT id, title, severity, status, asset, asset_id FROM findings
+            "SELECT id, title, severity, status, asset, asset_id, classification, control_mapping FROM findings
              WHERE engagement_id = ?1 ORDER BY severity, title",
         )?;
         let finding_rows = stmt.query_map(params![eng.id], |row| {
@@ -1717,6 +2285,8 @@ impl Store {
                 "status": row.get::<_, String>(3)?,
                 "asset": row.get::<_, String>(4)?,
                 "asset_id": row.get::<_, Option<String>>(5)?,
+                "classification": row.get::<_, String>(6)?,
+                "control_mapping": row.get::<_, Option<String>>(7)?,
             }))
         })?;
         let mut findings = Vec::new();
@@ -1734,6 +2304,8 @@ impl Store {
             "coverage": coverage,
             "exploration": exploration,
             "findings": findings,
+            "hunt_sessions": self.list_hunt_sessions(&eng.id, 100_000)?,
+            "context_observations": self.list_context_observations(&eng.id, 100_000)?,
             "note": "target-sensitive engagement data; secrets redacted; coverage tested-clean means tested with evidence, not secure",
         });
         self.audit_graph(
@@ -1758,6 +2330,15 @@ pub struct EngagementFinding {
     pub status: String,
     pub asset: String,
     pub asset_id: Option<String>,
+    /// finding | context | needs-control-mapping (BM-3)
+    #[serde(default = "default_classification")]
+    pub classification: String,
+    #[serde(default)]
+    pub control_mapping: Option<String>,
+}
+
+fn default_classification() -> String {
+    "finding".into()
 }
 
 impl Store {
@@ -1950,8 +2531,10 @@ impl Store {
         limit: u64,
     ) -> Result<Vec<EngagementFinding>, StorageError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, title, severity, status, asset, asset_id, rule_id FROM findings
+            "SELECT id, title, severity, status, asset, asset_id, rule_id,
+                    classification, control_mapping FROM findings
              WHERE engagement_id = ?1 AND (?2 IS NULL OR status = ?2)
+               AND classification != 'context'
              ORDER BY created_at, id LIMIT ?3",
         )?;
         let rows = stmt.query_map(params![engagement_id, status, limit as i64], |row| {
@@ -1963,6 +2546,8 @@ impl Store {
                 asset: row.get(4)?,
                 asset_id: row.get(5)?,
                 rule_id: row.get(6)?,
+                classification: row.get(7)?,
+                control_mapping: row.get(8)?,
             })
         })?;
         let mut out = Vec::new();
@@ -2405,6 +2990,268 @@ mod tests {
             store
                 .update_engagement_run(&eng.id, Some("yolo"), None)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn wave_a_mode_gate_program_and_session_constraint() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("test.db")).unwrap();
+        // Unset type: passive allowed, active refused (BM-1).
+        let eng = store
+            .create_engagement_typed(
+                "unset",
+                "hash1",
+                None,
+                "bug-bounty",
+                "assisted",
+                None,
+                None,
+                &ProgramRules::default(),
+            )
+            .unwrap();
+        assert!(eng.engagement_type.is_none());
+        let proposal = |kind: &str, risk: &str, class: Option<&str>| IntentProposal {
+            kind: kind.into(),
+            asset_id: None,
+            vuln_class: class.map(|c| c.into()),
+            auth_state: "unauthenticated".into(),
+            skill_ref: None,
+            risk_class: risk.into(),
+            priority: 1,
+            budget_tokens: Some(100),
+            budget_tools: Some(1),
+            budget_seconds: Some(60),
+            created_by: "planner".into(),
+        };
+        assert!(
+            store
+                .propose_intent(&eng.id, &proposal("enumerate", "network-passive", None))
+                .is_ok()
+        );
+        let err = store
+            .propose_intent(&eng.id, &proposal("crawl", "network-active", None))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("engagement_type"), "{err}");
+        // Define also refuses until type is set.
+        let def = SessionDefinition {
+            target: "checkout".into(),
+            impact: "ato".into(),
+            selected_classes: vec!["idor".into()],
+            route: "deep".into(),
+        };
+        assert!(
+            store
+                .define_hunt_session(&eng.id, None, &def, None)
+                .is_err()
+        );
+        store.set_engagement_type(&eng.id, "bug-bounty").unwrap();
+        let session = store
+            .define_hunt_session(&eng.id, None, &def, None)
+            .unwrap();
+        assert_eq!(session.notes_first_line, "engagement_type: bug-bounty");
+        // Selected class allowed; unselected refused (BM-4).
+        assert!(
+            store
+                .propose_intent(&eng.id, &proposal("validate", "intrusive", Some("idor")))
+                .is_ok()
+        );
+        let err = store
+            .propose_intent(&eng.id, &proposal("validate", "intrusive", Some("xss")))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not selected"), "{err}");
+        // Widening without reason refused; with reason recorded.
+        let wider = SessionDefinition {
+            selected_classes: vec!["idor".into(), "xss".into()],
+            ..def.clone()
+        };
+        assert!(
+            store
+                .define_hunt_session(&eng.id, None, &wider, None)
+                .is_err()
+        );
+        let widened = store
+            .define_hunt_session(&eng.id, None, &wider, Some("idor surface exhausted"))
+            .unwrap();
+        assert_eq!(widened.previous_id.as_deref(), Some(session.id.as_str()));
+        assert!(
+            store
+                .list_exploration(&eng.id, 10)
+                .unwrap()
+                .iter()
+                .any(|e| e.action == "session-redefined")
+        );
+        // Program rules: ineligible + prohibited enforced in storage.
+        let program = ProgramRules {
+            platform: Some("hackerone".into()),
+            ineligible_classes: vec!["xss".into()],
+            prohibited_techniques: vec!["sqlmap".into()],
+            required_headers: vec![rustysec_core::methodology::RequiredHeader {
+                name: "X-Bug-Bounty".into(),
+                value: "researcher".into(),
+            }],
+            ..Default::default()
+        };
+        let eng2 = store
+            .create_engagement_typed(
+                "program",
+                "hash2",
+                None,
+                "bug-bounty",
+                "assisted",
+                None,
+                Some("bug-bounty"),
+                &program,
+            )
+            .unwrap();
+        assert_eq!(eng2.program.platform.as_deref(), Some("hackerone"));
+        let err = store
+            .propose_intent(&eng2.id, &proposal("validate", "intrusive", Some("xss")))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ineligible"), "{err}");
+        let mut sqlmap = proposal("validate", "intrusive", Some("sqli"));
+        sqlmap.skill_ref = Some("sqlmap".into());
+        let err = store
+            .propose_intent(&eng2.id, &sqlmap)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("prohibited"), "{err}");
+        // Testing window refuses active work outside it.
+        let windowed = ProgramRules {
+            testing_window_end: Some("2020-01-01".into()),
+            ..Default::default()
+        };
+        store.update_program(&eng2.id, &windowed).unwrap();
+        let err = store
+            .propose_intent(&eng2.id, &proposal("crawl", "network-active", None))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("testing window"), "{err}");
+    }
+
+    #[test]
+    fn wave_a_hygiene_context_vs_red_team_and_audit_mapping() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("test.db")).unwrap();
+        let mk_eng = |store: &Store, name: &str, kind: &str| {
+            store
+                .create_engagement_typed(
+                    name,
+                    "hash",
+                    None,
+                    "bug-bounty",
+                    "assisted",
+                    None,
+                    Some(kind),
+                    &ProgramRules::default(),
+                )
+                .unwrap()
+        };
+        let bb = mk_eng(&store, "bb", "bug-bounty");
+        let rt = mk_eng(&store, "rt", "red-team");
+        let audit = mk_eng(&store, "audit", "internal-audit");
+        let mk_finding = |store: &Store, title: &str| {
+            store
+                .upsert_finding(&crate::FindingInput {
+                    title: title.into(),
+                    asset: "https://example.com/login".into(),
+                    rule_id: Some("missing-security-headers".into()),
+                    severity: "info".into(),
+                    status: "unverified".into(),
+                    ..Default::default()
+                })
+                .unwrap()
+                .0
+        };
+        // Same hygiene observation, three modes (BM-3). Distinct
+        // titles: fingerprint dedup is per source+rule+asset+title.
+        let f_bb = mk_finding(&store, "missing-security-headers: bb");
+        store
+            .link_finding_engagement(&f_bb.id, &bb.id, Some("misconfig"), "unauthenticated")
+            .unwrap();
+        assert_eq!(store.finding_classification(&f_bb.id).unwrap().0, "context");
+        assert_eq!(
+            store.list_context_observations(&bb.id, 10).unwrap().len(),
+            1
+        );
+        assert!(
+            store
+                .list_engagement_findings(&bb.id, None, 10)
+                .unwrap()
+                .is_empty(),
+            "context is never listed as a finding"
+        );
+        assert_eq!(store.engagement_counts(&bb.id).unwrap().findings, 0);
+        assert_eq!(
+            store
+                .engagement_counts(&bb.id)
+                .unwrap()
+                .context_observations,
+            1
+        );
+        // Context cannot be promoted.
+        assert!(
+            store
+                .set_finding_status(&f_bb.id, "validated", None, None, true, Some("force"))
+                .is_err()
+        );
+        let f_rt = mk_finding(&store, "missing-security-headers: rt");
+        store
+            .link_finding_engagement(&f_rt.id, &rt.id, Some("misconfig"), "unauthenticated")
+            .unwrap();
+        assert_eq!(store.finding_classification(&f_rt.id).unwrap().0, "finding");
+        let f_audit = mk_finding(&store, "missing-security-headers: audit");
+        store
+            .link_finding_engagement(&f_audit.id, &audit.id, Some("misconfig"), "unauthenticated")
+            .unwrap();
+        assert_eq!(
+            store.finding_classification(&f_audit.id).unwrap().0,
+            "needs-control-mapping"
+        );
+        store
+            .set_finding_control_mapping(&f_audit.id, "NIST SC-8")
+            .unwrap();
+        assert_eq!(
+            store.finding_classification(&f_audit.id).unwrap().0,
+            "finding"
+        );
+    }
+
+    #[test]
+    fn wave_a_migration_0006_to_0007_legacy_unset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v6.db");
+        {
+            let store = Store::open(&path).unwrap();
+            let eng = store
+                .create_engagement("legacy", "hash", None, "bug-bounty", "assisted", None)
+                .unwrap();
+            assert_eq!(eng.engagement_type.as_deref(), Some("bug-bounty"));
+            // Simulate a pre-0007 row: type column did not exist.
+            store
+                .conn
+                .execute_batch(
+                    "UPDATE engagements SET engagement_type = NULL;
+                     DELETE FROM schema_migrations WHERE version >= 7;",
+                )
+                .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(
+            crate::current_version(&store.conn).unwrap(),
+            crate::CURRENT_SCHEMA_VERSION
+        );
+        let eng = store.get_engagement("legacy").unwrap();
+        assert!(
+            eng.engagement_type.is_none(),
+            "legacy type stays unset, never guessed"
+        );
+        assert!(
+            path.with_extension("db.bak-6").exists(),
+            "pre-migration backup"
         );
     }
 

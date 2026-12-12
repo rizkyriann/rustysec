@@ -1429,6 +1429,9 @@ fn deep_hunting_scenario() -> DeepHuntingScenario {
         existing_intent_keys: Default::default(),
         now_epoch: crate::hunt::epoch_seconds("2026-12-11T01:00:00Z"),
         budget_cap: Some(200_000),
+        engagement_type: Some("bug-bounty".into()),
+        program: Default::default(),
+        session: None,
     };
     let digest = crate::hunt::build_digest(&input, "assets=27 findings=4");
     let digest_est = mock_estimate(&digest);

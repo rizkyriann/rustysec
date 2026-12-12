@@ -5,11 +5,18 @@ Plan: `docs/deep-hunting-plan.md` §5. Decision:
 State model: `docs/graph.md` (Wave A).
 
 ```sh
+# bb-methodology Wave A: type gate + Define/Select/Execute first
+# (docs/methodology.md). Unset type refuses active intents and asks
+# once, proposing bug-bounty; widening needs --widen-reason.
+rustysec engagement new --name example --scope-file scope.toml \
+  --type bug-bounty --platform hackerone
 # Deterministic planner (default): zero LLM tokens, no API key needed
 rustysec hunt --scope scope.toml --engagement example \
+  --define checkout --impact ato --select idor,xss --route wide \
   --approve-class network-passive --approve-class network-active
-rustysec hunt --scope scope.toml --engagement example --plan-only
-rustysec hunt resume example --scope scope.toml
+rustysec hunt --scope scope.toml --engagement example --plan-only \
+  --define checkout --impact ato --select idor,xss --route wide
+rustysec hunt resume example --scope scope.toml   # reuses definition
 # Opt-in LLM planner (budgeted; proposals validated by Rust)
 rustysec hunt --scope scope.toml --engagement example --planner llm \
   --planning-budget-tokens 4000 --skills-compat ~/bug-bounty-skill

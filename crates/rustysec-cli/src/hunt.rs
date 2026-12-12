@@ -16,6 +16,9 @@ use crate::{
     Cli, CliApproval, CliError, CliResult, StoreAuditSink, StoreEvidenceSink, output_exporter_for,
 };
 use clap::{Args, Subcommand};
+use rustysec_core::methodology::{
+    EngagementType, ProgramRules, SessionDefinition, is_active_risk, parse_impact,
+};
 use rustysec_core::{Autonomy, Mode, RiskClass};
 use rustysec_providers::{
     CompletionRequest, LlmProvider, Message, OpenAiCompatibleProvider, ProviderSettings,
@@ -90,6 +93,29 @@ pub struct HuntOptions {
     /// executing tools or writing intents
     #[arg(long = "plan-only")]
     pub plan_only: bool,
+    /// Engagement type (BM-1): bug-bounty|red-team|pentest|
+    /// internal-audit|lab|learn. Required when the engagement has
+    /// none set; hunt refuses active intents until it is confirmed.
+    #[arg(long = "type")]
+    pub engagement_type: Option<String>,
+    /// Define (BM-4): target feature/domain for this session,
+    /// e.g. --define checkout --impact ato --select idor,race --route deep
+    #[arg(long = "define")]
+    pub define: Option<String>,
+    /// Intended impact: confidentiality|integrity|
+    /// availability-app-level|ato|rce
+    #[arg(long = "impact")]
+    pub impact: Option<String>,
+    /// Select 1-2 vuln classes, comma-separated (planner constrained)
+    #[arg(long = "select")]
+    pub select: Option<String>,
+    /// Route: wide|deep
+    #[arg(long = "route")]
+    pub route: Option<String>,
+    /// Explicit reason when this session redefines/widens the
+    /// previous Define/Select (recorded in the exploration graph)
+    #[arg(long = "widen-reason")]
+    pub widen_reason: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -311,6 +337,58 @@ pub struct PlannerInput {
     pub existing_intent_keys: BTreeSet<String>,
     pub now_epoch: i64,
     pub budget_cap: Option<u64>,
+    /// bb-methodology Wave A: None = unset, active intents refused.
+    pub engagement_type: Option<String>,
+    pub program: ProgramRules,
+    /// Define/Select/Execute constraint for this session (BM-4).
+    pub session: Option<SessionDefinition>,
+}
+
+/// Wave A planner constraint (BM-1/BM-4 + program rules), shared by
+/// the deterministic planner and LLM-proposal validation. Storage
+/// re-enforces the same rules at proposal time.
+pub fn methodology_allows(input: &PlannerInput, proposal: &IntentProposal) -> bool {
+    if is_active_risk(&proposal.risk_class) && input.engagement_type.is_none() {
+        return false;
+    }
+    if let Some(class) = &proposal.vuln_class {
+        if input.program.class_ineligible(class) {
+            return false;
+        }
+        if let Some(def) = &input.session
+            && !def.selects(class)
+        {
+            return false;
+        }
+    }
+    for identifier in [
+        Some(proposal.kind.as_str()),
+        proposal.vuln_class.as_deref(),
+        proposal.skill_ref.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if input.program.technique_prohibited(identifier) {
+            return false;
+        }
+    }
+    if let Some(def) = &input.session
+        && proposal.vuln_class.is_none()
+        && def.route == "deep"
+        && is_active_risk(&proposal.risk_class)
+        && !matches!(proposal.kind.as_str(), "chain" | "report")
+    {
+        let on_target = proposal
+            .asset_id
+            .as_deref()
+            .and_then(|id| input.assets.iter().find(|a| a.id == id))
+            .is_some_and(|asset| def.asset_on_target(&asset.canonical));
+        if !on_target {
+            return false;
+        }
+    }
+    true
 }
 
 fn skill_for(input: &PlannerInput, candidates: &[String]) -> Option<String> {
@@ -892,6 +970,8 @@ pub fn plan_deterministic(input: &PlannerInput, limit: usize) -> Vec<PlannedInte
         });
     }
 
+    // Wave A: mode gate + program rules + Define/Select constraint.
+    out.retain(|plan| methodology_allows(input, &plan.proposal));
     apply_transparent_scores(input, &mut out);
     out.sort_by(|a, b| {
         b.proposal
@@ -1312,7 +1392,15 @@ pub fn build_digest(input: &PlannerInput, counts_line: &str) -> String {
         .collect();
     loop {
         let digest = format!(
-            "engagement counts: {counts_line}\nauth_state: {}\navailable typed tools (Rust maps intents to these; you cannot name tools or arguments): {}\nassets (id kind canonical):\n{}\ncoverage gaps (asset_id class state):\n{}\nunverified findings:\n{}",
+            "engagement_type: {}\ndefine/select/route: {}\nineligible_classes: {}\nprohibited_techniques: {}\nengagement counts: {counts_line}\nauth_state: {}\navailable typed tools (Rust maps intents to these; you cannot name tools or arguments): {}\nassets (id kind canonical):\n{}\ncoverage gaps (asset_id class state):\n{}\nunverified findings:\n{}",
+            input.engagement_type.as_deref().unwrap_or("unset"),
+            input
+                .session
+                .as_ref()
+                .map(|d| d.summary_line())
+                .unwrap_or_else(|| "unset".into()),
+            input.program.ineligible_classes.join(","),
+            input.program.prohibited_techniques.join(","),
             input.auth_state,
             input
                 .available_tools
@@ -1541,6 +1629,17 @@ pub fn validate_llm_proposals(
         apply_transparent_scores(input, &mut accepted_one);
         accepted.extend(accepted_one);
     }
+    accepted.retain(|plan| {
+        if methodology_allows(input, &plan.proposal) {
+            true
+        } else {
+            rejected.push(format!(
+                "intent {} ({:?}) violates engagement_type/program/Define-Select constraints",
+                plan.proposal.kind, plan.proposal.vuln_class
+            ));
+            false
+        }
+    });
     LlmPlanOutcome {
         accepted,
         rejected,
@@ -1663,6 +1762,8 @@ pub struct WorkerContext {
     pub touched: Arc<Mutex<Touched>>,
     /// Operator output documents, shared across workers.
     pub output_exporter: Option<Arc<OutputExporter>>,
+    /// Wave A program rules enforced by the policy gate.
+    pub program: ProgramRules,
 }
 
 fn finish(
@@ -1862,6 +1963,7 @@ pub fn execute_intent(ctx: &WorkerContext, worker: &str, intent: &IntentRow) {
         }),
     );
     gate.set_task(&ctx.task_id);
+    gate.set_program(Some(ctx.program.clone()));
     gate.set_intent(Some(intent.id.clone()));
     gate.set_graph_sink(Box::new(StoreGraphSink {
         store: ctx.store.clone(),
@@ -2123,7 +2225,16 @@ fn planner_input(
     skill_names: &BTreeSet<String>,
     auth_state: &str,
     has_second_auth: bool,
+    session_override: Option<SessionDefinition>,
 ) -> CliResult<PlannerInput> {
+    let engagement = store.get_engagement(engagement_id).map_err(storage_err)?;
+    let session = match session_override {
+        Some(def) => Some(def),
+        None => store
+            .latest_hunt_session(engagement_id)
+            .map_err(storage_err)?
+            .map(|row| row.definition),
+    };
     let now_epoch = rustysec_tools::cache::now_epoch_seconds() as i64;
     let existing_intent_keys = store
         .list_intents(Some(engagement_id), None, 100_000)
@@ -2164,6 +2275,9 @@ fn planner_input(
         has_second_auth,
         now_epoch,
         budget_cap,
+        engagement_type: engagement.engagement_type,
+        program: engagement.program,
+        session,
     })
 }
 
@@ -2216,6 +2330,11 @@ pub struct HuntSummary {
     pub schema_version: String,
     pub engagement_id: String,
     pub engagement: String,
+    /// bb-methodology Wave A header (BM-1/BM-4).
+    pub engagement_type: String,
+    pub notes_first_line: String,
+    pub definition: SessionDefinition,
+    pub platform: Option<String>,
     pub session_id: String,
     pub planner: String,
     pub autonomy: String,
@@ -2350,16 +2469,32 @@ pub fn hunt_command(cli: &Cli, args: &HuntArgs) -> CliResult<u8> {
         let store = store.lock().unwrap();
         match store.get_engagement(&engagement_ref) {
             Ok(eng) => eng,
-            Err(_) if resume_ref.is_none() && !options.plan_only => store
-                .create_engagement(
-                    &engagement_ref,
-                    &scope.hash,
-                    scope.name.as_deref(),
-                    mode.as_str(),
-                    autonomy.as_str(),
-                    cli.budget_tokens,
-                )
-                .map_err(storage_err)?,
+            Err(_) if resume_ref.is_none() && !options.plan_only => {
+                // Wave A: type from --type or the scope file; absent
+                // both, the engagement is created unset and the gate
+                // below asks once (never guessed).
+                let declared_type = options
+                    .engagement_type
+                    .clone()
+                    .or_else(|| scope.engagement_type.clone());
+                let create_mode = declared_type
+                    .as_deref()
+                    .and_then(|raw| raw.parse::<EngagementType>().ok())
+                    .map(|kind| kind.mode_str().to_string())
+                    .unwrap_or_else(|| mode.as_str().to_string());
+                store
+                    .create_engagement_typed(
+                        &engagement_ref,
+                        &scope.hash,
+                        scope.name.as_deref(),
+                        &create_mode,
+                        autonomy.as_str(),
+                        cli.budget_tokens,
+                        declared_type.as_deref(),
+                        scope.program.as_ref().unwrap_or(&ProgramRules::default()),
+                    )
+                    .map_err(storage_err)?
+            }
             Err(e) => return Err(storage_err(e)),
         }
     };
@@ -2404,6 +2539,131 @@ pub fn hunt_command(cli: &Cli, args: &HuntArgs) -> CliResult<u8> {
     } else {
         engagement.budget_tokens
     };
+
+    // bb-methodology Wave A mode gate (BM-1/BM-2): --type confirms or
+    // sets the engagement type; unset refuses active hunt work and
+    // asks once, proposing bug-bounty discipline.
+    let engagement = if let Some(raw) = &options.engagement_type {
+        let parsed: EngagementType = raw.parse().map_err(|e: String| CliError::new(2, e))?;
+        if engagement.engagement_type.as_deref() != Some(parsed.as_str()) {
+            store
+                .lock()
+                .unwrap()
+                .set_engagement_type(&engagement.id, parsed.as_str())
+                .map_err(storage_err)?
+        } else {
+            engagement
+        }
+    } else if engagement.engagement_type.is_none() {
+        if let Some(declared) = &scope.engagement_type {
+            store
+                .lock()
+                .unwrap()
+                .set_engagement_type(&engagement.id, declared)
+                .map_err(storage_err)?
+        } else {
+            return Err(CliError::new(
+                3,
+                format!(
+                    "engagement '{}' has no engagement_type set; hunt refuses active intents until it is confirmed.                      Which is it: bug-bounty|red-team|pentest|internal-audit|lab|learn?                      Ambiguous instructions propose bug-bounty discipline (most validation-strict) but still ask —                      confirm with: rustysec hunt --engagement {} --type bug-bounty --define <target> --impact <impact> --select <class[,class]> --route wide|deep. Zero provider calls made.",
+                    engagement.name, engagement.name
+                ),
+            ));
+        }
+    } else {
+        engagement
+    };
+    let engagement_type: EngagementType = engagement
+        .engagement_type
+        .as_deref()
+        .unwrap_or("bug-bounty")
+        .parse()
+        .unwrap_or(EngagementType::BugBounty);
+    let mode: Mode = match &cli.mode {
+        Some(_) => mode,
+        None => engagement_type.mode_str().parse().unwrap_or(mode),
+    };
+    // Define/Select/Execute (BM-4/BM-5): flags define this session;
+    // no flags reuses the latest recorded definition; neither is an
+    // error asking for the definition. Widening needs a reason.
+    let definition_flags_present = options.define.is_some()
+        || options.impact.is_some()
+        || options.select.is_some()
+        || options.route.is_some();
+    let definition: SessionDefinition = if definition_flags_present {
+        let (Some(target), Some(impact), Some(select), Some(route)) = (
+            &options.define,
+            &options.impact,
+            &options.select,
+            &options.route,
+        ) else {
+            return Err(CliError::new(
+                2,
+                "Define/Select requires all of --define <target> --impact <confidentiality|integrity|availability-app-level|ato|rce> --select <class[,class]> --route wide|deep",
+            ));
+        };
+        let def = SessionDefinition {
+            target: target.clone(),
+            impact: parse_impact(impact).map_err(|e| CliError::new(2, e))?,
+            selected_classes: select
+                .split(',')
+                .map(|c| c.trim().to_ascii_lowercase())
+                .filter(|c| !c.is_empty())
+                .collect(),
+            route: route.trim().to_ascii_lowercase(),
+        };
+        def.validate().map_err(|e| CliError::new(2, e))?;
+        def
+    } else {
+        match store
+            .lock()
+            .unwrap()
+            .latest_hunt_session(&engagement.id)
+            .map_err(storage_err)?
+        {
+            Some(row) => row.definition,
+            None => {
+                return Err(CliError::new(
+                    2,
+                    format!(
+                        "hunt session needs Define/Select/Execute (BM-4): rustysec hunt --engagement {} --define <target-feature> --impact <confidentiality|integrity|availability-app-level|ato|rce> --select <class[,class]> --route wide|deep. Zero provider calls made.",
+                        engagement.name
+                    ),
+                ));
+            }
+        }
+    };
+    {
+        // Widening check up front (also enforced at record time);
+        // plan-only validates without writing.
+        let latest = store
+            .lock()
+            .unwrap()
+            .latest_hunt_session(&engagement.id)
+            .map_err(storage_err)?;
+        if let Some(prev) = &latest
+            && prev.definition != definition
+            && options
+                .widen_reason
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+        {
+            return Err(CliError::new(
+                2,
+                "session redefinition/widening requires --widen-reason <why> (recorded in the exploration graph, BM-4); previous definition stays in force",
+            ));
+        }
+        for class in &definition.selected_classes {
+            if engagement.program.class_ineligible(class) {
+                return Err(CliError::new(
+                    3,
+                    format!("selected class '{class}' is ineligible under the program rules"),
+                ));
+            }
+        }
+    }
 
     // Auth profile (operator-only; material never model-visible).
     let (auth_material, auth_state) = match &options.auth {
@@ -2487,6 +2747,7 @@ pub fn hunt_command(cli: &Cli, args: &HuntArgs) -> CliResult<u8> {
                 &skill_names,
                 &auth_state,
                 has_second_auth,
+                Some(definition.clone()),
             )?
         };
         let planned = plan_deterministic(&input, options.max_intents as usize);
@@ -2516,6 +2777,10 @@ pub fn hunt_command(cli: &Cli, args: &HuntArgs) -> CliResult<u8> {
                 serde_json::json!({
                     "schema_version": "hunt-plan/v1",
                     "engagement": engagement.name,
+                    "engagement_type": engagement_type.as_str(),
+                    "notes_first_line": engagement_type.notes_first_line(),
+                    "definition": definition,
+                    "platform": engagement.program.platform,
                     "planner": options.planner,
                     "planner_tokens": 0,
                     "rate_per_second": rate,
@@ -2531,6 +2796,8 @@ pub fn hunt_command(cli: &Cli, args: &HuntArgs) -> CliResult<u8> {
                 })
             );
         } else {
+            println!("{}", engagement_type.notes_first_line());
+            println!("  {}", definition.summary_line());
             println!(
                 "hunt plan for '{}' (deterministic, 0 planner tokens, rate {rate} req/s):",
                 engagement.name
@@ -2599,6 +2866,14 @@ pub fn hunt_command(cli: &Cli, args: &HuntArgs) -> CliResult<u8> {
         let _ = store.set_session_scope_hash(&session_id, Some(&scope.hash));
         let _ = store.rename_session(&session_id, Some(&format!("hunt {}", engagement.name)));
         let _ = store.link_session_engagement(&session_id, &engagement.id);
+        // Define/Select/Execute record for this hunt session (BM-4);
+        // widening was reason-checked above and is re-checked here.
+        let _ = store.define_hunt_session(
+            &engagement.id,
+            Some(&session_id),
+            &definition,
+            options.widen_reason.as_deref(),
+        );
         let project = store
             .ensure_project(&scope.hash, "scope", None)
             .ok()
@@ -2613,6 +2888,9 @@ pub fn hunt_command(cli: &Cli, args: &HuntArgs) -> CliResult<u8> {
             event_type: "hunt_started".into(),
             detail_redacted_json: serde_json::json!({
                 "engagement_id": engagement.id, "planner": options.planner,
+                "engagement_type": engagement_type.as_str(),
+                "notes_first_line": engagement_type.notes_first_line(),
+                "definition": definition,
                 "autonomy": autonomy.as_str(), "workers": options.workers,
                 "rate_per_second": rate, "budget_tokens": budget_cap,
                 "resume": resume_ref.is_some(), "approvals_carried": false,
@@ -2693,6 +2971,7 @@ pub fn hunt_command(cli: &Cli, args: &HuntArgs) -> CliResult<u8> {
         project_id,
         touched: touched.clone(),
         output_exporter: output_exporter_for(cli, cfg, Some(engagement.name.clone()))?,
+        program: engagement.program.clone(),
     });
 
     let prior_provider_tokens = store
@@ -2760,6 +3039,7 @@ pub fn hunt_command(cli: &Cli, args: &HuntArgs) -> CliResult<u8> {
                 &skill_names,
                 &auth_state,
                 has_second_auth,
+                Some(definition.clone()),
             )?
         };
         let remaining_intents = options
@@ -2914,6 +3194,10 @@ pub fn hunt_command(cli: &Cli, args: &HuntArgs) -> CliResult<u8> {
         schema_version: "hunt-summary/v1".into(),
         engagement_id: engagement.id.clone(),
         engagement: engagement.name.clone(),
+        engagement_type: engagement_type.as_str().into(),
+        notes_first_line: engagement_type.notes_first_line(),
+        definition: definition.clone(),
+        platform: engagement.program.platform.clone(),
         session_id: session_id.clone(),
         planner: options.planner.clone(),
         autonomy: autonomy.as_str().into(),
@@ -2986,6 +3270,8 @@ pub fn hunt_command(cli: &Cli, args: &HuntArgs) -> CliResult<u8> {
             serde_json::to_string_pretty(&summary).unwrap_or_default()
         );
     } else if !cli.quiet {
+        println!("{}", summary.notes_first_line);
+        println!("  {}", summary.definition.summary_line());
         println!(
             "hunt '{}' stopped: {} ({} round(s), {} intent(s) executed: {} done, {} failed, {} blocked, {} awaiting approval)",
             summary.engagement,
@@ -3112,6 +3398,8 @@ mod tests {
                 asset: "https://www.example.com/item?id".into(),
                 asset_id: Some("a_ep".into()),
                 rule_id: None,
+                classification: "finding".into(),
+                control_mapping: None,
             }],
             available_tools: [
                 "subfinder_enum",
@@ -3133,6 +3421,9 @@ mod tests {
             existing_intent_keys: BTreeSet::new(),
             now_epoch: epoch_seconds("2026-12-11T01:00:00Z"),
             budget_cap: Some(100_000),
+            engagement_type: Some("bug-bounty".into()),
+            program: ProgramRules::default(),
+            session: None,
         }
     }
 
@@ -3183,6 +3474,59 @@ mod tests {
                     p.proposal.vuln_class.clone()
                 ))
                 .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn wave_a_planner_mode_gate_program_and_select_constraint() {
+        // Unset type: only passive/read-only intents survive.
+        let mut inp = input();
+        inp.engagement_type = None;
+        let planned = plan_deterministic(&inp, 50);
+        assert!(
+            planned
+                .iter()
+                .all(|p| !is_active_risk(&p.proposal.risk_class)),
+            "active intents refused until type set: {planned:?}"
+        );
+        assert!(!planned.is_empty(), "passive recon still planned");
+        // Select xss only: no idor/cve/misconfig class intents.
+        let mut inp = input();
+        inp.session = Some(SessionDefinition {
+            target: "www.example.com".into(),
+            impact: "ato".into(),
+            selected_classes: vec!["xss".into()],
+            route: "wide".into(),
+        });
+        let planned = plan_deterministic(&inp, 50);
+        assert!(
+            planned
+                .iter()
+                .all(|p| matches!(p.proposal.vuln_class.as_deref(), None | Some("xss"))),
+            "planner constrained to selected classes: {planned:?}"
+        );
+        // Ineligible xss + prohibited dalfox: xss intent gone.
+        inp.program.ineligible_classes = vec!["xss".into()];
+        let planned = plan_deterministic(&inp, 50);
+        assert!(
+            planned
+                .iter()
+                .all(|p| p.proposal.vuln_class.as_deref() != Some("xss"))
+        );
+        // Deep route off-target classless active work is dropped.
+        let mut inp = input();
+        inp.session = Some(SessionDefinition {
+            target: "checkout".into(),
+            impact: "integrity".into(),
+            selected_classes: vec!["xss".into()],
+            route: "deep".into(),
+        });
+        let planned = plan_deterministic(&inp, 50);
+        assert!(
+            planned.iter().all(|p| {
+                p.proposal.vuln_class.is_some() || !is_active_risk(&p.proposal.risk_class)
+            }),
+            "deep classless active off-target dropped: {planned:?}"
         );
     }
 

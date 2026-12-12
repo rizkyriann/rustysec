@@ -3,6 +3,7 @@
 
 pub mod config;
 pub mod coverage;
+pub mod methodology;
 pub mod redact;
 
 use std::fmt;

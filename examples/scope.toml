@@ -34,3 +34,16 @@ allowed_risk_classes = ["network-passive", "network-active"]
 
 # Optional per-target rate limit override (requests/minute).
 # rate_limit_per_target_per_minute = 30
+
+# bb-methodology Wave A (optional): engagement type + program model.
+# CLI --type / engagement program flags overlay these. Including them
+# changes the scope hash; omitting them keeps the legacy hash.
+# engagement_type = "bug-bounty"
+# [program]
+# platform = "hackerone"
+# ineligible_classes = ["open-redirect"]
+# prohibited_techniques = ["sqlmap"]
+# required_user_agent = "researcher-agent"
+# [[program.required_headers]]
+# name = "X-Bug-Bounty"
+# value = "researcher"

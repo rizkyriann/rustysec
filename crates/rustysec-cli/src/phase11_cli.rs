@@ -7,13 +7,124 @@
 
 use crate::phase6_cli::{open_store, storage_err};
 use crate::{Cli, CliError, CliResult};
-use clap::Subcommand;
+use clap::{Args, Subcommand};
+use rustysec_core::methodology::{EngagementType, ProgramRules, RequiredHeader};
 use rustysec_storage::{
     GraphIngest, IngestAsset, IngestCoverage, IngestEdge, IntentProposal, Store,
 };
 use rustysec_tools::observations::{GraphSink, GraphWrite, GraphWriteReport};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+
+/// bb-methodology Wave A program-model flags (migration 0007).
+#[derive(Args, Debug, Clone, Default)]
+pub struct ProgramArgs {
+    /// Platform: hackerone|bugcrowd|intigriti|immunefi|vdp|private|none
+    #[arg(long)]
+    pub platform: Option<String>,
+    /// Ineligible vuln class (repeatable or comma-separated)
+    #[arg(long = "ineligible")]
+    pub ineligible: Vec<String>,
+    /// Required request header 'Name: value' (repeatable)
+    #[arg(long = "required-header")]
+    pub required_header: Vec<String>,
+    /// Required User-Agent on active requests
+    #[arg(long = "required-user-agent")]
+    pub required_user_agent: Option<String>,
+    /// Test-account rules (free text, recorded)
+    #[arg(long = "test-account-rules")]
+    pub test_account_rules: Option<String>,
+    /// Prohibited technique slug (repeatable or comma-separated)
+    #[arg(long = "prohibited")]
+    pub prohibited: Vec<String>,
+    /// Severity/reward table (free text or JSON, recorded)
+    #[arg(long = "severity-reward")]
+    pub severity_reward: Option<String>,
+    /// Disclosure/embargo notes
+    #[arg(long)]
+    pub disclosure: Option<String>,
+    /// Testing window start (YYYY-MM-DD or RFC3339)
+    #[arg(long = "testing-window-start")]
+    pub testing_window_start: Option<String>,
+    /// Testing window end (YYYY-MM-DD or RFC3339)
+    #[arg(long = "testing-window-end")]
+    pub testing_window_end: Option<String>,
+    /// Rules-of-engagement notes (free text; never model authority)
+    #[arg(long)]
+    pub roe: Option<String>,
+}
+
+impl ProgramArgs {
+    /// Overlay these flags onto a base program (scope-file program).
+    pub fn apply(&self, base: &ProgramRules) -> Result<ProgramRules, CliError> {
+        let split = |values: &[String]| -> Vec<String> {
+            values
+                .iter()
+                .flat_map(|v| {
+                    v.split(',')
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .collect::<Vec<_>>()
+                })
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
+        let mut headers = base.required_headers.clone();
+        for raw in &self.required_header {
+            let (name, value) = raw.split_once(':').ok_or_else(|| {
+                CliError::new(
+                    2,
+                    format!("--required-header expects 'Name: value', got '{raw}'"),
+                )
+            })?;
+            headers.retain(|h| !h.name.eq_ignore_ascii_case(name.trim()));
+            headers.push(RequiredHeader {
+                name: name.trim().to_string(),
+                value: value.trim().to_string(),
+            });
+        }
+        let program = ProgramRules {
+            platform: self.platform.clone().or_else(|| base.platform.clone()),
+            ineligible_classes: if self.ineligible.is_empty() {
+                base.ineligible_classes.clone()
+            } else {
+                split(&self.ineligible)
+            },
+            required_headers: headers,
+            required_user_agent: self
+                .required_user_agent
+                .clone()
+                .or_else(|| base.required_user_agent.clone()),
+            test_account_rules: self
+                .test_account_rules
+                .clone()
+                .or_else(|| base.test_account_rules.clone()),
+            prohibited_techniques: if self.prohibited.is_empty() {
+                base.prohibited_techniques.clone()
+            } else {
+                split(&self.prohibited)
+            },
+            severity_reward: self
+                .severity_reward
+                .clone()
+                .or_else(|| base.severity_reward.clone()),
+            disclosure_notes: self
+                .disclosure
+                .clone()
+                .or_else(|| base.disclosure_notes.clone()),
+            testing_window_start: self
+                .testing_window_start
+                .clone()
+                .or_else(|| base.testing_window_start.clone()),
+            testing_window_end: self
+                .testing_window_end
+                .clone()
+                .or_else(|| base.testing_window_end.clone()),
+            roe_notes: self.roe.clone().or_else(|| base.roe_notes.clone()),
+        };
+        program.validate().map_err(|e| CliError::new(2, e))?;
+        Ok(program)
+    }
+}
 
 #[derive(Subcommand, Debug)]
 pub enum EngagementAction {
@@ -28,6 +139,39 @@ pub enum EngagementAction {
         /// Engagement token budget cap (intents must fit)
         #[arg(long = "budget-tokens")]
         budget_tokens: Option<u64>,
+        /// Engagement type (BM-1): bug-bounty|red-team|pentest|
+        /// internal-audit|lab|learn. Omit only to leave unset:
+        /// hunt then asks once (proposing bug-bounty) and refuses
+        /// active intents until confirmed.
+        #[arg(long = "type")]
+        engagement_type: Option<String>,
+        #[command(flatten)]
+        program: ProgramArgs,
+    },
+    /// Set/confirm the engagement type (BM-1 ask-once resolution)
+    SetType {
+        engagement: String,
+        /// bug-bounty|red-team|pentest|internal-audit|lab|learn
+        #[arg(long = "type")]
+        engagement_type: String,
+    },
+    /// Replace/update the program model (RoE enforcement fields)
+    Program {
+        engagement: String,
+        #[command(flatten)]
+        program: ProgramArgs,
+    },
+    /// Define/Select/Execute hunt-session records (BM-4)
+    Sessions {
+        engagement: String,
+        #[arg(long, default_value_t = 20)]
+        limit: u64,
+    },
+    /// Hygiene context observations (BM-3: context, never findings)
+    Context {
+        engagement: String,
+        #[arg(long, default_value_t = 100)]
+        limit: u64,
     },
     /// List engagements
     List {
@@ -166,6 +310,8 @@ pub fn engagement_command(cli: &Cli, action: &EngagementAction) -> CliResult<u8>
             name,
             scope_file,
             budget_tokens,
+            engagement_type,
+            program,
         } => {
             let scope_path = scope_file
                 .clone()
@@ -204,38 +350,65 @@ pub fn engagement_command(cli: &Cli, action: &EngagementAction) -> CliResult<u8>
                     format!("invalid scope file {}: {e}", scope_path.display()),
                 )
             })?;
-            let mode = cli
-                .mode
+            // Wave A: type from --type, else scope-file declaration,
+            // else unset (hunt asks once, proposing bug-bounty).
+            let declared_type = engagement_type
                 .clone()
-                .unwrap_or_else(|| loaded.config.agent.mode.clone());
+                .or_else(|| scope.engagement_type.clone());
+            let parsed_type = match &declared_type {
+                Some(raw) => Some(
+                    raw.parse::<EngagementType>()
+                        .map_err(|e| CliError::new(2, e))?,
+                ),
+                None => None,
+            };
+            let mode = parsed_type
+                .map(|kind| kind.mode_str().to_string())
+                .unwrap_or_else(|| {
+                    cli.mode
+                        .clone()
+                        .unwrap_or_else(|| loaded.config.agent.mode.clone())
+                });
             let autonomy = cli
                 .autonomy
                 .clone()
                 .unwrap_or_else(|| loaded.config.agent.autonomy.clone());
+            let program_rules =
+                program.apply(scope.program.as_ref().unwrap_or(&ProgramRules::default()))?;
             let eng = store
-                .create_engagement(
+                .create_engagement_typed(
                     name,
                     &scope.hash,
                     scope.name.as_deref(),
                     &mode,
                     &autonomy,
                     *budget_tokens,
+                    parsed_type.map(|kind| kind.as_str()),
+                    &program_rules,
                 )
                 .map_err(storage_err)?;
             if cli.json {
                 print_json(&serde_json::to_value(&eng).unwrap_or_default());
             } else {
+                match &eng.engagement_type {
+                    Some(kind) => println!("engagement_type: {kind}"),
+                    None => println!(
+                        "engagement_type: unset — which is it: bug-bounty|red-team|pentest|internal-audit|lab|learn?                          Ambiguous instructions propose bug-bounty discipline but still ask; confirm with:                          rustysec engagement set-type {} --type bug-bounty (hunt refuses active intents until set)",
+                        eng.name
+                    ),
+                }
                 println!(
-                    "engagement {} '{}' created (scope {} hash {}…, mode {}, autonomy {})",
+                    "engagement {} '{}' created (scope {} hash {}…, mode {}, autonomy {}, platform {})",
                     eng.id,
                     eng.name,
                     eng.scope_label.as_deref().unwrap_or("unnamed"),
                     &eng.scope_hash[..12.min(eng.scope_hash.len())],
                     eng.mode,
-                    eng.autonomy
+                    eng.autonomy,
+                    eng.program.platform.as_deref().unwrap_or("none")
                 );
                 println!(
-                    "bind runs with: rustysec scan <target> --scope <scope.toml> --engagement {}",
+                    "hunt with: rustysec hunt --scope <scope.toml> --engagement {} --define <target> --impact <impact> --select <class[,class]> --route wide|deep",
                     eng.name
                 );
             }
@@ -253,10 +426,11 @@ pub fn engagement_command(cli: &Cli, action: &EngagementAction) -> CliResult<u8>
                 for eng in &rows {
                     let counts = store.engagement_counts(&eng.id).map_err(storage_err)?;
                     println!(
-                        "{}  {:<24} {:<8} mode={} autonomy={} assets={} coverage_tested={} intents_open={} scope={}…",
+                        "{}  {:<24} {:<8} type={} mode={} autonomy={} assets={} coverage_tested={} intents_open={} scope={}…",
                         eng.id,
                         eng.name,
                         eng.status,
+                        eng.engagement_type.as_deref().unwrap_or("unset"),
                         eng.mode,
                         eng.autonomy,
                         counts.assets,
@@ -274,7 +448,35 @@ pub fn engagement_command(cli: &Cli, action: &EngagementAction) -> CliResult<u8>
             if cli.json {
                 print_json(&serde_json::json!({"engagement": eng, "counts": counts}));
             } else {
+                match &eng.engagement_type {
+                    Some(kind) => println!("engagement_type: {kind}"),
+                    None => println!(
+                        "engagement_type: unset (hunt refuses active intents; confirm: rustysec engagement set-type {} --type bug-bounty|red-team|pentest|internal-audit|lab|learn)",
+                        eng.name
+                    ),
+                }
                 println!("engagement {} '{}' [{}]", eng.id, eng.name, eng.status);
+                println!(
+                    "  program: platform={} ineligible={} prohibited={} required_headers={} required_user_agent={} testing_window={}..{}",
+                    eng.program.platform.as_deref().unwrap_or("none"),
+                    eng.program.ineligible_classes.join(","),
+                    eng.program.prohibited_techniques.join(","),
+                    eng.program
+                        .required_headers
+                        .iter()
+                        .map(|h| h.name.clone())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    eng.program
+                        .required_user_agent
+                        .as_deref()
+                        .unwrap_or("(none)"),
+                    eng.program.testing_window_start.as_deref().unwrap_or(""),
+                    eng.program.testing_window_end.as_deref().unwrap_or("")
+                );
+                if let Ok(Some(session)) = store.latest_hunt_session(&eng.id) {
+                    println!("  {}", session.definition.summary_line());
+                }
                 println!(
                     "  scope: {} (hash {}…)",
                     eng.scope_label.as_deref().unwrap_or("unnamed"),
@@ -289,7 +491,7 @@ pub fn engagement_command(cli: &Cli, action: &EngagementAction) -> CliResult<u8>
                         .unwrap_or_else(|| "(none)".into())
                 );
                 println!(
-                    "  assets={} edges={} exploration={} intents={} (open {}) coverage_cells={} tested={} findings={}",
+                    "  assets={} edges={} exploration={} intents={} (open {}) coverage_cells={} tested={} findings={} context={} hunt_sessions={}",
                     counts.assets,
                     counts.edges,
                     counts.exploration,
@@ -297,7 +499,9 @@ pub fn engagement_command(cli: &Cli, action: &EngagementAction) -> CliResult<u8>
                     counts.intents_open,
                     counts.coverage_cells,
                     counts.coverage_tested,
-                    counts.findings
+                    counts.findings,
+                    counts.context_observations,
+                    counts.hunt_sessions
                 );
                 if let Ok(syn) = rustysec_report::synthesis::from_store(&store, &eng.id) {
                     println!(
@@ -313,6 +517,100 @@ pub fn engagement_command(cli: &Cli, action: &EngagementAction) -> CliResult<u8>
                     );
                 }
                 println!("  created={} updated={}", eng.created_at, eng.updated_at);
+            }
+            Ok(0)
+        }
+        EngagementAction::SetType {
+            engagement,
+            engagement_type,
+        } => {
+            let eng = store
+                .set_engagement_type(engagement, engagement_type)
+                .map_err(storage_err)?;
+            if cli.json {
+                print_json(&serde_json::to_value(&eng).unwrap_or_default());
+            } else {
+                println!(
+                    "engagement_type: {}",
+                    eng.engagement_type.as_deref().unwrap_or("unset")
+                );
+                println!("engagement '{}' type confirmed", eng.name);
+            }
+            Ok(0)
+        }
+        EngagementAction::Program {
+            engagement,
+            program,
+        } => {
+            let eng = store.get_engagement(engagement).map_err(storage_err)?;
+            let rules = program.apply(&eng.program)?;
+            let eng = store.update_program(&eng.id, &rules).map_err(storage_err)?;
+            if cli.json {
+                print_json(&serde_json::to_value(&eng).unwrap_or_default());
+            } else {
+                println!(
+                    "program updated for '{}': platform={} ineligible={} prohibited={} required_headers={}",
+                    eng.name,
+                    eng.program.platform.as_deref().unwrap_or("none"),
+                    eng.program.ineligible_classes.join(","),
+                    eng.program.prohibited_techniques.join(","),
+                    eng.program
+                        .required_headers
+                        .iter()
+                        .map(|h| h.name.clone())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
+            }
+            Ok(0)
+        }
+        EngagementAction::Sessions { engagement, limit } => {
+            let eng = store.get_engagement(engagement).map_err(storage_err)?;
+            let rows = store
+                .list_hunt_sessions(&eng.id, *limit)
+                .map_err(storage_err)?;
+            if cli.json {
+                print_json(&serde_json::json!({"hunt_sessions": rows}));
+            } else if rows.is_empty() {
+                println!(
+                    "no hunt sessions recorded (define one via hunt --define … --select … --route …)"
+                );
+            } else {
+                for row in &rows {
+                    println!("{}", row.notes_first_line);
+                    println!(
+                        "  {} {} created={}{}",
+                        row.id,
+                        row.definition.summary_line(),
+                        row.created_at,
+                        row.widening_reason
+                            .as_deref()
+                            .map(|r| format!(" widening_reason={r}"))
+                            .unwrap_or_default()
+                    );
+                }
+            }
+            Ok(0)
+        }
+        EngagementAction::Context { engagement, limit } => {
+            let eng = store.get_engagement(engagement).map_err(storage_err)?;
+            let rows = store
+                .list_context_observations(&eng.id, *limit)
+                .map_err(storage_err)?;
+            if cli.json {
+                print_json(&serde_json::json!({"context_observations": rows}));
+            } else if rows.is_empty() {
+                println!("no context observations");
+            } else {
+                for row in &rows {
+                    println!(
+                        "{} [context] {} on {} class={}",
+                        row.id,
+                        row.title,
+                        row.asset,
+                        row.vuln_class.as_deref().unwrap_or("-")
+                    );
+                }
             }
             Ok(0)
         }

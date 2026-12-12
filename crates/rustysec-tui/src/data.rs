@@ -86,6 +86,11 @@ pub struct EngagementData {
     pub selected: Option<String>,
     pub synthesis: Option<EngagementSynthesis>,
     pub proof: Vec<ProofView>,
+    /// bb-methodology Wave A Engage header (BM-1/BM-4): first line
+    /// of hunt notes + Define/Select/route of the latest session.
+    pub engagement_type: Option<String>,
+    pub platform: Option<String>,
+    pub definition_line: Option<String>,
 }
 
 /// Findings + Wave D knowledge bundle (prioritization/coverage).
@@ -594,11 +599,28 @@ impl Loader {
             }
             None => (None, Vec::new()),
         };
+        let (engagement_type, platform, definition_line) = match &chosen {
+            Some(name) => match store.get_engagement(name) {
+                Ok(eng) => {
+                    let definition_line = store
+                        .latest_hunt_session(&eng.id)
+                        .ok()
+                        .flatten()
+                        .map(|row| row.definition.summary_line());
+                    (eng.engagement_type, eng.program.platform, definition_line)
+                }
+                Err(_) => (None, None, None),
+            },
+            None => (None, None, None),
+        };
         Ok(EngagementData {
             engagements,
             selected: chosen,
             synthesis,
             proof,
+            engagement_type,
+            platform,
+            definition_line,
         })
     }
 

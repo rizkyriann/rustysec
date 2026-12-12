@@ -1943,6 +1943,27 @@ impl Store {
         let old = self
             .finding_by_id_conn(&tx, &id)?
             .ok_or_else(|| StorageError::NotFound(format!("finding {id}")))?;
+        // BM-3: context observations are never promoted to findings;
+        // internal-audit findings need a control mapping first.
+        if matches!(status, "validated" | "reported" | "resolved") {
+            let (classification, control_mapping): (String, Option<String>) = tx.query_row(
+                "SELECT classification, control_mapping FROM findings WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if classification == "context" {
+                return Err(validation(
+                    "hygiene context observation cannot be promoted to a finding in this                      engagement type (BM-3); demonstrate impact and record a new finding",
+                ));
+            }
+            if classification == "needs-control-mapping"
+                && control_mapping.as_deref().unwrap_or("").trim().is_empty()
+            {
+                return Err(validation(
+                    "internal-audit finding requires a control mapping before promotion (BM-3)",
+                ));
+            }
+        }
         if old.status != status && !legal_transition(&old.status, status) {
             if !force {
                 return Err(validation(format!(
@@ -3341,7 +3362,7 @@ mod tests {
         let verify = store.audit_verify().unwrap();
         assert!(verify.ok, "{verify:?}");
         assert_eq!(verify.pre_chain, 2);
-        assert_eq!(verify.chained, 3); // 0004 genesis + 0005 + 0006 migration events
+        assert_eq!(verify.chained, 4); // 0004 genesis + 0005 + 0006 + 0007 migration events
         // Idempotent reopen.
         drop(store);
         let store = Store::open(&path).unwrap();

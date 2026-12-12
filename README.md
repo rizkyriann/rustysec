@@ -251,8 +251,18 @@ rustysec auth forget dvwa-lab
 
 ### Engagement graph and coverage (Phase 11 Wave A)
 
-- `rustysec engagement new --name <name> --scope-file scope.toml`
-  binds durable hunting state to a scope hash. Bind runs with
+- `rustysec engagement new --name <name> --scope-file scope.toml
+  --type bug-bounty --platform hackerone` binds durable hunting
+  state to a scope hash. bb-methodology Wave A: engagement-type gate
+  (active intents refused until set; ambiguous asks once proposing
+  bug-bounty), program model (ineligible classes, prohibited
+  techniques, required headers/UA, testing window — enforced by
+  planner/storage/policy), hygiene-as-context in bug-bounty mode
+  (finding in red-team/pentest, control mapping for internal-audit),
+  and Define/Select/Execute hunt sessions
+  (`hunt --define <target> --impact ato --select idor,xss --route wide`;
+  widening needs `--widen-reason`). See
+  [docs/methodology.md](docs/methodology.md). Bind runs with
   `scan|chat|audit --engagement <name>` (scope-hash mismatch exits 3
   before any provider/tool call).
 - All 11 adapters emit **pre-cap parser observations**; Rust writes
@@ -270,7 +280,7 @@ rustysec auth forget dvwa-lab
   never pre-approves tool calls (intrusive stays approve-each).
   See [docs/graph.md](docs/graph.md).
 - **Planner–worker hunt loop (Wave B):**
-  `rustysec hunt --scope scope.toml --engagement <name>` runs a
+  `rustysec hunt --scope scope.toml --engagement <name> --define <target> --impact <impact> --select <class[,class]> --route wide|deep` runs a
   deterministic coverage-driven planner (**zero LLM tokens** for
   routine next-step decisions, no API key needed) dispatching
   typed intents to ≤3 workers through the full policy gate —

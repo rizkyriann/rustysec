@@ -269,9 +269,11 @@ fn draw_engagement(frame: &mut Frame, app: &App, area: Rect) {
             vec![
                 Line::from("no engagements yet"),
                 Line::from(
-                    "create one: rustysec engagement new --name <name> --scope-file scope.toml",
+                    "create one: rustysec engagement new --name <name> --scope-file scope.toml --type bug-bounty",
                 ),
-                Line::from("then: rustysec hunt --scope scope.toml --engagement <name>"),
+                Line::from(
+                    "then: rustysec hunt --scope scope.toml --engagement <name> --define <target> --impact ato --select idor --route wide",
+                ),
                 Line::from("browsing spends zero tokens"),
             ],
             0,
@@ -383,6 +385,25 @@ fn draw_engagement(frame: &mut Frame, app: &App, area: Rect) {
         .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
         .split(area);
     let mut summary: Vec<Line> = Vec::new();
+    // Wave A header: engagement type is the first line (BM-1),
+    // then Define/Select/route (BM-4/BM-5).
+    summary.push(Line::from(Span::styled(
+        match &data.engagement_type {
+            Some(kind) => format!("engagement_type: {}", sanitize_line(kind)),
+            None => "engagement_type: unset — hunt refuses active intents until confirmed (engagement set-type)".to_string(),
+        },
+        app.theme.title,
+    )));
+    summary.push(Line::from(format!(
+        "{} · platform {}",
+        data.definition_line
+            .as_deref()
+            .map(sanitize_line)
+            .unwrap_or_else(
+                || "define/select/route: unset (hunt --define … --select … --route …)".into()
+            ),
+        data.platform.as_deref().unwrap_or("none")
+    )));
     summary.push(Line::from(format!(
         "engagement {} [{}] · assets {} ({}) · open intents {} ({} awaiting approval)",
         sanitize_line(&syn.engagement_name),
@@ -829,6 +850,15 @@ fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<L
                         sanitize_line(&syn.engagement_name),
                         status,
                         syn.assets_total
+                    )));
+                    lines.push(line(format!(
+                        "type {} · {}",
+                        app.engagement.engagement_type.as_deref().unwrap_or("unset"),
+                        app.engagement
+                            .definition_line
+                            .as_deref()
+                            .map(sanitize_line)
+                            .unwrap_or_else(|| "define/select unset".into())
                     )));
                     lines.push(line(format!(
                         "coverage {:.1}% tested ({}/{} cells, {} gaps)",

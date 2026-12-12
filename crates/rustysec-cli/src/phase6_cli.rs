@@ -135,6 +135,12 @@ pub enum FindingsAction {
     },
     /// Merge finding <other> into <survivor> (operator action)
     Merge { survivor: String, other: String },
+    /// Set the internal-audit control mapping (BM-3), e.g. "NIST AC-3"
+    ControlMapping {
+        id: String,
+        /// Control reference (PCI/ISO/NIST/GDPR…)
+        mapping: Vec<String>,
+    },
     /// Add an operator-created finding (status candidate)
     Add {
         #[arg(long)]
@@ -1432,10 +1438,18 @@ pub fn findings_command(cli: &Cli, action: &FindingsAction) -> CliResult<u8> {
                         f.title.chars().take(40).collect::<String>(),
                         f.seen_count,
                         f.status,
-                        if f.regressed_at.is_some() {
-                            " (regressed)"
-                        } else {
-                            ""
+                        match (
+                            f.regressed_at.is_some(),
+                            store
+                                .finding_classification(&f.id)
+                                .map(|(c, _)| c)
+                                .unwrap_or_else(|_| "finding".into())
+                                .as_str(),
+                        ) {
+                            (true, "finding") => " (regressed)".to_string(),
+                            (false, "finding") => String::new(),
+                            (true, class) => format!(" (regressed) [{class}]"),
+                            (false, class) => format!(" [{class}]"),
                         }
                     );
                 }
@@ -1464,6 +1478,13 @@ pub fn findings_command(cli: &Cli, action: &FindingsAction) -> CliResult<u8> {
                     "  severity={} confidence={} status={} asset={}",
                     row.severity, row.confidence, row.status, row.asset
                 );
+                if let Ok((classification, control)) = store.finding_classification(&row.id) {
+                    println!(
+                        "  classification={} control_mapping={}",
+                        classification,
+                        control.as_deref().unwrap_or("-")
+                    );
+                }
                 println!(
                     "  source={} rule={} seen=x{} first={} last={}{}",
                     row.source_class,
@@ -1557,6 +1578,19 @@ pub fn findings_command(cli: &Cli, action: &FindingsAction) -> CliResult<u8> {
                     finding_status(&store, id, status, evidence.as_deref(), notes.as_deref())?
                 );
             }
+            Ok(0)
+        }
+        FindingsAction::ControlMapping { id, mapping } => {
+            let mapping = mapping.join(" ");
+            store
+                .set_finding_control_mapping(id, &mapping)
+                .map_err(storage_err)?;
+            let (classification, control) =
+                store.finding_classification(id).map_err(storage_err)?;
+            println!(
+                "finding {id} classification={classification} control_mapping={}",
+                control.as_deref().unwrap_or("-")
+            );
             Ok(0)
         }
         FindingsAction::Merge { survivor, other } => {

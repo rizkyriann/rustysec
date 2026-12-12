@@ -2651,7 +2651,7 @@ fn phase11_wave_a_engagement_graph_intent_offline() {
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let value: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(value["engagement"]["name"], "example");
-    assert_eq!(value["engagement"]["schema_version"], "engagement/v1");
+    assert_eq!(value["engagement"]["schema_version"], "engagement/v2");
     assert_eq!(value["counts"]["assets"], 0);
 
     // Empty graph surfaces are honest, exit 0.
@@ -2856,12 +2856,38 @@ fn phase11_wave_b_hunt_loop_fake_tools_resume_budget() {
         scope.to_str().unwrap(),
         "--budget-tokens",
         "100000",
+        "--type",
+        "bug-bounty",
+        "--platform",
+        "hackerone",
     ]);
+    assert!(
+        stdout(&out).contains("engagement_type: bug-bounty"),
+        "{}",
+        stdout(&out)
+    );
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-    let out = run_args(&["--json", "hunt", "--engagement", "example", "--plan-only"]);
+    let out = run_args(&[
+        "--json",
+        "hunt",
+        "--engagement",
+        "example",
+        "--plan-only",
+        "--define",
+        "example.com",
+        "--impact",
+        "ato",
+        "--select",
+        "xss,misconfig",
+        "--route",
+        "wide",
+    ]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let plan: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(plan["planner_tokens"], 0);
+    assert_eq!(plan["engagement_type"], "bug-bounty");
+    assert_eq!(plan["notes_first_line"], "engagement_type: bug-bounty");
+    assert_eq!(plan["definition"]["selected_classes"][0], "xss");
     let out = run_args(&["intent", "list", "--engagement", "example"]);
     assert!(stdout(&out).contains("no intents"), "{}", stdout(&out));
 
@@ -2880,6 +2906,14 @@ fn phase11_wave_b_hunt_loop_fake_tools_resume_budget() {
         "3",
         "--max-intents",
         "50",
+        "--define",
+        "example.com",
+        "--impact",
+        "ato",
+        "--select",
+        "xss,misconfig",
+        "--route",
+        "wide",
     ]);
     assert_eq!(
         out.status.code(),
@@ -2890,6 +2924,9 @@ fn phase11_wave_b_hunt_loop_fake_tools_resume_budget() {
     );
     let summary: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(summary["schema_version"], "hunt-summary/v1");
+    assert_eq!(summary["engagement_type"], "bug-bounty");
+    assert_eq!(summary["notes_first_line"], "engagement_type: bug-bounty");
+    assert_eq!(summary["definition"]["route"], "wide");
     assert_eq!(summary["planner"], "deterministic");
     assert_eq!(
         summary["tokens"]["planner_provider_tokens"], 0,
@@ -2923,10 +2960,20 @@ fn phase11_wave_b_hunt_loop_fake_tools_resume_budget() {
     assert!(assets.contains("www.example.com"), "{assets}");
     assert!(!assets.contains("admin.example.com"), "{assets}");
     assert!(!assets.contains("evil.other.com"), "{assets}");
-    // Findings integration: nuclei finding is durable + unverified.
+    // Findings integration: nuclei hygiene observation is durable
+    // but classified context in bug-bounty mode (BM-3), never a finding.
     let out = run_args(&["findings", "list"]);
     assert!(
-        stdout(&out).contains("missing-security-headers"),
+        stdout(&out).contains("missing-security-headers") && stdout(&out).contains("[context]"),
+        "{}",
+        stdout(&out)
+    );
+    let out = run_args(&["engagement", "context", "example"]);
+    assert!(stdout(&out).contains("[context]"), "{}", stdout(&out));
+    let out = run_args(&["engagement", "sessions", "example"]);
+    assert!(
+        stdout(&out).contains("engagement_type: bug-bounty")
+            && stdout(&out).contains("select: xss,misconfig"),
         "{}",
         stdout(&out)
     );
@@ -3001,6 +3048,16 @@ fn phase11_wave_b_hunt_loop_fake_tools_resume_budget() {
         "hunt",
         "--engagement",
         "tiny",
+        "--type",
+        "lab",
+        "--define",
+        "example.com",
+        "--impact",
+        "confidentiality",
+        "--select",
+        "xss",
+        "--route",
+        "wide",
         "--approve-class",
         "network-passive",
         "--approve-class",
@@ -3555,6 +3612,8 @@ fn phase11_wave_f_chains_prioritize_report_synthesis() {
             &scope_arg,
             "--budget-tokens",
             "100000",
+            "--type",
+            "bug-bounty",
         ],
         &[],
     );
@@ -3571,10 +3630,23 @@ fn phase11_wave_f_chains_prioritize_report_synthesis() {
             "--engagement",
             "example",
             "--plan-only",
+            "--define",
+            "example.com",
+            "--impact",
+            "ato",
+            "--select",
+            "idor",
+            "--route",
+            "wide",
         ],
         &[],
     );
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("engagement_type: bug-bounty"),
+        "{}",
+        stdout(&out)
+    );
     assert!(
         stdout(&out).contains("score=") || stdout(&out).contains("no intents"),
         "{}",
@@ -3752,5 +3824,262 @@ fn skills_install_local_path_registers_without_config_editing() {
         stderr(&out).contains("embedded credentials"),
         "{}",
         stderr(&out)
+    );
+}
+
+#[test]
+fn bb_methodology_wave_a_mode_gate_program_define_select() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let scope = home.join("scope.toml");
+    std::fs::write(
+        &scope,
+        "name=\"lab\"\nallowlist=[\"127.0.0.1:8080\"]\nallowed_risk_classes=[\"network-passive\",\"network-active\",\"intrusive\"]\n",
+    )
+    .unwrap();
+    let scope_arg = scope.to_str().unwrap().to_string();
+    // Create without --type: unset, asks once proposing bug-bounty.
+    let out = run(
+        home,
+        &[
+            "engagement",
+            "new",
+            "--name",
+            "dvwa",
+            "--scope-file",
+            &scope_arg,
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("engagement_type: unset")
+            && stdout(&out).contains("propose bug-bounty"),
+        "{}",
+        stdout(&out)
+    );
+    // Hunt refuses active work until type confirmed (exit 3, ask once).
+    let out = run(
+        home,
+        &[
+            "--scope",
+            &scope_arg,
+            "hunt",
+            "--engagement",
+            "dvwa",
+            "--plan-only",
+            "--define",
+            "127.0.0.1:8080",
+            "--impact",
+            "ato",
+            "--select",
+            "idor",
+            "--route",
+            "deep",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("refuses active intents")
+            && stderr(&out).contains("--type bug-bounty"),
+        "{}",
+        stderr(&out)
+    );
+    // Confirm lab (DVWA) + program rules via engagement program.
+    let out = run(
+        home,
+        &["engagement", "set-type", "dvwa", "--type", "lab"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("engagement_type: lab"),
+        "{}",
+        stdout(&out)
+    );
+    let out = run(
+        home,
+        &[
+            "engagement",
+            "program",
+            "dvwa",
+            "--platform",
+            "none",
+            "--ineligible",
+            "open-redirect",
+            "--prohibited",
+            "sqlmap",
+            "--required-header",
+            "X-Lab: researcher",
+            "--test-account-rules",
+            "two test accounts only",
+            "--disclosure",
+            "lab only, no disclosure",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    // Define/Select required: hunt without definition asks (exit 2).
+    let out = run(
+        home,
+        &[
+            "--scope",
+            &scope_arg,
+            "hunt",
+            "--engagement",
+            "dvwa",
+            "--plan-only",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("Define/Select"), "{}", stderr(&out));
+    // Ineligible selected class refused.
+    let out = run(
+        home,
+        &[
+            "--scope",
+            &scope_arg,
+            "hunt",
+            "--engagement",
+            "dvwa",
+            "--plan-only",
+            "--define",
+            "127.0.0.1:8080",
+            "--impact",
+            "ato",
+            "--select",
+            "open-redirect",
+            "--route",
+            "deep",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert!(stderr(&out).contains("ineligible"), "{}", stderr(&out));
+    // Valid plan-only: header first line + definition, zero writes.
+    let out = run(
+        home,
+        &[
+            "--json",
+            "--scope",
+            &scope_arg,
+            "hunt",
+            "--engagement",
+            "dvwa",
+            "--plan-only",
+            "--define",
+            "127.0.0.1:8080",
+            "--impact",
+            "ato",
+            "--select",
+            "idor,xss",
+            "--route",
+            "deep",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let plan: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(plan["engagement_type"], "lab");
+    assert_eq!(plan["notes_first_line"], "engagement_type: lab");
+    assert_eq!(plan["definition"]["selected_classes"][1], "xss");
+    // Real hunt (no tools needed: max-intents 0 rounds stop cleanly
+    // via no_valid_intents/awaiting) records the session; widening
+    // without a reason is then refused, with a reason recorded.
+    let out = run(
+        home,
+        &[
+            "--json",
+            "--scope",
+            &scope_arg,
+            "hunt",
+            "--engagement",
+            "dvwa",
+            "--define",
+            "127.0.0.1:8080",
+            "--impact",
+            "ato",
+            "--select",
+            "idor,xss",
+            "--route",
+            "deep",
+            "--max-intents",
+            "1",
+            "--max-seconds",
+            "5",
+        ],
+        &[],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {} stdout: {}",
+        stderr(&out),
+        stdout(&out)
+    );
+    let summary: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(summary["engagement_type"], "lab");
+    let out = run(
+        home,
+        &[
+            "--scope",
+            &scope_arg,
+            "hunt",
+            "--engagement",
+            "dvwa",
+            "--plan-only",
+            "--define",
+            "127.0.0.1:8080",
+            "--impact",
+            "rce",
+            "--select",
+            "sqli",
+            "--route",
+            "deep",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("--widen-reason"), "{}", stderr(&out));
+    let out = run(home, &["engagement", "sessions", "dvwa"], &[]);
+    assert!(
+        stdout(&out).contains("engagement_type: lab") && stdout(&out).contains("select: idor,xss"),
+        "{}",
+        stdout(&out)
+    );
+    // Audit control mapping CLI.
+    let out = run(
+        home,
+        &[
+            "findings",
+            "add",
+            "--title",
+            "missing-security-headers: audit",
+            "--asset",
+            "http://127.0.0.1:8080/login",
+            "--severity",
+            "info",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let id = stdout(&out)
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("")
+        .to_string();
+    assert!(id.starts_with("find_"), "{}", stdout(&out));
+    let out = run(
+        home,
+        &["findings", "control-mapping", &id, "NIST", "SC-8"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("control_mapping=NIST SC-8"),
+        "{}",
+        stdout(&out)
     );
 }

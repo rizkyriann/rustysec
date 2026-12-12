@@ -4,6 +4,7 @@
 //! addresses and redirects).
 
 use rustysec_core::RiskClass;
+use rustysec_core::methodology::{EngagementType, ProgramRules};
 use serde::Deserialize;
 use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
@@ -130,6 +131,13 @@ pub struct ScopeFile {
     #[serde(default)]
     pub allowed_risk_classes: Vec<String>,
     pub rate_limit_per_target_per_minute: Option<u64>,
+    /// bb-methodology Wave A: operator-declared engagement type in
+    /// the scope file (seam for the scope importer; CLI --type wins).
+    #[serde(default)]
+    pub engagement_type: Option<String>,
+    /// bb-methodology Wave A program model ([program] table).
+    #[serde(default)]
+    pub program: Option<ProgramRules>,
 }
 
 #[derive(Debug, Clone)]
@@ -155,6 +163,8 @@ pub struct NetworkScope {
     exclude_raw: Vec<String>,
     pub allowed_risk_classes: Vec<RiskClass>,
     pub rate_limit_per_target_per_minute: Option<u64>,
+    pub engagement_type: Option<String>,
+    pub program: Option<ProgramRules>,
     /// SHA-256 of the canonical scope representation, recorded in audit.
     pub hash: String,
 }
@@ -491,6 +501,15 @@ impl NetworkScope {
                     .map_err(|e| format!("scope file: {e}"))?,
             );
         }
+        if let Some(raw) = &file.engagement_type {
+            raw.parse::<EngagementType>()
+                .map_err(|e| format!("scope file: {e}"))?;
+        }
+        if let Some(program) = &file.program {
+            program
+                .validate()
+                .map_err(|e| format!("scope file program: {e}"))?;
+        }
         // Canonical representation for the audit hash: sorted raw entries.
         let mut canonical = String::new();
         let mut a = file.allowlist.clone();
@@ -509,6 +528,18 @@ impl NetworkScope {
                 .map(|v| v.to_string())
                 .unwrap_or_default()
         ));
+        // Wave A fields join the hash only when present, so existing
+        // scope files keep their hash (engagement binding stable).
+        if file.engagement_type.is_some() || file.program.is_some() {
+            canonical.push_str(&format!(
+                "\nengagement_type={}\nprogram={}",
+                file.engagement_type.clone().unwrap_or_default(),
+                file.program
+                    .as_ref()
+                    .map(|p| serde_json::to_string(p).unwrap_or_default())
+                    .unwrap_or_default()
+            ));
+        }
         Ok(Self {
             name: file.name,
             allow,
@@ -517,6 +548,8 @@ impl NetworkScope {
             exclude_raw: file.exclusions.clone(),
             allowed_risk_classes,
             rate_limit_per_target_per_minute: file.rate_limit_per_target_per_minute,
+            engagement_type: file.engagement_type.clone(),
+            program: file.program.clone(),
             hash: crate::sha256_hex(canonical.as_bytes()),
         })
     }
@@ -641,6 +674,29 @@ rate_limit_per_target_per_minute = 30
 "#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn wave_a_program_in_scope_file_and_hash_stability() {
+        let plain = NetworkScope::parse("allowlist=[\"example.com\"]\n").unwrap();
+        let with_program = NetworkScope::parse(
+            "allowlist=[\"example.com\"]\nengagement_type=\"bug-bounty\"\n\
+             [program]\nplatform=\"hackerone\"\nineligible_classes=[\"open-redirect\"]\n\
+             prohibited_techniques=[\"sqlmap\"]\nrequired_user_agent=\"researcher\"\n\
+             [[program.required_headers]]\nname=\"X-Bug-Bounty\"\nvalue=\"researcher\"\n",
+        )
+        .unwrap();
+        assert_eq!(with_program.engagement_type.as_deref(), Some("bug-bounty"));
+        let program = with_program.program.as_ref().unwrap();
+        assert!(program.class_ineligible("open-redirect"));
+        assert_eq!(program.required_header_pairs().len(), 2);
+        assert_ne!(plain.hash, with_program.hash);
+        // Existing scope files keep their hash (no Wave A fields).
+        let again = NetworkScope::parse("allowlist=[\"example.com\"]\n").unwrap();
+        assert_eq!(plain.hash, again.hash);
+        assert!(
+            NetworkScope::parse("allowlist=[\"example.com\"]\nengagement_type=\"nope\"\n").is_err()
+        );
     }
 
     #[test]

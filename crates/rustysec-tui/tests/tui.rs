@@ -896,6 +896,9 @@ fn engagement_screen_proof_viewer_and_intent_confirm() {
     app.engagement = EngagementData {
         engagements: vec![("example".into(), "active".into())],
         selected: Some("example".into()),
+        engagement_type: Some("bug-bounty".into()),
+        platform: Some("hackerone".into()),
+        definition_line: Some("define: checkout -> ato | select: idor,xss | route: deep".into()),
         synthesis: Some(EngagementSynthesis {
             engagement_name: "example".into(),
             assets_total: 3,
@@ -976,6 +979,11 @@ fn engagement_screen_proof_viewer_and_intent_confirm() {
     ch(&mut app, '9');
     assert_eq!(app.screen, Screen::Engagement);
     let text = render_to_string(&app, 200, 60);
+    assert!(text.contains("engagement_type: bug-bounty"), "{text}");
+    assert!(
+        text.contains("define: checkout -> ato | select: idor,xss | route: deep"),
+        "{text}"
+    );
     assert!(text.contains("coverage 95.0% tested"), "{text}");
     assert!(text.contains("score=80"), "{text}");
     assert!(text.contains("chains: 1 validated"), "{text}");

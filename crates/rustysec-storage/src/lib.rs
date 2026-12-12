@@ -6,7 +6,10 @@
 //! `phase6` module) + Phase 11 Wave A migration 0005 (engagement
 //! graph, coverage ledger, intents, exploration, proof; `graph`
 //! module) + Phase 11 Wave C migration 0006 (recording-proxy
-//! captures, retests, proof.capture_id; `capture` module). Cache payloads are redacted envelopes only
+//! captures, retests, proof.capture_id; `capture` module) + bb-methodology
+//! Wave A migration 0007 (engagement_type/program model, hunt session
+//! Define/Select/Execute records, hygiene context observations, finding
+//! classification/control mapping; `graph` module). Cache payloads are redacted envelopes only
 //! (Phase 4 plan §9.3); Phase 6 text writes are redacted before
 //! persist (Phase 6 plan §4.2/§8.2).
 
@@ -23,7 +26,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 6;
+pub const CURRENT_SCHEMA_VERSION: i64 = 7;
 
 /// `prev_hash` of the first hash-chained audit event (Phase 6 plan
 /// §7.1/§8.3): pre-0004 events are unchained and reported honestly as
@@ -1445,6 +1448,140 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), StorageError> {
                     task_id: None,
                     event_type: "schema_migrated".to_string(),
                     detail_redacted_json: "{\"migration\":6}".to_string(),
+                    created_at: rustysec_core::now_rfc3339(),
+                },
+            )?;
+        }
+        tx.commit()?;
+    }
+    if from < 7 {
+        // bb-methodology Wave A (alignment plan §3, BM-1..BM-5):
+        // engagement_type gate + program model on engagements,
+        // Define/Select/Execute hunt-session records, hygiene
+        // context observations, finding classification/control
+        // mapping. Legacy engagements keep engagement_type NULL
+        // (unset): active intents are refused until the operator
+        // sets it (BM-1), never guessed by migration.
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS hunt_sessions(
+                 id TEXT PRIMARY KEY,
+                 engagement_id TEXT NOT NULL REFERENCES engagements(id),
+                 session_id TEXT,
+                 target TEXT NOT NULL, impact TEXT NOT NULL,
+                 selected_classes_json TEXT NOT NULL,
+                 route TEXT NOT NULL,
+                 previous_id TEXT REFERENCES hunt_sessions(id),
+                 widening_reason TEXT,
+                 notes_first_line TEXT NOT NULL,
+                 created_at TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS idx_hunt_sessions_engagement
+                 ON hunt_sessions(engagement_id, created_at);
+             CREATE TABLE IF NOT EXISTS context_observations(
+                 id TEXT PRIMARY KEY,
+                 engagement_id TEXT NOT NULL REFERENCES engagements(id),
+                 finding_id TEXT REFERENCES findings(id),
+                 title TEXT NOT NULL, asset TEXT NOT NULL,
+                 vuln_class TEXT, detail_json TEXT NOT NULL DEFAULT '{}',
+                 created_at TEXT NOT NULL,
+                 UNIQUE(engagement_id, finding_id));
+             CREATE INDEX IF NOT EXISTS idx_context_engagement
+                 ON context_observations(engagement_id, created_at);",
+        )?;
+        for (table, column, ddl) in [
+            (
+                "engagements",
+                "engagement_type",
+                "ALTER TABLE engagements ADD COLUMN engagement_type TEXT",
+            ),
+            (
+                "engagements",
+                "platform",
+                "ALTER TABLE engagements ADD COLUMN platform TEXT",
+            ),
+            (
+                "engagements",
+                "ineligible_classes_json",
+                "ALTER TABLE engagements ADD COLUMN ineligible_classes_json TEXT NOT NULL DEFAULT '[]'",
+            ),
+            (
+                "engagements",
+                "required_headers_json",
+                "ALTER TABLE engagements ADD COLUMN required_headers_json TEXT NOT NULL DEFAULT '[]'",
+            ),
+            (
+                "engagements",
+                "required_user_agent",
+                "ALTER TABLE engagements ADD COLUMN required_user_agent TEXT",
+            ),
+            (
+                "engagements",
+                "test_account_rules",
+                "ALTER TABLE engagements ADD COLUMN test_account_rules TEXT",
+            ),
+            (
+                "engagements",
+                "prohibited_techniques_json",
+                "ALTER TABLE engagements ADD COLUMN prohibited_techniques_json TEXT NOT NULL DEFAULT '[]'",
+            ),
+            (
+                "engagements",
+                "severity_reward",
+                "ALTER TABLE engagements ADD COLUMN severity_reward TEXT",
+            ),
+            (
+                "engagements",
+                "disclosure_notes",
+                "ALTER TABLE engagements ADD COLUMN disclosure_notes TEXT",
+            ),
+            (
+                "engagements",
+                "testing_window_start",
+                "ALTER TABLE engagements ADD COLUMN testing_window_start TEXT",
+            ),
+            (
+                "engagements",
+                "testing_window_end",
+                "ALTER TABLE engagements ADD COLUMN testing_window_end TEXT",
+            ),
+            (
+                "engagements",
+                "roe_notes",
+                "ALTER TABLE engagements ADD COLUMN roe_notes TEXT",
+            ),
+            (
+                "findings",
+                "classification",
+                "ALTER TABLE findings ADD COLUMN classification TEXT NOT NULL DEFAULT 'finding'",
+            ),
+            (
+                "findings",
+                "control_mapping",
+                "ALTER TABLE findings ADD COLUMN control_mapping TEXT",
+            ),
+        ] {
+            let exists: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+                params![table, column],
+                |r| r.get(0),
+            )?;
+            if exists == 0 {
+                tx.execute_batch(ddl)?;
+            }
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (7, ?1)",
+            params![rustysec_core::now_rfc3339()],
+        )?;
+        if from > 0 {
+            insert_audit_conn(
+                &tx,
+                &AuditEventRow {
+                    id: rustysec_core::new_id("audit"),
+                    session_id: None,
+                    task_id: None,
+                    event_type: "schema_migrated".to_string(),
+                    detail_redacted_json: "{\"migration\":7}".to_string(),
                     created_at: rustysec_core::now_rfc3339(),
                 },
             )?;
