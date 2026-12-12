@@ -8,12 +8,16 @@
 use crate::phase6_cli::{open_store, storage_err};
 use crate::{Cli, CliError, CliResult};
 use clap::{Args, Subcommand};
-use rustysec_core::methodology::{EngagementType, ProgramRules, RequiredHeader};
+use rustysec_core::methodology::{
+    EngagementType, HuntPhase, InterestDecision, PhaseEvent, ProgramRules, RequiredHeader,
+    RotationDecision, TimerKind, due_rotation_prompts, effort_guidance,
+};
 use rustysec_storage::{
     GraphIngest, IngestAsset, IngestCoverage, IngestEdge, IntentProposal, Store,
 };
 use rustysec_tools::observations::{GraphSink, GraphWrite, GraphWriteReport};
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 /// bb-methodology Wave A program-model flags (migration 0007).
@@ -173,6 +177,44 @@ pub enum EngagementAction {
         #[arg(long, default_value_t = 100)]
         limit: u64,
     },
+    /// Wave B 5-phase state + transitions + effort guidance (BM-6);
+    /// --move records an explicit operator phase move
+    Phase {
+        engagement: String,
+        /// session-start|recon|map|find|prove|validate-report
+        #[arg(long = "move")]
+        move_to: Option<String>,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: u64,
+    },
+    /// Wave B interest pauses (BM-8); decide a pending pause with
+    /// --asset <asset_id> --decision continue|skip|later
+    Pause {
+        engagement: String,
+        #[arg(long)]
+        asset: Option<String>,
+        #[arg(long)]
+        decision: Option<String>,
+    },
+    /// Wave B rotation timers (BM-7); decide with
+    /// --kind <timer-kind> --key <key> --decision rotate|continue|stop
+    Timers {
+        engagement: String,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        key: Option<String>,
+        #[arg(long)]
+        decision: Option<String>,
+    },
+    /// Wave B negative results: tested-clean coverage evidence (BM-7)
+    Negatives {
+        engagement: String,
+        #[arg(long, default_value_t = 100)]
+        limit: u64,
+    },
     /// List engagements
     List {
         #[arg(long)]
@@ -271,9 +313,14 @@ pub enum IntentAction {
     Propose {
         #[arg(long)]
         engagement: String,
-        /// recon|enumerate|fingerprint|crawl|discover|validate|chain|report|archive|certs|dns|js|params
+        /// recon|enumerate|fingerprint|crawl|discover|validate|chain|report|archive|certs|dns|js|params|map-auth|map-flows|map-js|hypothesis|sibling-hunt|triage|evidence|report-draft
+        /// (methodology kinds are manual typed intents: --note and
+        /// explicit budgets required, never free-form shell)
         #[arg(long)]
         kind: String,
+        /// Manual typed note (hypothesis/checklist label, <=500 chars)
+        #[arg(long)]
+        note: Option<String>,
         /// Asset id in the engagement graph
         #[arg(long)]
         asset: Option<String>,
@@ -478,6 +525,14 @@ pub fn engagement_command(cli: &Cli, action: &EngagementAction) -> CliResult<u8>
                     println!("  {}", session.definition.summary_line());
                 }
                 println!(
+                    "  phase={} ({}) negatives={} interest_pauses_pending={} phase_transitions={}",
+                    eng.phase,
+                    eng.phase_reason,
+                    counts.negative_results,
+                    counts.interest_pauses_pending,
+                    counts.phase_transitions
+                );
+                println!(
                     "  scope: {} (hash {}…)",
                     eng.scope_label.as_deref().unwrap_or("unnamed"),
                     &eng.scope_hash[..12.min(eng.scope_hash.len())]
@@ -609,6 +664,220 @@ pub fn engagement_command(cli: &Cli, action: &EngagementAction) -> CliResult<u8>
                         row.title,
                         row.asset,
                         row.vuln_class.as_deref().unwrap_or("-")
+                    );
+                }
+            }
+            Ok(0)
+        }
+        EngagementAction::Phase {
+            engagement,
+            move_to,
+            reason,
+            limit,
+        } => {
+            let eng = store.get_engagement(engagement).map_err(storage_err)?;
+            if let Some(target) = move_to {
+                let phase: HuntPhase = target.parse().map_err(|e: String| CliError::new(2, e))?;
+                let transition = store
+                    .transition_phase(
+                        &eng.id,
+                        None,
+                        PhaseEvent::OperatorMove,
+                        Some(phase),
+                        reason.as_deref().unwrap_or("operator move"),
+                        None,
+                    )
+                    .map_err(storage_err)?;
+                if cli.json {
+                    print_json(&serde_json::json!({"transition": transition}));
+                } else {
+                    println!(
+                        "phase {} -> {} (operator-move{})",
+                        transition.from_phase,
+                        transition.to_phase,
+                        if transition.back_edge {
+                            ", back-edge"
+                        } else {
+                            ""
+                        }
+                    );
+                }
+                return Ok(0);
+            }
+            let transitions = store
+                .list_phase_transitions(&eng.id, *limit)
+                .map_err(storage_err)?;
+            let asset_phases = store.asset_phases(&eng.id).map_err(storage_err)?;
+            let mut phase_counts: std::collections::BTreeMap<String, u64> =
+                std::collections::BTreeMap::new();
+            for phase in asset_phases.values() {
+                *phase_counts.entry(phase.clone()).or_default() += 1;
+            }
+            let effort = eng
+                .engagement_type
+                .as_deref()
+                .and_then(|t| t.parse::<EngagementType>().ok())
+                .map(effort_guidance);
+            if cli.json {
+                print_json(&serde_json::json!({
+                    "engagement": eng.name, "phase": eng.phase,
+                    "phase_reason": eng.phase_reason,
+                    "asset_phase_counts": phase_counts,
+                    "effort_guidance": effort,
+                    "transitions": transitions,
+                }));
+            } else {
+                println!(
+                    "engagement '{}' phase={} ({})",
+                    eng.name, eng.phase, eng.phase_reason
+                );
+                if let Some(effort) = &effort {
+                    println!("  {}", effort.summary_line());
+                }
+                println!(
+                    "  asset phases: {}",
+                    phase_counts
+                        .iter()
+                        .map(|(p, n)| format!("{p}={n}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                );
+                for t in &transitions {
+                    println!(
+                        "  {} {} -> {} ({}{}) {}",
+                        t.created_at,
+                        t.from_phase,
+                        t.to_phase,
+                        t.event,
+                        if t.back_edge { ", back-edge" } else { "" },
+                        t.reason
+                    );
+                }
+            }
+            Ok(0)
+        }
+        EngagementAction::Pause {
+            engagement,
+            asset,
+            decision,
+        } => {
+            let eng = store.get_engagement(engagement).map_err(storage_err)?;
+            if let (Some(asset_id), Some(raw)) = (asset, decision) {
+                let decision: InterestDecision =
+                    raw.parse().map_err(|e: String| CliError::new(2, e))?;
+                let row = store
+                    .decide_interest_pause(&eng.id, asset_id, decision)
+                    .map_err(storage_err)?;
+                if cli.json {
+                    print_json(&serde_json::json!({"interest_pause": row}));
+                } else {
+                    println!(
+                        "interest pause {} [{}] -> {} (resume: rustysec hunt resume {})",
+                        row.asset, row.score, row.decision, eng.name
+                    );
+                }
+                return Ok(0);
+            }
+            if asset.is_some() != decision.is_some() {
+                return Err(CliError::new(
+                    2,
+                    "deciding a pause requires both --asset <asset_id> and --decision continue|skip|later",
+                ));
+            }
+            let rows = store.list_interest_pauses(&eng.id).map_err(storage_err)?;
+            if cli.json {
+                print_json(&serde_json::json!({"interest_pauses": rows}));
+            } else if rows.is_empty() {
+                println!("no interest pauses recorded");
+            } else {
+                for row in &rows {
+                    println!(
+                        "[{}] {} score={} asset_id={} — {}",
+                        row.decision,
+                        row.asset,
+                        row.score,
+                        row.asset_id,
+                        row.reasons.join("; ")
+                    );
+                }
+            }
+            Ok(0)
+        }
+        EngagementAction::Timers {
+            engagement,
+            kind,
+            key,
+            decision,
+        } => {
+            let eng = store.get_engagement(engagement).map_err(storage_err)?;
+            if let (Some(raw_kind), Some(key), Some(raw)) = (kind, key, decision) {
+                let kind = TimerKind::from_str(raw_kind).map_err(|e| CliError::new(2, e))?;
+                let decision = RotationDecision::from_str(raw).map_err(|e| CliError::new(2, e))?;
+                let row = store
+                    .decide_rotation_timer(&eng.id, kind, key, decision)
+                    .map_err(storage_err)?;
+                if cli.json {
+                    print_json(&serde_json::json!({"timer": row}));
+                } else {
+                    println!(
+                        "timer {}:{} -> {} (negatives={} recorded)",
+                        row.timer_kind, row.timer_key, row.status, row.negatives
+                    );
+                }
+                return Ok(0);
+            }
+            if kind.is_some() || key.is_some() || decision.is_some() {
+                return Err(CliError::new(
+                    2,
+                    "deciding a timer requires --kind <host-recon|endpoint|parameter|class-rotation|candidate|sibling-hunt> --key <key> --decision rotate|continue|stop",
+                ));
+            }
+            let rows = store.list_rotation_timers(&eng.id).map_err(storage_err)?;
+            let due = due_rotation_prompts(
+                &rows.iter().filter_map(|t| t.to_core()).collect::<Vec<_>>(),
+                rustysec_tools::cache::now_epoch_seconds() as i64,
+            );
+            if cli.json {
+                print_json(&serde_json::json!({
+                    "timers": rows,
+                    "prompts_due": due.iter().map(|d| d.summary_line()).collect::<Vec<_>>(),
+                }));
+            } else if rows.is_empty() {
+                println!("no rotation timers (hunt syncs them from graph state)");
+            } else {
+                for row in &rows {
+                    println!(
+                        "[{}] {}:{} since {} negatives={} {}",
+                        row.status,
+                        row.timer_kind,
+                        row.timer_key,
+                        row.started_at,
+                        row.negatives,
+                        row.progress
+                    );
+                }
+                for prompt in &due {
+                    println!("  DUE {}", prompt.summary_line());
+                }
+            }
+            Ok(0)
+        }
+        EngagementAction::Negatives { engagement, limit } => {
+            let eng = store.get_engagement(engagement).map_err(storage_err)?;
+            let rows = store.list_negatives(&eng.id, *limit).map_err(storage_err)?;
+            if cli.json {
+                print_json(&serde_json::json!({"negative_results": rows}));
+            } else if rows.is_empty() {
+                println!("no negative results recorded");
+            } else {
+                for row in &rows {
+                    println!(
+                        "{} [negative] class={} timer={}:{} {}",
+                        row.created_at,
+                        row.vuln_class.as_deref().unwrap_or("-"),
+                        row.timer_kind.as_deref().unwrap_or("-"),
+                        row.timer_key.as_deref().unwrap_or("-"),
+                        row.summary
                     );
                 }
             }
@@ -1011,6 +1280,7 @@ pub fn intent_command(cli: &Cli, action: &IntentAction) -> CliResult<u8> {
         IntentAction::Propose {
             engagement,
             kind,
+            note,
             asset,
             vuln_class,
             auth_state,
@@ -1037,6 +1307,8 @@ pub fn intent_command(cli: &Cli, action: &IntentAction) -> CliResult<u8> {
                         budget_tools: *budget_tools,
                         budget_seconds: *budget_seconds,
                         created_by: "operator".into(),
+                        note: note.clone(),
+                        ..Default::default()
                     },
                 )
                 .map_err(storage_err)?;

@@ -400,6 +400,27 @@ impl CliBackend {
                     session_id: None,
                 })
             }
+            ActionRequest::InterestPauseDecision {
+                engagement,
+                asset_id,
+                decision,
+            } => {
+                let (_l, store) = phase6_cli::open_store(cli).map_err(err)?;
+                let parsed: rustysec_core::methodology::InterestDecision = decision
+                    .parse()
+                    .map_err(|e: String| err(crate::CliError::new(2, e)))?;
+                let row = store
+                    .decide_interest_pause(&engagement, &asset_id, parsed)
+                    .map_err(|e| err(phase6_cli::storage_err(e)))?;
+                Ok(ActionOutcome {
+                    notice: format!(
+                        "interest pause {} [{}] -> {} (resume: rustysec hunt resume {})",
+                        row.asset, row.score, row.decision, engagement
+                    ),
+                    refresh: Some(Screen::Engagement),
+                    session_id: None,
+                })
+            }
             ActionRequest::ReportExport {
                 report_type,
                 format,

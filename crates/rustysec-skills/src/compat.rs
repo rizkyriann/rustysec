@@ -924,8 +924,39 @@ pub fn slice_body(
     prompt_keywords: &[String],
     escalation_example: bool,
 ) -> Slice {
+    slice_body_capped(
+        body,
+        body_start_line,
+        name,
+        version,
+        prompt_keywords,
+        escalation_example,
+        BODY_HARD_CAP,
+    )
+}
+
+/// Slice under a caller cap <= the 1,200 hard cap (bb-methodology
+/// Wave B BM-9: several skills share one per-intent 1,200-token
+/// budget, so each slice gets an allocation). Caps above the hard
+/// cap are clamped; the disclosure header reserve scales down.
+pub fn slice_body_capped(
+    body: &str,
+    body_start_line: usize,
+    name: &str,
+    version: &str,
+    prompt_keywords: &[String],
+    escalation_example: bool,
+    cap: u64,
+) -> Slice {
     let units = section_units(body, body_start_line);
-    slice_units(&units, name, version, prompt_keywords, escalation_example)
+    slice_units_capped(
+        &units,
+        name,
+        version,
+        prompt_keywords,
+        escalation_example,
+        cap,
+    )
 }
 
 pub fn slice_units(
@@ -935,7 +966,25 @@ pub fn slice_units(
     prompt_keywords: &[String],
     escalation_example: bool,
 ) -> Slice {
-    let cap = BODY_HARD_CAP;
+    slice_units_capped(
+        units,
+        name,
+        version,
+        prompt_keywords,
+        escalation_example,
+        BODY_HARD_CAP,
+    )
+}
+
+pub fn slice_units_capped(
+    units: &[SectionUnit],
+    name: &str,
+    version: &str,
+    prompt_keywords: &[String],
+    escalation_example: bool,
+    cap: u64,
+) -> Slice {
+    let cap = cap.clamp(1, BODY_HARD_CAP);
     // Priority order for selection.
     let mut order: Vec<usize> = (0..units.len()).collect();
     let keyword_matches = |unit: &SectionUnit| -> usize {
@@ -959,7 +1008,7 @@ pub fn slice_units(
 
     // Reserve room for the disclosure header; verified by measurement
     // below (drop lowest-priority units until the whole segment fits).
-    let header_reserve = 180u64;
+    let header_reserve = 180u64.min(cap / 3);
     let budget = cap.saturating_sub(header_reserve);
     let mut selected: Vec<usize> = Vec::new();
     let mut used = 0u64;
@@ -996,6 +1045,23 @@ pub fn slice_units(
         if est <= cap || selected.len() <= 1 {
             let included_parents = parent_headings(units, &selected);
             let omitted = omitted_parents(units, &selected);
+            // Hard cap guarantee (BM-9 allocations can be < header):
+            // truncate with disclosure rather than exceed the cap.
+            let (text, est) = if est > cap {
+                let mut cut = text;
+                while rustysec_token::estimate_tokens(&cut) > cap && cut.len() > 64 {
+                    let keep = (cut.len() * 3 / 4).max(64);
+                    cut.truncate(keep);
+                    while !cut.is_char_boundary(cut.len()) {
+                        cut.pop();
+                    }
+                }
+                cut.push_str("\n[slice truncated to per-intent token cap]");
+                let est = rustysec_token::estimate_tokens(&cut);
+                (cut, est)
+            } else {
+                (text, est)
+            };
             return Slice {
                 text,
                 est_tokens: est,
@@ -1882,5 +1948,26 @@ mod tests {
             kw.included
         );
         assert!(kw.est_tokens <= BODY_HARD_CAP);
+    }
+
+    #[test]
+    fn slice_body_capped_honors_allocation() {
+        // BM-9: several skills share one 1,200-token intent budget.
+        let body = format!(
+            "## Checklist\n{}\n## Bypass\n{}",
+            "check the parameter carefully ".repeat(200),
+            "bypass technique detail ".repeat(200)
+        );
+        for cap in [400u64, 800, 1200] {
+            let slice = slice_body_capped(&body, 1, "hunt-x", "0.0.0-compat", &[], false, cap);
+            assert!(
+                slice.est_tokens <= cap,
+                "cap {cap}: est {}",
+                slice.est_tokens
+            );
+        }
+        // Caps above the hard cap clamp to 1,200.
+        let slice = slice_body_capped(&body, 1, "hunt-x", "0.0.0-compat", &[], false, 99_999);
+        assert!(slice.est_tokens <= BODY_HARD_CAP);
     }
 }

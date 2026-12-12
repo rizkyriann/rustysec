@@ -130,7 +130,9 @@ fn footer_text(app: &App) -> String {
         Screen::Findings => " · s status v validate x export",
         Screen::Auth => " · D forget (add via CLI auth add)",
         Screen::Report => " · t type f format x export",
-        Screen::Engagement => " · Enter proof/chains A approve intent S skip [ ] engagement",
+        Screen::Engagement => {
+            " · Enter proof/chains A approve intent S skip c/s/l interest pause [ ] engagement"
+        }
         Screen::Agent => " · i prompt s scan a audit Ctrl-O details",
         _ => "",
     };
@@ -460,6 +462,36 @@ fn draw_engagement(frame: &mut Frame, app: &App, area: Rect) {
                 .join(",")
         }
     )));
+    // Wave B methodology state (BM-6..BM-8).
+    summary.push(Line::from(format!(
+        "phase={} ({}) · asset phases {} · negatives={}",
+        sanitize_line(data.phase.as_deref().unwrap_or("session-start")),
+        sanitize_line(data.phase_reason.as_deref().unwrap_or("")),
+        if data.asset_phase_counts.is_empty() {
+            "-".to_string()
+        } else {
+            data.asset_phase_counts
+                .iter()
+                .map(|(p, n)| format!("{p}={n}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        },
+        data.negative_results
+    )));
+    if let Some(effort) = &data.effort_line {
+        summary.push(Line::from(sanitize_line(effort)));
+    }
+    if let Some((_, asset, score, reasons)) = &data.pending_pause {
+        summary.push(Line::from(format!(
+            "INTEREST PAUSE [{}] {} — {}; press c continue / s skip / l later",
+            score,
+            sanitize_line(asset),
+            sanitize_line(reasons)
+        )));
+    }
+    for due in data.rotation_prompts_due.iter().take(3) {
+        summary.push(Line::from(format!("rotation due: {}", sanitize_line(due))));
+    }
     summary.push(Line::from(format!(
         "chains: {} validated / {} unverified (Enter = proof viewer)",
         syn.chains_validated, syn.chains_unverified

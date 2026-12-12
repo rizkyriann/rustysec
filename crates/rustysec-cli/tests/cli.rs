@@ -2934,9 +2934,96 @@ fn phase11_wave_b_hunt_loop_fake_tools_resume_budget() {
     );
     assert_eq!(summary["tokens"]["planner_calls"], 0);
     assert_eq!(summary["rate_per_second"], 10);
-    assert_eq!(summary["stop_reason"], "awaiting_approval", "{summary}");
+    // Wave B BM-8: newly observed login endpoint scores >=20, so
+    // the non-interactive hunt records the pause and stops cleanly
+    // instead of auto-continuing.
+    assert_eq!(summary["stop_reason"], "interest_pause", "{summary}");
+    assert_eq!(summary["phase"], "map", "{summary}");
+    assert_eq!(summary["effort_guidance"]["find_pct"], 70);
+    assert_eq!(
+        summary["methodology"]["interest_pauses"][0]["decision"], "pending",
+        "{summary}"
+    );
+    let pause_asset = summary["methodology"]["interest_pauses"][0]["asset_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let out = run_args(&["engagement", "pause", "example"]);
+    assert!(stdout(&out).contains("[pending]"), "{}", stdout(&out));
+    let out = run_args(&[
+        "engagement",
+        "pause",
+        "example",
+        "--asset",
+        &pause_asset,
+        "--decision",
+        "continue",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("-> continue"), "{}", stdout(&out));
+    // Phase view: session-start -> recon -> map recorded.
+    let out = run_args(&["engagement", "phase", "example"]);
     assert!(
-        summary["stats"]["intents_done"].as_u64().unwrap() >= 4,
+        stdout(&out).contains("phase=map")
+            && stdout(&out).contains("session-start -> recon")
+            && stdout(&out).contains("effort guidance (SaaS bug-bounty)"),
+        "{}",
+        stdout(&out)
+    );
+    // Resume after the decision: each newly observed interesting
+    // asset pauses once (BM-8); decide continue and resume until
+    // the hunt reaches awaiting approval.
+    let mut summary = summary;
+    for _ in 0..6 {
+        let out = run_args(&[
+            "--json",
+            "hunt",
+            "resume",
+            "example",
+            "--approve-class",
+            "network-passive",
+            "--approve-class",
+            "network-active",
+            "--workers",
+            "3",
+            "--max-intents",
+            "50",
+        ]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stderr: {} stdout: {}",
+            stderr(&out),
+            stdout(&out)
+        );
+        summary = serde_json::from_str(&stdout(&out)).unwrap();
+        if summary["stop_reason"] != "interest_pause" {
+            break;
+        }
+        let pending = summary["methodology"]["interest_pauses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["decision"] == "pending")
+            .expect("pending pause recorded");
+        let asset_id = pending["asset_id"].as_str().unwrap().to_string();
+        let out = run_args(&[
+            "engagement",
+            "pause",
+            "example",
+            "--asset",
+            &asset_id,
+            "--decision",
+            "continue",
+        ]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    }
+    assert_eq!(summary["stop_reason"], "awaiting_approval", "{summary}");
+    assert_eq!(summary["phase"], "find", "{summary}");
+    // Done intents are split across pause/resume runs; cumulative
+    // graph totals carry the full count.
+    assert!(
+        summary["graph"]["intents_total"].as_u64().unwrap() >= 6,
         "{summary}"
     );
     assert!(
@@ -4082,4 +4169,227 @@ fn bb_methodology_wave_a_mode_gate_program_define_select() {
         "{}",
         stdout(&out)
     );
+}
+
+#[test]
+fn bb_wave_b_manual_intent_slices_timers_phase() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let scope = home.join("scope.toml");
+    std::fs::write(
+        &scope,
+        "name=\"lab\"\nallowlist=[\"example.com\",\"*.example.com\"]\nrate_limit_per_target_per_minute=600\n",
+    )
+    .unwrap();
+    let cfg = home.join("config.toml");
+    std::fs::write(
+        &cfg,
+        "[provider]\nbase_url=\"https://provider.invalid/v1\"\n[models]\ncheap=\"mock-cheap\"\nstandard=\"mock-standard\"\nstrong=\"mock-strong\"\n[agent]\nmode=\"lab\"\nautonomy=\"assisted\"\n",
+    )
+    .unwrap();
+    // Compat skills fixture: bb-methodology (authority) + hunt-xss.
+    let skills = home.join("skills");
+    for (name, body) in [
+        (
+            "bb-methodology",
+            "## Workflow\nRecon then map then find then prove then validate and report. Rotate every twenty minutes.\n",
+        ),
+        (
+            "hunt-xss",
+            "## Checklist\nCheck reflected parameters with a unique marker and confirm context.\n",
+        ),
+    ] {
+        let skill_dir = skills.join("core").join(name);
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            format!(
+                "---\nname: {name}\ndescription: Fixture skill for Wave B slice routing tests.\n---\n{body}"
+            ),
+        )
+        .unwrap();
+    }
+    let base: Vec<String> = vec![
+        "--config".into(),
+        cfg.to_str().unwrap().into(),
+        "--scope".into(),
+        scope.to_str().unwrap().into(),
+    ];
+    let run_args = |extra: &[&str]| -> Output {
+        let mut args: Vec<&str> = base.iter().map(|s| s.as_str()).collect();
+        args.extend_from_slice(extra);
+        run(home, &args, &[])
+    };
+    let out = run_args(&[
+        "engagement",
+        "new",
+        "--name",
+        "waveb",
+        "--scope-file",
+        scope.to_str().unwrap(),
+        "--type",
+        "lab",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    // Plan-only with skill slices: phase + effort + slice cap.
+    let out = run_args(&[
+        "--json",
+        "hunt",
+        "--engagement",
+        "waveb",
+        "--plan-only",
+        "--define",
+        "example.com",
+        "--impact",
+        "ato",
+        "--select",
+        "xss",
+        "--route",
+        "wide",
+        "--skills-compat",
+        skills.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let plan: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(plan["phase"], "session-start", "{plan}");
+    assert_eq!(plan["interest_threshold"], 20);
+    assert!(
+        plan["effort_guidance"]["label"]
+            .as_str()
+            .unwrap()
+            .contains("lab")
+    );
+
+    // Seed graph via a short hunt (no tools available: plan seeds
+    // scope assets, then no valid intents / interest pause stops).
+    let out = run_args(&[
+        "--json",
+        "hunt",
+        "--engagement",
+        "waveb",
+        "--define",
+        "example.com",
+        "--impact",
+        "ato",
+        "--select",
+        "xss",
+        "--route",
+        "wide",
+        "--interest-threshold",
+        "100",
+        "--max-intents",
+        "5",
+        "--approve-class",
+        "network-passive",
+        "--approve-class",
+        "network-active",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    // Approval events may precede the pretty summary JSON.
+    let text = stdout(&out);
+    let summary: serde_json::Value =
+        serde_json::from_str(text[text.rfind("\n{\n").map(|i| i + 1).unwrap_or(0)..].trim())
+            .unwrap();
+    assert_eq!(summary["phase"], "recon", "{summary}");
+    assert!(
+        summary["methodology"]["phase_transitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["event"] == "session-defined"),
+        "{summary}"
+    );
+
+    // Manual hypothesis intent: typed + budgeted, shell refused.
+    let out = run_args(&["--json", "graph", "assets", "--engagement", "waveb"]);
+    let assets: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let asset_id = assets["assets"][0]["id"].as_str().unwrap().to_string();
+    let out = run_args(&[
+        "intent",
+        "propose",
+        "--engagement",
+        "waveb",
+        "--kind",
+        "hypothesis",
+        "--asset",
+        &asset_id,
+        "--vuln-class",
+        "xss",
+        "--risk-class",
+        "read-only",
+        "--note",
+        "search parameter may reflect without encoding",
+        "--budget-tokens",
+        "1200",
+        "--budget-tools",
+        "0",
+        "--budget-seconds",
+        "1200",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("proposed"), "{}", stdout(&out));
+    // Shell-shaped note refused.
+    let out = run_args(&[
+        "intent",
+        "propose",
+        "--engagement",
+        "waveb",
+        "--kind",
+        "hypothesis",
+        "--asset",
+        &asset_id,
+        "--vuln-class",
+        "xss",
+        "--risk-class",
+        "read-only",
+        "--note",
+        "curl https://example.com; id",
+        "--budget-tokens",
+        "1200",
+        "--budget-tools",
+        "0",
+        "--budget-seconds",
+        "1200",
+    ]);
+    assert_ne!(out.status.code(), Some(0), "{}", stdout(&out));
+    // Unbudgeted manual intent refused.
+    let out = run_args(&[
+        "intent",
+        "propose",
+        "--engagement",
+        "waveb",
+        "--kind",
+        "triage",
+        "--asset",
+        &asset_id,
+        "--risk-class",
+        "read-only",
+        "--note",
+        "triage the candidate",
+    ]);
+    assert_ne!(out.status.code(), Some(0), "{}", stdout(&out));
+
+    // Phase move + timers + negatives views (offline).
+    let out = run_args(&[
+        "engagement",
+        "phase",
+        "waveb",
+        "--move",
+        "map",
+        "--reason",
+        "operator mapping pass",
+    ]);
+    assert!(stdout(&out).contains("recon -> map"), "{}", stdout(&out));
+    let out = run_args(&["engagement", "timers", "waveb"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("class-rotation:xss"),
+        "{}",
+        stdout(&out)
+    );
+    let out = run_args(&["engagement", "negatives", "waveb"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let out = run_args(&["engagement", "show", "waveb"]);
+    assert!(stdout(&out).contains("phase=map"), "{}", stdout(&out));
 }

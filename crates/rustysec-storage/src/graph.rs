@@ -15,12 +15,16 @@
 use crate::{AuditEventRow, StorageError, Store};
 use rusqlite::{OptionalExtension, params};
 use rustysec_core::methodology::{
-    EngagementType, ObservationClass, ProgramRules, SessionDefinition, classify_observation,
-    is_active_risk, is_hygiene_observation,
+    COMPETING_ORCHESTRATORS, EngagementType, HuntPhase, InterestDecision, MAX_SKILL_SLICE_TOKENS,
+    MAX_SKILLS_PER_INTENT, ManualIntent, ObservationClass, PhaseEvent, ProgramRules,
+    RotationDecision, RotationTimer, SessionDefinition, TimerKind, classify_observation,
+    is_active_risk, is_hygiene_observation, is_methodology_intent, methodology_intent_risk,
+    phase_for_intent, transition as phase_transition,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::str::FromStr;
 
 pub const ASSET_KINDS: &[&str] = &[
     "domain",
@@ -50,6 +54,18 @@ pub const INTENT_KINDS: &[&str] = &[
     "dns",
     "js",
     "params",
+    // bb-methodology Wave B methodology intents (plan §4, BM-6):
+    // mapping checklists, manual hypotheses, sibling hunt, and
+    // read-only triage/evidence/report drafting. Manual (operator)
+    // proposals are typed + budgeted, never free-form shell.
+    "map-auth",
+    "map-flows",
+    "map-js",
+    "hypothesis",
+    "sibling-hunt",
+    "triage",
+    "evidence",
+    "report-draft",
 ];
 pub const INTENT_STATUSES: &[&str] = &[
     "proposed", "approved", "claimed", "running", "done", "failed", "blocked", "skipped",
@@ -159,6 +175,10 @@ pub struct EngagementRow {
     /// Program model (migration 0007); enforcement fields are read
     /// by planner/policy, never by the model as authority.
     pub program: ProgramRules,
+    /// bb-methodology Wave B 5-phase planner state (BM-6, migration
+    /// 0008): session-start|recon|map|find|prove|validate-report.
+    pub phase: String,
+    pub phase_reason: String,
 }
 
 /// Define/Select/Execute hunt-session record (BM-4/BM-5).
@@ -201,6 +221,13 @@ pub struct EngagementCounts {
     pub findings: u64,
     pub context_observations: u64,
     pub hunt_sessions: u64,
+    /// Wave B: recorded negative results (coverage evidence, BM-7).
+    #[serde(default)]
+    pub negative_results: u64,
+    #[serde(default)]
+    pub interest_pauses_pending: u64,
+    #[serde(default)]
+    pub phase_transitions: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -252,9 +279,22 @@ pub struct IntentRow {
     pub finished_at: Option<String>,
     pub attempts: u64,
     pub result_summary: Option<String>,
+    /// Wave B: methodology phase this intent belongs to.
+    #[serde(default)]
+    pub phase: Option<String>,
+    /// Wave B manual-intent typed note (hypothesis/checklist label,
+    /// redacted; never executed or sent as tool arguments).
+    #[serde(default)]
+    pub note: Option<String>,
+    /// Wave B per-intent skill slices (BM-9): <=3 skills, authority
+    /// first, total slice <=1,200 est. tokens.
+    #[serde(default)]
+    pub skill_refs: Vec<String>,
+    #[serde(default)]
+    pub skill_slice_tokens: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct IntentProposal {
     pub kind: String,
     pub asset_id: Option<String>,
@@ -267,6 +307,13 @@ pub struct IntentProposal {
     pub budget_tools: Option<u64>,
     pub budget_seconds: Option<u64>,
     pub created_by: String,
+    /// Wave B: phase override; None = phase_for_intent(kind).
+    pub phase: Option<String>,
+    /// Wave B manual typed note (required for operator methodology
+    /// intents; planner intents carry their reason here).
+    pub note: Option<String>,
+    pub skill_refs: Vec<String>,
+    pub skill_slice_tokens: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -372,6 +419,115 @@ pub struct GraphIngestReport {
     pub exploration_id: String,
 }
 
+// ------------------------------------------------ Wave B row types
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhaseTransitionRow {
+    pub id: String,
+    pub engagement_id: String,
+    pub asset_id: Option<String>,
+    pub from_phase: String,
+    pub to_phase: String,
+    pub event: String,
+    pub reason: String,
+    pub back_edge: bool,
+    pub evidence_id: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RotationTimerRow {
+    pub id: String,
+    pub engagement_id: String,
+    pub timer_kind: String,
+    pub timer_key: String,
+    pub asset_id: Option<String>,
+    pub started_at: String,
+    pub last_prompt_at: Option<String>,
+    pub status: String,
+    pub negatives: u64,
+    pub progress: String,
+}
+impl RotationTimerRow {
+    /// Core timer for due-prompt evaluation (BM-7).
+    pub fn to_core(&self) -> Option<RotationTimer> {
+        Some(RotationTimer {
+            kind: TimerKind::from_str(&self.timer_kind).ok()?,
+            key: self.timer_key.clone(),
+            started_epoch: epoch_seconds(&self.started_at),
+            last_prompt_epoch: self.last_prompt_at.as_deref().map(epoch_seconds),
+            negatives: self.negatives,
+            progress: self.progress.clone(),
+            status: self.status.clone(),
+        })
+    }
+}
+
+fn timer_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RotationTimerRow> {
+    Ok(RotationTimerRow {
+        id: row.get(0)?,
+        engagement_id: row.get(1)?,
+        timer_kind: row.get(2)?,
+        timer_key: row.get(3)?,
+        asset_id: row.get(4)?,
+        started_at: row.get(5)?,
+        last_prompt_at: row.get(6)?,
+        status: row.get(7)?,
+        negatives: row.get::<_, i64>(8)? as u64,
+        progress: row.get(9)?,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NegativeResultRow {
+    pub id: String,
+    pub engagement_id: String,
+    pub asset_id: Option<String>,
+    pub timer_kind: Option<String>,
+    pub timer_key: Option<String>,
+    pub vuln_class: Option<String>,
+    pub summary: String,
+    pub evidence_id: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InterestPauseRow {
+    pub id: String,
+    pub engagement_id: String,
+    pub asset_id: String,
+    pub asset: String,
+    pub score: i64,
+    pub reasons: Vec<String>,
+    pub suggested_classes: Vec<String>,
+    /// pending | continue | skip | later
+    pub decision: String,
+    pub created_at: String,
+    pub decided_at: Option<String>,
+}
+
+fn pause_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<InterestPauseRow> {
+    let parse = |idx: usize| -> Vec<String> {
+        row.get::<_, Option<String>>(idx)
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    };
+    Ok(InterestPauseRow {
+        id: row.get(0)?,
+        engagement_id: row.get(1)?,
+        asset_id: row.get(2)?,
+        asset: row.get(3)?,
+        score: row.get(4)?,
+        reasons: parse(5),
+        suggested_classes: parse(6),
+        decision: row.get(7)?,
+        created_at: row.get(8)?,
+        decided_at: row.get(9)?,
+    })
+}
+
 fn engagement_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EngagementRow> {
     let parse_list = |idx: usize| -> Vec<String> {
         row.get::<_, Option<String>>(idx)
@@ -411,10 +567,20 @@ fn engagement_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EngagementRo
             testing_window_end: row.get(20)?,
             roe_notes: row.get(21)?,
         },
+        phase: row
+            .get::<_, Option<String>>(22)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "session-start".into()),
+        phase_reason: row
+            .get::<_, Option<String>>(23)
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
     })
 }
 
-const ENGAGEMENT_COLS: &str = "id, name, scope_hash, scope_label, mode, autonomy, budget_tokens, status, created_at, updated_at, engagement_type, platform, ineligible_classes_json, required_headers_json, required_user_agent, test_account_rules, prohibited_techniques_json, severity_reward, disclosure_notes, testing_window_start, testing_window_end, roe_notes";
+const ENGAGEMENT_COLS: &str = "id, name, scope_hash, scope_label, mode, autonomy, budget_tokens, status, created_at, updated_at, engagement_type, platform, ineligible_classes_json, required_headers_json, required_user_agent, test_account_rules, prohibited_techniques_json, severity_reward, disclosure_notes, testing_window_start, testing_window_end, roe_notes, phase, phase_reason";
 
 fn hunt_session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HuntSessionRow> {
     Ok(HuntSessionRow {
@@ -966,6 +1132,15 @@ impl Store {
                 "SELECT COUNT(*) FROM context_observations WHERE engagement_id = ?1",
             )?,
             hunt_sessions: count("SELECT COUNT(*) FROM hunt_sessions WHERE engagement_id = ?1")?,
+            negative_results: count(
+                "SELECT COUNT(*) FROM negative_results WHERE engagement_id = ?1",
+            )?,
+            interest_pauses_pending: count(
+                "SELECT COUNT(*) FROM interest_pauses WHERE engagement_id = ?1 AND decision = 'pending'",
+            )?,
+            phase_transitions: count(
+                "SELECT COUNT(*) FROM phase_transitions WHERE engagement_id = ?1",
+            )?,
         })
     }
 
@@ -1397,7 +1572,8 @@ fn apply_coverage(
 const INTENT_COLS: &str = "i.id, i.engagement_id, i.kind, i.asset_id, a.canonical, i.vuln_class,
     i.auth_state, i.skill_ref, i.risk_class, i.status, i.priority, i.budget_tokens,
     i.budget_tools, i.budget_seconds, i.created_by, i.created_at, i.updated_at,
-    i.claimed_by, i.finished_at, i.attempts, i.result_summary";
+    i.claimed_by, i.finished_at, i.attempts, i.result_summary, i.phase, i.note,
+    i.skill_refs_json, i.skill_slice_tokens";
 
 fn intent_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<IntentRow> {
     Ok(IntentRow {
@@ -1423,6 +1599,15 @@ fn intent_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<IntentRow> {
         finished_at: row.get(18)?,
         attempts: row.get::<_, i64>(19)? as u64,
         result_summary: row.get(20)?,
+        phase: row.get(21)?,
+        note: row.get(22)?,
+        skill_refs: row
+            .get::<_, Option<String>>(23)
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default(),
+        skill_slice_tokens: row.get::<_, Option<i64>>(24).ok().flatten().unwrap_or(0) as u64,
     })
 }
 
@@ -1475,6 +1660,62 @@ impl Store {
             && !rustysec_core::coverage::valid_vuln_class(class)
         {
             return Err(validation(format!("invalid vuln_class '{class}'")));
+        }
+        // Wave B (BM-6/BM-9): methodology kinds carry a fixed risk
+        // class; manual (operator) proposals must be typed +
+        // budgeted with a bounded note, never free-form shell.
+        // Skill slices: <=3 skills, no competing orchestrator,
+        // total slice <=1,200 est. tokens.
+        if let Some(fixed_risk) = methodology_intent_risk(&proposal.kind)
+            && proposal.risk_class != fixed_risk
+        {
+            return Err(validation(format!(
+                "methodology intent '{}' risk_class must be '{fixed_risk}' (got '{}'); under-classified intents never execute",
+                proposal.kind, proposal.risk_class
+            )));
+        }
+        if proposal.created_by == "operator" && is_methodology_intent(&proposal.kind) {
+            ManualIntent {
+                kind: proposal.kind.clone(),
+                vuln_class: proposal.vuln_class.clone(),
+                note: proposal.note.clone().unwrap_or_default(),
+                budget_tokens: proposal.budget_tokens.unwrap_or(0),
+                budget_tools: proposal.budget_tools.unwrap_or(0),
+                budget_seconds: proposal.budget_seconds.unwrap_or(0),
+            }
+            .validate()
+            .map_err(validation)?;
+        }
+        if let Some(note) = &proposal.note
+            && (note.len() > 500 || note.chars().any(|c| c.is_control()))
+        {
+            return Err(validation(
+                "intent note must be <=500 chars, no control characters",
+            ));
+        }
+        if proposal.skill_refs.len() > MAX_SKILLS_PER_INTENT {
+            return Err(validation(format!(
+                "skill_refs {} exceeds max {MAX_SKILLS_PER_INTENT} skills per intent (BM-9)",
+                proposal.skill_refs.len()
+            )));
+        }
+        if proposal
+            .skill_refs
+            .iter()
+            .any(|name| COMPETING_ORCHESTRATORS.contains(&name.as_str()))
+        {
+            return Err(validation(
+                "competing orchestrator skill refused: bb-methodology is the workflow authority (BM-9)",
+            ));
+        }
+        if proposal.skill_slice_tokens > MAX_SKILL_SLICE_TOKENS {
+            return Err(validation(format!(
+                "skill slice {} est. tokens exceeds per-intent cap {MAX_SKILL_SLICE_TOKENS} (BM-9)",
+                proposal.skill_slice_tokens
+            )));
+        }
+        if let Some(phase) = &proposal.phase {
+            phase.parse::<HuntPhase>().map_err(validation)?;
         }
         if let Some(asset_id) = &proposal.asset_id {
             let in_graph: i64 = self.conn.query_row(
@@ -1598,7 +1839,7 @@ impl Store {
                 params![dedup_key],
                 |row| {
                     let intent = intent_from_row(row)?;
-                    let created: String = row.get(21)?;
+                    let created: String = row.get(25)?;
                     Ok((intent, created))
                 },
             )
@@ -1620,11 +1861,16 @@ impl Store {
             }
         }
         let id = rustysec_core::new_id("intent");
+        let phase = proposal
+            .phase
+            .clone()
+            .unwrap_or_else(|| phase_for_intent(&proposal.kind).as_str().to_string());
         self.conn.execute(
             "INSERT INTO intents(id, engagement_id, kind, asset_id, vuln_class, auth_state,
                 skill_ref, risk_class, status, priority, budget_tokens, budget_tools,
-                budget_seconds, created_by, created_at, updated_at, dedup_key)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'proposed',?9,?10,?11,?12,?13,?14,?14,?15)",
+                budget_seconds, created_by, created_at, updated_at, dedup_key,
+                phase, note, skill_refs_json, skill_slice_tokens)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'proposed',?9,?10,?11,?12,?13,?14,?14,?15,?16,?17,?18,?19)",
             params![
                 id,
                 engagement_id,
@@ -1640,9 +1886,31 @@ impl Store {
                 proposal.budget_seconds.map(|v| v as i64),
                 proposal.created_by,
                 now,
-                dedup_key
+                dedup_key,
+                phase,
+                proposal.note.as_deref().map(redact_text),
+                serde_json::to_string(&proposal.skill_refs).unwrap_or_else(|_| "[]".into()),
+                proposal.skill_slice_tokens as i64
             ],
         )?;
+        // Per-asset phase follows the latest intent for that asset
+        // (BM-6); engagement phase moves only on evidence events.
+        if let Some(asset_id) = &proposal.asset_id {
+            self.conn.execute(
+                "INSERT INTO asset_phases(engagement_id, asset_id, phase, reason, updated_at)
+                 VALUES (?1,?2,?3,?4,?5)
+                 ON CONFLICT(engagement_id, asset_id) DO UPDATE SET
+                   phase = excluded.phase, reason = excluded.reason,
+                   updated_at = excluded.updated_at",
+                params![
+                    engagement_id,
+                    asset_id,
+                    phase,
+                    format!("intent {} ({})", id, proposal.kind),
+                    now
+                ],
+            )?;
+        }
         // Queue the coverage cell so gaps distinguish queued from
         // untested (only when the intent names a class + asset).
         if let (Some(asset_id), Some(class)) = (&proposal.asset_id, &proposal.vuln_class) {
@@ -1843,6 +2111,31 @@ impl Store {
                 Some(&intent.id),
                 Some(evidence),
                 &now,
+            )?;
+            // BM-7: a tested-clean result is a recorded negative
+            // (coverage evidence), counted on matching timers.
+            tx.execute(
+                "INSERT INTO negative_results(id, engagement_id, asset_id, timer_kind,
+                    timer_key, vuln_class, summary, evidence_id, created_at)
+                 VALUES (?1,?2,?3,NULL,NULL,?4,?5,?6,?7)",
+                params![
+                    rustysec_core::new_id("neg"),
+                    intent.engagement_id,
+                    asset_id,
+                    class,
+                    redact_text(&format!(
+                        "{} tested-clean on asset (intent {})",
+                        class, intent.id
+                    )),
+                    evidence,
+                    now
+                ],
+            )?;
+            tx.execute(
+                "UPDATE rotation_timers SET negatives = negatives + 1, updated_at = ?2
+                 WHERE engagement_id = ?1 AND status = 'active'
+                   AND (asset_id = ?3 OR timer_key = ?4)",
+                params![intent.engagement_id, now, asset_id, class],
             )?;
         }
         tx.commit()?;
@@ -2306,6 +2599,11 @@ impl Store {
             "findings": findings,
             "hunt_sessions": self.list_hunt_sessions(&eng.id, 100_000)?,
             "context_observations": self.list_context_observations(&eng.id, 100_000)?,
+            "phase_transitions": self.list_phase_transitions(&eng.id, 100_000)?,
+            "asset_phases": self.asset_phases(&eng.id)?,
+            "rotation_timers": self.list_rotation_timers(&eng.id)?,
+            "negative_results": self.list_negatives(&eng.id, 100_000)?,
+            "interest_pauses": self.list_interest_pauses(&eng.id)?,
             "note": "target-sensitive engagement data; secrets redacted; coverage tested-clean means tested with evidence, not secure",
         });
         self.audit_graph(
@@ -2335,6 +2633,9 @@ pub struct EngagementFinding {
     pub classification: String,
     #[serde(default)]
     pub control_mapping: Option<String>,
+    /// Wave B candidate/sibling timer anchor (first_seen_at).
+    #[serde(default)]
+    pub first_seen_at: String,
 }
 
 fn default_classification() -> String {
@@ -2532,7 +2833,7 @@ impl Store {
     ) -> Result<Vec<EngagementFinding>, StorageError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, title, severity, status, asset, asset_id, rule_id,
-                    classification, control_mapping FROM findings
+                    classification, control_mapping, first_seen_at FROM findings
              WHERE engagement_id = ?1 AND (?2 IS NULL OR status = ?2)
                AND classification != 'context'
              ORDER BY created_at, id LIMIT ?3",
@@ -2548,6 +2849,7 @@ impl Store {
                 rule_id: row.get(6)?,
                 classification: row.get(7)?,
                 control_mapping: row.get(8)?,
+                first_seen_at: row.get(9)?,
             })
         })?;
         let mut out = Vec::new();
@@ -2591,6 +2893,524 @@ impl Store {
             }),
         )?;
         self.get_engagement(&eng.id)
+    }
+
+    // ------------------------------------------- Wave B phase state
+
+    /// Evidence-driven phase transition (BM-6): records the
+    /// transition, updates engagement phase (and per-asset phase
+    /// when an asset is named), audits it. Back-edges are normal.
+    /// `operator_target` is required only for OperatorMove.
+    pub fn transition_phase(
+        &self,
+        engagement_id: &str,
+        asset_id: Option<&str>,
+        event: PhaseEvent,
+        operator_target: Option<HuntPhase>,
+        reason: &str,
+        evidence_id: Option<&str>,
+    ) -> Result<PhaseTransitionRow, StorageError> {
+        let eng = self.get_engagement(engagement_id)?;
+        let from: HuntPhase = eng.phase.parse().unwrap_or(HuntPhase::SessionStart);
+        let mut transition = phase_transition(from, event, reason);
+        if event == PhaseEvent::OperatorMove {
+            let Some(target) = operator_target else {
+                return Err(validation(
+                    "operator-move requires an explicit target phase",
+                ));
+            };
+            transition.to = target;
+            transition.back_edge = target.order() < from.order();
+        }
+        let now = rustysec_core::now_rfc3339();
+        let id = rustysec_core::new_id("phase");
+        self.conn.execute(
+            "INSERT INTO phase_transitions(id, engagement_id, asset_id, from_phase,
+                to_phase, event, reason, evidence_id, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![
+                id,
+                eng.id,
+                asset_id,
+                transition.from.as_str(),
+                transition.to.as_str(),
+                event.as_str(),
+                redact_text(&transition.reason),
+                evidence_id,
+                now
+            ],
+        )?;
+        self.conn.execute(
+            "UPDATE engagements SET phase = ?2, phase_reason = ?3,
+                phase_updated_at = ?4, updated_at = ?4 WHERE id = ?1",
+            params![
+                eng.id,
+                transition.to.as_str(),
+                redact_text(&transition.reason),
+                now
+            ],
+        )?;
+        if let Some(asset_id) = asset_id {
+            self.conn.execute(
+                "INSERT INTO asset_phases(engagement_id, asset_id, phase, reason, updated_at)
+                 VALUES (?1,?2,?3,?4,?5)
+                 ON CONFLICT(engagement_id, asset_id) DO UPDATE SET
+                   phase = excluded.phase, reason = excluded.reason,
+                   updated_at = excluded.updated_at",
+                params![
+                    eng.id,
+                    asset_id,
+                    transition.to.as_str(),
+                    redact_text(&transition.reason),
+                    now
+                ],
+            )?;
+        }
+        self.audit_graph(
+            "phase_transition",
+            serde_json::json!({
+                "engagement_id": eng.id, "asset_id": asset_id,
+                "from": transition.from.as_str(), "to": transition.to.as_str(),
+                "event": event.as_str(), "back_edge": transition.back_edge,
+                "reason": transition.reason,
+            }),
+        )?;
+        Ok(PhaseTransitionRow {
+            id,
+            engagement_id: eng.id,
+            asset_id: asset_id.map(|s| s.to_string()),
+            from_phase: transition.from.as_str().to_string(),
+            to_phase: transition.to.as_str().to_string(),
+            event: event.as_str().to_string(),
+            reason: transition.reason,
+            back_edge: transition.back_edge,
+            evidence_id: evidence_id.map(|s| s.to_string()),
+            created_at: now,
+        })
+    }
+
+    pub fn list_phase_transitions(
+        &self,
+        engagement_id: &str,
+        limit: u64,
+    ) -> Result<Vec<PhaseTransitionRow>, StorageError> {
+        let eng = self.get_engagement(engagement_id)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, engagement_id, asset_id, from_phase, to_phase, event,
+                    reason, evidence_id, created_at FROM phase_transitions
+             WHERE engagement_id = ?1 ORDER BY created_at DESC, id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![eng.id, limit as i64], |row| {
+            let from_phase: String = row.get(3)?;
+            let to_phase: String = row.get(4)?;
+            let back_edge = match (
+                from_phase.parse::<HuntPhase>(),
+                to_phase.parse::<HuntPhase>(),
+            ) {
+                (Ok(f), Ok(t)) => t.order() < f.order(),
+                _ => false,
+            };
+            Ok(PhaseTransitionRow {
+                id: row.get(0)?,
+                engagement_id: row.get(1)?,
+                asset_id: row.get(2)?,
+                from_phase,
+                to_phase,
+                event: row.get(5)?,
+                reason: row.get(6)?,
+                back_edge,
+                evidence_id: row.get(7)?,
+                created_at: row.get(8)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        out.reverse();
+        Ok(out)
+    }
+
+    /// Per-asset phase map (asset_id -> phase slug).
+    pub fn asset_phases(
+        &self,
+        engagement_id: &str,
+    ) -> Result<BTreeMap<String, String>, StorageError> {
+        let eng = self.get_engagement(engagement_id)?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT asset_id, phase FROM asset_phases WHERE engagement_id = ?1")?;
+        let rows = stmt.query_map(params![eng.id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = BTreeMap::new();
+        for r in rows {
+            let (asset_id, phase) = r?;
+            out.insert(asset_id, phase);
+        }
+        Ok(out)
+    }
+
+    // ---------------------------------------- Wave B rotation timers
+
+    /// Start (or refresh progress on) a rotation clock. An existing
+    /// active clock keeps its original start; a closed clock
+    /// (rotated/stopped/dropped) restarts fresh. Timers prompt only
+    /// (BM-7): starting one never blocks or kills work.
+    pub fn upsert_rotation_timer(
+        &self,
+        engagement_id: &str,
+        kind: TimerKind,
+        key: &str,
+        asset_id: Option<&str>,
+        started_at_rfc3339: &str,
+        progress: &str,
+    ) -> Result<RotationTimerRow, StorageError> {
+        let eng = self.get_engagement(engagement_id)?;
+        let now = rustysec_core::now_rfc3339();
+        self.conn.execute(
+            "INSERT INTO rotation_timers(id, engagement_id, timer_kind, timer_key,
+                asset_id, started_at, status, progress, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,'active',?7,?8)
+             ON CONFLICT(engagement_id, timer_kind, timer_key) DO UPDATE SET
+               asset_id = COALESCE(excluded.asset_id, rotation_timers.asset_id),
+               progress = excluded.progress, updated_at = excluded.updated_at,
+               started_at = CASE WHEN rotation_timers.status = 'active'
+                                 THEN rotation_timers.started_at
+                                 ELSE excluded.started_at END,
+               last_prompt_at = CASE WHEN rotation_timers.status = 'active'
+                                     THEN rotation_timers.last_prompt_at
+                                     ELSE NULL END,
+               negatives = CASE WHEN rotation_timers.status = 'active'
+                                THEN rotation_timers.negatives ELSE 0 END,
+               status = 'active'",
+            params![
+                rustysec_core::new_id("timer"),
+                eng.id,
+                kind.as_str(),
+                key,
+                asset_id,
+                started_at_rfc3339,
+                redact_text(&progress.chars().take(300).collect::<String>()),
+                now
+            ],
+        )?;
+        self.rotation_timer(&eng.id, kind, key)?
+            .ok_or_else(|| validation("rotation timer vanished after upsert"))
+    }
+
+    pub fn rotation_timer(
+        &self,
+        engagement_id: &str,
+        kind: TimerKind,
+        key: &str,
+    ) -> Result<Option<RotationTimerRow>, StorageError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, engagement_id, timer_kind, timer_key, asset_id,
+                        started_at, last_prompt_at, status, negatives, progress
+                 FROM rotation_timers
+                 WHERE engagement_id = ?1 AND timer_kind = ?2 AND timer_key = ?3",
+                params![engagement_id, kind.as_str(), key],
+                timer_from_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn list_rotation_timers(
+        &self,
+        engagement_id: &str,
+    ) -> Result<Vec<RotationTimerRow>, StorageError> {
+        let eng = self.get_engagement(engagement_id)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, engagement_id, timer_kind, timer_key, asset_id,
+                    started_at, last_prompt_at, status, negatives, progress
+             FROM rotation_timers WHERE engagement_id = ?1
+             ORDER BY started_at, timer_kind, timer_key",
+        )?;
+        let rows = stmt.query_map(params![eng.id], timer_from_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Record that a prompt was surfaced (re-prompt after another
+    /// threshold interval if the operator continues / is absent).
+    pub fn mark_timer_prompted(
+        &self,
+        engagement_id: &str,
+        kind: TimerKind,
+        key: &str,
+    ) -> Result<(), StorageError> {
+        let eng = self.get_engagement(engagement_id)?;
+        self.conn.execute(
+            "UPDATE rotation_timers SET last_prompt_at = ?4, updated_at = ?4
+             WHERE engagement_id = ?1 AND timer_kind = ?2 AND timer_key = ?3",
+            params![eng.id, kind.as_str(), key, rustysec_core::now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// Operator rotation decision (BM-7). Rotate/stop close the
+    /// clock and record a negative; continue re-arms it. Candidate
+    /// rotate/stop = dropped + documented.
+    pub fn decide_rotation_timer(
+        &self,
+        engagement_id: &str,
+        kind: TimerKind,
+        key: &str,
+        decision: RotationDecision,
+    ) -> Result<RotationTimerRow, StorageError> {
+        let eng = self.get_engagement(engagement_id)?;
+        let timer = self
+            .rotation_timer(&eng.id, kind, key)?
+            .ok_or_else(|| StorageError::NotFound(format!("timer {}:{key}", kind.as_str())))?;
+        let now = rustysec_core::now_rfc3339();
+        let status = match decision {
+            RotationDecision::Continue => "active",
+            RotationDecision::Rotate if kind == TimerKind::Candidate => "dropped",
+            RotationDecision::Rotate => "rotated",
+            RotationDecision::Stop if kind == TimerKind::Candidate => "dropped",
+            RotationDecision::Stop => "stopped",
+        };
+        self.conn.execute(
+            "UPDATE rotation_timers SET status = ?4,
+                last_prompt_at = CASE WHEN ?4 = 'active' THEN ?5 ELSE last_prompt_at END,
+                updated_at = ?5
+             WHERE engagement_id = ?1 AND timer_kind = ?2 AND timer_key = ?3",
+            params![eng.id, kind.as_str(), key, status, now],
+        )?;
+        if decision != RotationDecision::Continue {
+            self.record_negative(
+                &eng.id,
+                timer.asset_id.as_deref(),
+                Some(kind),
+                Some(key),
+                None,
+                &format!(
+                    "rotation {}: {} clock on {} closed by operator; negatives recorded as coverage evidence",
+                    status,
+                    kind.as_str(),
+                    key
+                ),
+                None,
+            )?;
+        }
+        self.audit_graph(
+            "rotation_decision",
+            serde_json::json!({
+                "engagement_id": eng.id, "timer_kind": kind.as_str(),
+                "timer_key": key, "status": status,
+            }),
+        )?;
+        self.rotation_timer(&eng.id, kind, key)?
+            .ok_or_else(|| validation("rotation timer vanished after decision"))
+    }
+
+    // --------------------------------------- Wave B negative results
+
+    /// Record a negative result as coverage evidence (BM-7): tested,
+    /// nothing found, documented so it is not re-tested blindly.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_negative(
+        &self,
+        engagement_id: &str,
+        asset_id: Option<&str>,
+        timer_kind: Option<TimerKind>,
+        timer_key: Option<&str>,
+        vuln_class: Option<&str>,
+        summary: &str,
+        evidence_id: Option<&str>,
+    ) -> Result<NegativeResultRow, StorageError> {
+        let eng = self.get_engagement(engagement_id)?;
+        if summary.trim().is_empty() || summary.len() > 500 {
+            return Err(validation("negative summary must be 1-500 chars"));
+        }
+        let now = rustysec_core::now_rfc3339();
+        let id = rustysec_core::new_id("neg");
+        self.conn.execute(
+            "INSERT INTO negative_results(id, engagement_id, asset_id, timer_kind,
+                timer_key, vuln_class, summary, evidence_id, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![
+                id,
+                eng.id,
+                asset_id,
+                timer_kind.map(|k| k.as_str()),
+                timer_key,
+                vuln_class,
+                redact_text(summary),
+                evidence_id,
+                now
+            ],
+        )?;
+        if let (Some(kind), Some(key)) = (timer_kind, timer_key) {
+            self.conn.execute(
+                "UPDATE rotation_timers SET negatives = negatives + 1, updated_at = ?4
+                 WHERE engagement_id = ?1 AND timer_kind = ?2 AND timer_key = ?3",
+                params![eng.id, kind.as_str(), key, now],
+            )?;
+        }
+        Ok(NegativeResultRow {
+            id,
+            engagement_id: eng.id,
+            asset_id: asset_id.map(|s| s.to_string()),
+            timer_kind: timer_kind.map(|k| k.as_str().to_string()),
+            timer_key: timer_key.map(|s| s.to_string()),
+            vuln_class: vuln_class.map(|s| s.to_string()),
+            summary: redact_text(summary),
+            evidence_id: evidence_id.map(|s| s.to_string()),
+            created_at: now,
+        })
+    }
+
+    pub fn list_negatives(
+        &self,
+        engagement_id: &str,
+        limit: u64,
+    ) -> Result<Vec<NegativeResultRow>, StorageError> {
+        let eng = self.get_engagement(engagement_id)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, engagement_id, asset_id, timer_kind, timer_key,
+                    vuln_class, summary, evidence_id, created_at
+             FROM negative_results WHERE engagement_id = ?1
+             ORDER BY created_at DESC, id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![eng.id, limit as i64], |row| {
+            Ok(NegativeResultRow {
+                id: row.get(0)?,
+                engagement_id: row.get(1)?,
+                asset_id: row.get(2)?,
+                timer_kind: row.get(3)?,
+                timer_key: row.get(4)?,
+                vuln_class: row.get(5)?,
+                summary: row.get(6)?,
+                evidence_id: row.get(7)?,
+                created_at: row.get(8)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        out.reverse();
+        Ok(out)
+    }
+
+    // ---------------------------------------- Wave B interest pauses
+
+    /// Record an interest pause point (BM-8). One row per asset: a
+    /// decided asset never re-pauses; a pending row is the resume
+    /// point for non-interactive stops. Returns (row, newly_created).
+    pub fn record_interest_pause(
+        &self,
+        engagement_id: &str,
+        asset_id: &str,
+        asset: &str,
+        score: i64,
+        reasons: &[String],
+        suggested_classes: &[String],
+    ) -> Result<(InterestPauseRow, bool), StorageError> {
+        let eng = self.get_engagement(engagement_id)?;
+        let now = rustysec_core::now_rfc3339();
+        let changed = self.conn.execute(
+            "INSERT OR IGNORE INTO interest_pauses(id, engagement_id, asset_id,
+                asset, score, reasons_json, suggested_classes_json, decision, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,'pending',?8)",
+            params![
+                rustysec_core::new_id("pause"),
+                eng.id,
+                asset_id,
+                redact_text(asset),
+                score,
+                serde_json::to_string(reasons).unwrap_or_else(|_| "[]".into()),
+                serde_json::to_string(suggested_classes).unwrap_or_else(|_| "[]".into()),
+                now
+            ],
+        )?;
+        let row = self
+            .interest_pause_for_asset(&eng.id, asset_id)?
+            .ok_or_else(|| validation("interest pause vanished after insert"))?;
+        if changed > 0 {
+            self.audit_graph(
+                "interest_pause",
+                serde_json::json!({
+                    "engagement_id": eng.id, "asset_id": asset_id,
+                    "asset": asset, "score": score,
+                }),
+            )?;
+        }
+        Ok((row, changed > 0))
+    }
+
+    pub fn interest_pause_for_asset(
+        &self,
+        engagement_id: &str,
+        asset_id: &str,
+    ) -> Result<Option<InterestPauseRow>, StorageError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, engagement_id, asset_id, asset, score, reasons_json,
+                        suggested_classes_json, decision, created_at, decided_at
+                 FROM interest_pauses WHERE engagement_id = ?1 AND asset_id = ?2",
+                params![engagement_id, asset_id],
+                pause_from_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn list_interest_pauses(
+        &self,
+        engagement_id: &str,
+    ) -> Result<Vec<InterestPauseRow>, StorageError> {
+        let eng = self.get_engagement(engagement_id)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, engagement_id, asset_id, asset, score, reasons_json,
+                    suggested_classes_json, decision, created_at, decided_at
+             FROM interest_pauses WHERE engagement_id = ?1
+             ORDER BY score DESC, created_at",
+        )?;
+        let rows = stmt.query_map(params![eng.id], pause_from_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn decide_interest_pause(
+        &self,
+        engagement_id: &str,
+        asset_id: &str,
+        decision: InterestDecision,
+    ) -> Result<InterestPauseRow, StorageError> {
+        let eng = self.get_engagement(engagement_id)?;
+        let now = rustysec_core::now_rfc3339();
+        let changed = self.conn.execute(
+            "UPDATE interest_pauses SET decision = ?3, decided_at = ?4
+             WHERE engagement_id = ?1 AND asset_id = ?2",
+            params![eng.id, asset_id, decision.as_str(), now],
+        )?;
+        if changed == 0 {
+            return Err(StorageError::NotFound(format!(
+                "interest pause for asset {asset_id}"
+            )));
+        }
+        self.audit_graph(
+            "interest_pause_decision",
+            serde_json::json!({
+                "engagement_id": eng.id, "asset_id": asset_id,
+                "decision": decision.as_str(),
+            }),
+        )?;
+        self.interest_pause_for_asset(&eng.id, asset_id)?
+            .ok_or_else(|| validation("interest pause vanished after decision"))
     }
 }
 
@@ -2745,6 +3565,7 @@ mod tests {
             budget_tools: Some(2),
             budget_seconds: Some(300),
             created_by: "planner".into(),
+            ..Default::default()
         };
         let (intent, coalesced) = store.propose_intent(&eng.id, &proposal).unwrap();
         assert!(!coalesced);
@@ -2899,6 +3720,7 @@ mod tests {
             budget_tools: Some(1),
             budget_seconds: Some(60),
             created_by: "planner".into(),
+            ..Default::default()
         };
         let (low, _) = store
             .propose_intent(&eng.id, &mk("enumerate", "network-passive", 1, None))
@@ -3023,6 +3845,7 @@ mod tests {
             budget_tools: Some(1),
             budget_seconds: Some(60),
             created_by: "planner".into(),
+            ..Default::default()
         };
         assert!(
             store
@@ -3253,6 +4076,212 @@ mod tests {
             path.with_extension("db.bak-6").exists(),
             "pre-migration backup"
         );
+    }
+
+    #[test]
+    fn wave_b_phase_timers_negatives_interest_pause() {
+        let (_dir, store, eng) = store_with_engagement();
+        assert_eq!(eng.phase, "session-start");
+        // Non-linear transitions incl. back-edges, recorded.
+        let t = store
+            .transition_phase(
+                &eng.id,
+                None,
+                PhaseEvent::SessionDefined,
+                None,
+                "defined",
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            (t.from_phase.as_str(), t.to_phase.as_str()),
+            ("session-start", "recon")
+        );
+        store
+            .transition_phase(
+                &eng.id,
+                None,
+                PhaseEvent::SurfaceFound,
+                None,
+                "hosts live",
+                None,
+            )
+            .unwrap();
+        store
+            .transition_phase(
+                &eng.id,
+                None,
+                PhaseEvent::MappingComplete,
+                None,
+                "mapped",
+                None,
+            )
+            .unwrap();
+        let back = store
+            .transition_phase(
+                &eng.id,
+                None,
+                PhaseEvent::NewApiDiscovered,
+                None,
+                "new api",
+                None,
+            )
+            .unwrap();
+        assert_eq!(back.to_phase, "map");
+        assert!(back.back_edge);
+        let crit = store
+            .transition_phase(&eng.id, None, PhaseEvent::CriticalFound, None, "crit", None)
+            .unwrap();
+        assert_eq!(crit.to_phase, "validate-report");
+        assert_eq!(
+            store.get_engagement(&eng.id).unwrap().phase,
+            "validate-report"
+        );
+        assert_eq!(store.list_phase_transitions(&eng.id, 50).unwrap().len(), 5);
+        // Operator move needs explicit target.
+        assert!(
+            store
+                .transition_phase(&eng.id, None, PhaseEvent::OperatorMove, None, "x", None)
+                .is_err()
+        );
+        store
+            .transition_phase(
+                &eng.id,
+                None,
+                PhaseEvent::OperatorMove,
+                Some(HuntPhase::Find),
+                "resume",
+                None,
+            )
+            .unwrap();
+
+        // Seed an asset; manual methodology intent typed+budgeted.
+        store
+            .seed_assets(
+                &eng.id,
+                &[("endpoint".into(), "https://example.com/item?id".into())],
+            )
+            .unwrap();
+        let asset = store.list_assets(&eng.id, None, 10).unwrap()[0].clone();
+        let manual = IntentProposal {
+            kind: "hypothesis".into(),
+            asset_id: Some(asset.id.clone()),
+            vuln_class: Some("idor".into()),
+            auth_state: "unauthenticated".into(),
+            risk_class: "read-only".into(),
+            priority: 50,
+            budget_tokens: Some(1200),
+            budget_tools: Some(0),
+            budget_seconds: Some(1200),
+            created_by: "operator".into(),
+            note: Some("order id may lack ownership check".into()),
+            skill_refs: vec!["bb-methodology".into(), "hunt-idor".into()],
+            skill_slice_tokens: 1100,
+            ..Default::default()
+        };
+        let (intent, _) = store.propose_intent(&eng.id, &manual).unwrap();
+        assert_eq!(intent.phase.as_deref(), Some("find"));
+        assert_eq!(intent.skill_refs.len(), 2);
+        assert_eq!(
+            store
+                .asset_phases(&eng.id)
+                .unwrap()
+                .get(&asset.id)
+                .map(|s| s.as_str()),
+            Some("find")
+        );
+        // Shell note, wrong risk, competing orchestrator, slice cap refused.
+        for bad in [
+            IntentProposal {
+                note: Some("curl x; id".into()),
+                ..manual.clone()
+            },
+            IntentProposal {
+                risk_class: "network-active".into(),
+                ..manual.clone()
+            },
+            IntentProposal {
+                skill_refs: vec!["bug-bounty".into()],
+                ..manual.clone()
+            },
+            IntentProposal {
+                skill_slice_tokens: 1201,
+                ..manual.clone()
+            },
+            IntentProposal {
+                budget_tokens: None,
+                ..manual.clone()
+            },
+        ] {
+            assert!(store.propose_intent(&eng.id, &bad).is_err(), "{bad:?}");
+        }
+
+        // Rotation timer + negative + decision closes with negative.
+        let timer = store
+            .upsert_rotation_timer(
+                &eng.id,
+                TimerKind::Endpoint,
+                &asset.canonical,
+                Some(&asset.id),
+                "2026-12-11T00:00:00Z",
+                "testing idor",
+            )
+            .unwrap();
+        assert_eq!(timer.status, "active");
+        store
+            .record_negative(
+                &eng.id,
+                Some(&asset.id),
+                Some(TimerKind::Endpoint),
+                Some(&asset.canonical),
+                Some("idor"),
+                "idor tested-clean, ownership enforced",
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .rotation_timer(&eng.id, TimerKind::Endpoint, &asset.canonical)
+                .unwrap()
+                .unwrap()
+                .negatives,
+            1
+        );
+        let closed = store
+            .decide_rotation_timer(
+                &eng.id,
+                TimerKind::Endpoint,
+                &asset.canonical,
+                RotationDecision::Rotate,
+            )
+            .unwrap();
+        assert_eq!(closed.status, "rotated");
+        assert_eq!(store.list_negatives(&eng.id, 50).unwrap().len(), 2);
+
+        // Interest pause: one row per asset, decision sticks.
+        let (pause, created) = store
+            .record_interest_pause(
+                &eng.id,
+                &asset.id,
+                &asset.canonical,
+                42,
+                &["api surface".into()],
+                &["idor".into()],
+            )
+            .unwrap();
+        assert!(created && pause.decision == "pending");
+        let (again, created) = store
+            .record_interest_pause(&eng.id, &asset.id, &asset.canonical, 55, &[], &[])
+            .unwrap();
+        assert!(!created && again.score == 42);
+        let decided = store
+            .decide_interest_pause(&eng.id, &asset.id, InterestDecision::Later)
+            .unwrap();
+        assert_eq!(decided.decision, "later");
+        let counts = store.engagement_counts(&eng.id).unwrap();
+        assert_eq!(counts.negative_results, 2);
+        assert_eq!(counts.interest_pauses_pending, 0);
+        assert!(counts.phase_transitions >= 6);
     }
 
     #[test]

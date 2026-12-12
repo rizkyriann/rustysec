@@ -1432,6 +1432,9 @@ fn deep_hunting_scenario() -> DeepHuntingScenario {
         engagement_type: Some("bug-bounty".into()),
         program: Default::default(),
         session: None,
+        phase: "recon".into(),
+        asset_phases: Default::default(),
+        excluded_asset_ids: Default::default(),
     };
     let digest = crate::hunt::build_digest(&input, "assets=27 findings=4");
     let digest_est = mock_estimate(&digest);
@@ -1488,6 +1491,7 @@ fn deep_hunting_scenario() -> DeepHuntingScenario {
                 budget_tools: Some(1),
                 budget_seconds: Some(900),
                 created_by: "planner".into(),
+                ..Default::default()
             };
             let (_first, coalesced_first) = store.propose_intent(&eng.id, &proposal).ok()?;
             let (_second, coalesced_second) = store.propose_intent(&eng.id, &proposal).ok()?;

@@ -899,6 +899,21 @@ fn engagement_screen_proof_viewer_and_intent_confirm() {
         engagement_type: Some("bug-bounty".into()),
         platform: Some("hackerone".into()),
         definition_line: Some("define: checkout -> ato | select: idor,xss | route: deep".into()),
+        phase: Some("find".into()),
+        phase_reason: Some("mapping complete".into()),
+        effort_line: Some(
+            "effort guidance (SaaS bug-bounty): recon/map 10% / find 70% / prove+validate-report 20% (planning guidance, not a quota)"
+                .into(),
+        ),
+        asset_phase_counts: vec![("find".into(), 2), ("map".into(), 1)],
+        pending_pause: Some((
+            "asset_9".into(),
+            "https://app.example.com/admin".into(),
+            42,
+            "administrative surface".into(),
+        )),
+        rotation_prompts_due: vec!["rotation [endpoint] https://app.example.com/item: 25m elapsed".into()],
+        negative_results: 3,
         synthesis: Some(EngagementSynthesis {
             engagement_name: "example".into(),
             assets_total: 3,
@@ -987,6 +1002,12 @@ fn engagement_screen_proof_viewer_and_intent_confirm() {
     assert!(text.contains("coverage 95.0% tested"), "{text}");
     assert!(text.contains("score=80"), "{text}");
     assert!(text.contains("chains: 1 validated"), "{text}");
+    // Wave B Engage parity: phase/effort/pause/timer/negatives.
+    assert!(text.contains("phase=find"), "{text}");
+    assert!(text.contains("effort guidance (SaaS bug-bounty)"), "{text}");
+    assert!(text.contains("INTEREST PAUSE [42]"), "{text}");
+    assert!(text.contains("rotation due:"), "{text}");
+    assert!(text.contains("negatives=3"), "{text}");
     // Enter opens proof viewer with chain links + bound proof quote.
     key(&mut app, KeyCode::Enter);
     assert!(app.detail_open);

@@ -770,6 +770,20 @@ pub fn load_skill_body(entry: &SkillEntry) -> Result<crate::Segment, Vec<Issue>>
 /// Like `load_skill_body`, with the task prompt so compat slicing can
 /// prioritize keyword-matching sections (DC-4). Native bodies ignore it.
 pub fn load_skill_body_for(entry: &SkillEntry, prompt: &str) -> Result<crate::Segment, Vec<Issue>> {
+    load_skill_body_capped(entry, prompt, crate::validate::BODY_HARD_CAP)
+}
+
+/// Load a skill slice under a caller token cap (bb-methodology Wave B
+/// BM-9: <=3 skills share one per-intent 1,200-token budget). Compat
+/// bodies slice by section; native bodies truncate with disclosure.
+/// The returned segment's est_tokens never exceeds `cap` (cap is
+/// clamped to the 1,200 hard cap). Skill files are read-only.
+pub fn load_skill_body_capped(
+    entry: &SkillEntry,
+    prompt: &str,
+    cap: u64,
+) -> Result<crate::Segment, Vec<Issue>> {
+    let cap = cap.clamp(1, crate::validate::BODY_HARD_CAP);
     let text = std::fs::read_to_string(&entry.path).map_err(|e| {
         vec![Issue::error(format!(
             "cannot read {}: {e}",
@@ -819,13 +833,14 @@ pub fn load_skill_body_for(entry: &SkillEntry, prompt: &str) -> Result<crate::Se
             .map(|c| c.escalation_example)
             .unwrap_or(false);
         let keywords = crate::routing::keywords(prompt);
-        let slice = crate::compat::slice_body(
+        let slice = crate::compat::slice_body_capped(
             body,
             body_start_line,
             &meta.name,
             &meta.version,
             &keywords,
             escalation_example,
+            cap,
         );
         return Ok(crate::Segment::new(
             format!("skill:{}@{}", meta.name, meta.version),
@@ -847,7 +862,17 @@ pub fn load_skill_body_for(entry: &SkillEntry, prompt: &str) -> Result<crate::Se
     }
     let meta = meta.unwrap();
     let clean = crate::instructions::strip_html_comments(body);
-    let redacted = rustysec_core::redact::redact(&clean);
+    let mut redacted = rustysec_core::redact::redact(&clean);
+    if rustysec_token::estimate_tokens(&redacted) > cap {
+        while rustysec_token::estimate_tokens(&redacted) > cap && redacted.len() > 64 {
+            let keep = (redacted.len() * 3 / 4).max(64);
+            redacted.truncate(keep);
+            while !redacted.is_char_boundary(redacted.len()) {
+                redacted.pop();
+            }
+        }
+        redacted.push_str("\n[slice truncated to per-intent token cap]");
+    }
     Ok(crate::Segment::new(
         format!("skill:{}@{}", meta.name, meta.version),
         6,

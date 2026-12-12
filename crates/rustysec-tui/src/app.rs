@@ -199,6 +199,13 @@ pub enum ActionRequest {
     IntentSkip {
         id: String,
     },
+    /// Wave B: decide a pending interest pause (BM-8 parity with
+    /// the CLI prompt; queue state only, hunt resumes separately).
+    InterestPauseDecision {
+        engagement: String,
+        asset_id: String,
+        decision: String,
+    },
 }
 
 /// Destructive-action confirm (§7.4): same discipline as the
@@ -1701,6 +1708,34 @@ impl App {
                                     "Skip intent {id}? It will not execute. y confirm · n/Esc keep"
                                 ),
                                 ActionRequest::IntentSkip { id },
+                                self.last_now_ms,
+                            );
+                        }
+                    }
+                    (Screen::Engagement, 'c')
+                    | (Screen::Engagement, 's')
+                    | (Screen::Engagement, 'l') => {
+                        // Interest-pause decision keys (BM-8): only
+                        // live while a pause is pending.
+                        if let (Some(selected), Some((asset_id, asset, score, _))) = (
+                            self.engagement.selected.clone(),
+                            self.engagement.pending_pause.clone(),
+                        ) {
+                            let decision = match c {
+                                'c' => "continue",
+                                's' => "skip",
+                                _ => "later",
+                            };
+                            return self.open_confirm(
+                                "Interest pause".to_string(),
+                                format!(
+                                    "Interesting [{score}] {asset}: decide '{decision}'? Hunt resumes separately (rustysec hunt resume {selected}). y confirm · n/Esc keep"
+                                ),
+                                ActionRequest::InterestPauseDecision {
+                                    engagement: selected,
+                                    asset_id,
+                                    decision: decision.to_string(),
+                                },
                                 self.last_now_ms,
                             );
                         }

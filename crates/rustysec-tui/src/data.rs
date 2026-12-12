@@ -91,6 +91,15 @@ pub struct EngagementData {
     pub engagement_type: Option<String>,
     pub platform: Option<String>,
     pub definition_line: Option<String>,
+    /// bb-methodology Wave B Engage state (BM-6..BM-8).
+    pub phase: Option<String>,
+    pub phase_reason: Option<String>,
+    pub effort_line: Option<String>,
+    pub asset_phase_counts: Vec<(String, u64)>,
+    /// Pending interest pause: (asset_id, asset, score, reasons).
+    pub pending_pause: Option<(String, String, i64, String)>,
+    pub rotation_prompts_due: Vec<String>,
+    pub negative_results: u64,
 }
 
 /// Findings + Wave D knowledge bundle (prioritization/coverage).
@@ -599,6 +608,7 @@ impl Loader {
             }
             None => (None, Vec::new()),
         };
+        let mut wave_b = (None, None, None, Vec::new(), None, Vec::new(), 0u64);
         let (engagement_type, platform, definition_line) = match &chosen {
             Some(name) => match store.get_engagement(name) {
                 Ok(eng) => {
@@ -607,12 +617,63 @@ impl Loader {
                         .ok()
                         .flatten()
                         .map(|row| row.definition.summary_line());
+                    let effort_line = eng
+                        .engagement_type
+                        .as_deref()
+                        .and_then(|t| t.parse::<rustysec_core::methodology::EngagementType>().ok())
+                        .map(|t| rustysec_core::methodology::effort_guidance(t).summary_line());
+                    let mut counts: std::collections::BTreeMap<String, u64> =
+                        std::collections::BTreeMap::new();
+                    if let Ok(phases) = store.asset_phases(&eng.id) {
+                        for phase in phases.values() {
+                            *counts.entry(phase.clone()).or_default() += 1;
+                        }
+                    }
+                    let pending_pause = store
+                        .list_interest_pauses(&eng.id)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .find(|p| p.decision == "pending")
+                        .map(|p| (p.asset_id, p.asset, p.score, p.reasons.join("; ")));
+                    let timers = store.list_rotation_timers(&eng.id).unwrap_or_default();
+                    let due = rustysec_core::methodology::due_rotation_prompts(
+                        &timers
+                            .iter()
+                            .filter_map(|t| t.to_core())
+                            .collect::<Vec<_>>(),
+                        rustysec_tools::cache::now_epoch_seconds() as i64,
+                    )
+                    .iter()
+                    .map(|d| d.summary_line())
+                    .collect();
+                    let negatives = store
+                        .engagement_counts(&eng.id)
+                        .map(|c| c.negative_results)
+                        .unwrap_or(0);
+                    wave_b = (
+                        Some(eng.phase.clone()),
+                        Some(eng.phase_reason.clone()),
+                        effort_line,
+                        counts.into_iter().collect(),
+                        pending_pause,
+                        due,
+                        negatives,
+                    );
                     (eng.engagement_type, eng.program.platform, definition_line)
                 }
                 Err(_) => (None, None, None),
             },
             None => (None, None, None),
         };
+        let (
+            phase,
+            phase_reason,
+            effort_line,
+            asset_phase_counts,
+            pending_pause,
+            rotation_prompts_due,
+            negative_results,
+        ) = wave_b;
         Ok(EngagementData {
             engagements,
             selected: chosen,
@@ -621,6 +682,13 @@ impl Loader {
             engagement_type,
             platform,
             definition_line,
+            phase,
+            phase_reason,
+            effort_line,
+            asset_phase_counts,
+            pending_pause,
+            rotation_prompts_due,
+            negative_results,
         })
     }
 

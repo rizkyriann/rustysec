@@ -261,7 +261,17 @@ rustysec auth forget dvwa-lab
   (finding in red-team/pentest, control mapping for internal-audit),
   and Define/Select/Execute hunt sessions
   (`hunt --define <target> --impact ato --select idor,xss --route wide`;
-  widening needs `--widen-reason`). See
+  widening needs `--widen-reason`). Wave B adds the 5-phase
+  non-linear planner state per engagement/asset (evidence-driven
+  back-edges), methodology intent kinds (`map-auth|map-flows|map-js|
+  hypothesis|sibling-hunt|triage|evidence|report-draft`; manual
+  intents typed + budgeted, never shell), rotation timers
+  (5/20/45/20 min, 4 h candidate, 20 min sibling; prompts +
+  recorded negatives, never auto-kill), interest pause at score
+  ≥20 (interactive continue/skip/later; non-interactive stops
+  cleanly at the recorded pause point), effort guidance by
+  engagement type, and per-intent skill slices (≤1,200 est. tokens,
+  ≤3 skills, `bb-methodology` authority). See
   [docs/methodology.md](docs/methodology.md). Bind runs with
   `scan|chat|audit --engagement <name>` (scope-hash mismatch exits 3
   before any provider/tool call).

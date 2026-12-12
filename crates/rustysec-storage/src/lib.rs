@@ -9,7 +9,11 @@
 //! captures, retests, proof.capture_id; `capture` module) + bb-methodology
 //! Wave A migration 0007 (engagement_type/program model, hunt session
 //! Define/Select/Execute records, hygiene context observations, finding
-//! classification/control mapping; `graph` module). Cache payloads are redacted envelopes only
+//! classification/control mapping; `graph` module) + bb-methodology
+//! Wave B migration 0008 (5-phase planner state per engagement/asset,
+//! phase transitions, rotation timers, negative results, interest
+//! pauses, intent phase/note/skill-slice columns; `graph` module).
+//! Cache payloads are redacted envelopes only
 //! (Phase 4 plan §9.3); Phase 6 text writes are redacted before
 //! persist (Phase 6 plan §4.2/§8.2).
 
@@ -26,7 +30,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 7;
+pub const CURRENT_SCHEMA_VERSION: i64 = 8;
 
 /// `prev_hash` of the first hash-chained audit event (Phase 6 plan
 /// §7.1/§8.3): pre-0004 events are unchained and reported honestly as
@@ -1582,6 +1586,132 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), StorageError> {
                     task_id: None,
                     event_type: "schema_migrated".to_string(),
                     detail_redacted_json: "{\"migration\":7}".to_string(),
+                    created_at: rustysec_core::now_rfc3339(),
+                },
+            )?;
+        }
+        tx.commit()?;
+    }
+    if from < 8 {
+        // bb-methodology Wave B (alignment plan §4, BM-6..BM-9):
+        // 5-phase non-linear planner state per engagement + per
+        // asset, evidence-driven phase transitions, rotation timers
+        // (prompts, never destructive stops), negative results as
+        // coverage evidence, interest-pause records, and intent
+        // phase/note/skill-slice columns. Legacy engagements start
+        // at session-start; the next hunt session definition moves
+        // them to recon with a recorded transition.
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS asset_phases(
+                 engagement_id TEXT NOT NULL REFERENCES engagements(id),
+                 asset_id TEXT NOT NULL REFERENCES assets(id),
+                 phase TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
+                 updated_at TEXT NOT NULL,
+                 PRIMARY KEY(engagement_id, asset_id));
+             CREATE TABLE IF NOT EXISTS phase_transitions(
+                 id TEXT PRIMARY KEY,
+                 engagement_id TEXT NOT NULL REFERENCES engagements(id),
+                 asset_id TEXT REFERENCES assets(id),
+                 from_phase TEXT NOT NULL, to_phase TEXT NOT NULL,
+                 event TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
+                 evidence_id TEXT, created_at TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS idx_phase_transitions_engagement
+                 ON phase_transitions(engagement_id, created_at);
+             CREATE TABLE IF NOT EXISTS rotation_timers(
+                 id TEXT PRIMARY KEY,
+                 engagement_id TEXT NOT NULL REFERENCES engagements(id),
+                 timer_kind TEXT NOT NULL, timer_key TEXT NOT NULL,
+                 asset_id TEXT REFERENCES assets(id),
+                 started_at TEXT NOT NULL, last_prompt_at TEXT,
+                 status TEXT NOT NULL DEFAULT 'active',
+                 negatives INTEGER NOT NULL DEFAULT 0,
+                 progress TEXT NOT NULL DEFAULT '',
+                 updated_at TEXT NOT NULL,
+                 UNIQUE(engagement_id, timer_kind, timer_key));
+             CREATE INDEX IF NOT EXISTS idx_rotation_timers_engagement
+                 ON rotation_timers(engagement_id, status);
+             CREATE TABLE IF NOT EXISTS negative_results(
+                 id TEXT PRIMARY KEY,
+                 engagement_id TEXT NOT NULL REFERENCES engagements(id),
+                 asset_id TEXT REFERENCES assets(id),
+                 timer_kind TEXT, timer_key TEXT, vuln_class TEXT,
+                 summary TEXT NOT NULL, evidence_id TEXT,
+                 created_at TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS idx_negatives_engagement
+                 ON negative_results(engagement_id, created_at);
+             CREATE TABLE IF NOT EXISTS interest_pauses(
+                 id TEXT PRIMARY KEY,
+                 engagement_id TEXT NOT NULL REFERENCES engagements(id),
+                 asset_id TEXT NOT NULL REFERENCES assets(id),
+                 asset TEXT NOT NULL, score INTEGER NOT NULL,
+                 reasons_json TEXT NOT NULL DEFAULT '[]',
+                 suggested_classes_json TEXT NOT NULL DEFAULT '[]',
+                 decision TEXT NOT NULL DEFAULT 'pending',
+                 created_at TEXT NOT NULL, decided_at TEXT,
+                 UNIQUE(engagement_id, asset_id));
+             CREATE INDEX IF NOT EXISTS idx_interest_pauses_engagement
+                 ON interest_pauses(engagement_id, decision);",
+        )?;
+        for (table, column, ddl) in [
+            (
+                "engagements",
+                "phase",
+                "ALTER TABLE engagements ADD COLUMN phase TEXT NOT NULL DEFAULT 'session-start'",
+            ),
+            (
+                "engagements",
+                "phase_reason",
+                "ALTER TABLE engagements ADD COLUMN phase_reason TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "engagements",
+                "phase_updated_at",
+                "ALTER TABLE engagements ADD COLUMN phase_updated_at TEXT",
+            ),
+            (
+                "intents",
+                "phase",
+                "ALTER TABLE intents ADD COLUMN phase TEXT",
+            ),
+            (
+                "intents",
+                "note",
+                "ALTER TABLE intents ADD COLUMN note TEXT",
+            ),
+            (
+                "intents",
+                "skill_refs_json",
+                "ALTER TABLE intents ADD COLUMN skill_refs_json TEXT NOT NULL DEFAULT '[]'",
+            ),
+            (
+                "intents",
+                "skill_slice_tokens",
+                "ALTER TABLE intents ADD COLUMN skill_slice_tokens INTEGER NOT NULL DEFAULT 0",
+            ),
+        ] {
+            let exists: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+                params![table, column],
+                |r| r.get(0),
+            )?;
+            if exists == 0 {
+                tx.execute_batch(ddl)?;
+            }
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (8, ?1)",
+            params![rustysec_core::now_rfc3339()],
+        )?;
+        if from > 0 {
+            insert_audit_conn(
+                &tx,
+                &AuditEventRow {
+                    id: rustysec_core::new_id("audit"),
+                    session_id: None,
+                    task_id: None,
+                    event_type: "schema_migrated".to_string(),
+                    detail_redacted_json: "{\"migration\":8}".to_string(),
                     created_at: rustysec_core::now_rfc3339(),
                 },
             )?;

@@ -1,4 +1,4 @@
-# Planner–worker hunt loop (Phase 11 Waves B + F)
+# Planner–worker hunt loop (Phase 11 Waves B + F; bb-methodology Waves A+B)
 
 Plan: `docs/deep-hunting-plan.md` §5. Decision:
 `docs/decisions/0014-phase-11-deep-hunting.md` (Wave B section).
@@ -25,6 +25,12 @@ rustysec intent list --engagement example --status proposed   # awaiting approva
 rustysec intent approve <intent-id>                            # intrusive, approve-each
 rustysec graph chains --engagement example       # Wave F correlation, proof-per-link
 rustysec graph prioritize --engagement example   # transparent intent scores
+# bb-methodology Wave B: 5-phase state, rotation timers, interest pause
+rustysec engagement phase example                # phase + transitions + effort guidance
+rustysec engagement timers example               # rotation clocks + due prompts
+rustysec engagement pause example                # interest pauses (decide + resume)
+rustysec engagement negatives example            # tested-clean coverage evidence
+rustysec hunt --scope scope.toml --engagement example --interest-threshold 20
 ```
 
 ## How it works
@@ -108,6 +114,23 @@ summary (`hunt-summary/v1` with `--json`) and a resumable state.
   carry `authenticated:<label>` and a run/intent auth-state
   mismatch blocks instead of mislabeling coverage.
 
+- **bb-methodology Wave B (BM-6…BM-9).** Durable 5-phase state per
+  engagement/asset (`session-start|recon|map|find|prove|
+  validate-report`) with evidence-driven back-edges between batches
+  (new API → map, WAF block in prove → recon, low-impact → prove,
+  confirmed → sibling hunt, early Critical → validate-report);
+  methodology intent kinds `map-auth|map-flows|map-js|hypothesis|
+  sibling-hunt|triage|evidence|report-draft` (manual ones typed +
+  budgeted, never shell; read-only kinds execute as deterministic
+  inventories); rotation timers 5/20/45/20 min + 4 h candidate +
+  20 min sibling prompt rotate/continue/stop and record negatives
+  (non-interactive: prompt recorded, work never auto-killed);
+  interest pause at score ≥20 (`--interest-threshold`) asks
+  continue/skip/later interactively and stops cleanly
+  (`interest_pause`) non-interactively; effort guidance by
+  engagement type in the summary; per-intent skill slices ≤1,200
+  est. tokens across ≤3 skills with `bb-methodology` as workflow
+  authority. See `docs/methodology.md`.
 - **Wave F prioritization + chaining.** Stored intent priority is
   a transparent score (asset value + coverage gap + signal +
   cost efficiency; `docs/synthesis.md`), recomputed by Rust for
@@ -123,5 +146,6 @@ summary (`hunt-summary/v1` with `--json`) and a resumable state.
   top scored intents.
 
 Exit codes: 0 normal stop (including `awaiting_approval` /
+`interest_pause` /
 `no_valid_intents` / coverage target), 2 usage, 3 scope/engagement
 block, 4 budget exhausted, 5 provider construction error.

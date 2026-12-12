@@ -1,6 +1,6 @@
 # RustySec × bb-methodology Alignment Plan
 
-Status: **BM-1…BM-24 approved by Rizky. Wave A built** (engagement type gate, program model migration 0007, hygiene classification, Define/Select/Execute, CLI/TUI header; see `docs/methodology.md`). Waves B–F not built.
+Status: **BM-1…BM-24 approved by Rizky. Waves A+B built** (A: engagement type gate, program model migration 0007, hygiene classification, Define/Select/Execute; B: 5-phase non-linear planner migration 0008, methodology intent kinds, rotation timers + negatives, interest pause, effort guidance, per-intent skill slices; see `docs/methodology.md`). Waves C–F not built.
 Date: 2026-12-12. Baseline: RustySec HEAD `0db5c48` (Phase 11 deep hunting built, 23 adapters, schema v6).
 Methodology source: Rizky's own `bug-bounty-skill/core/bb-methodology/SKILL.md` (526 lines) plus
 `core/triage-validation`, `core/report-writing`, `core/evidence-hygiene`, `playbooks/deep-coverage`,

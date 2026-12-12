@@ -1,6 +1,6 @@
-# bb-methodology alignment — Wave A (engagement mode, program model, session definition)
+# bb-methodology alignment — Waves A+B (mode/program/session; 5-phase planner, timers, interest pause)
 
-Plan: `docs/bb-methodology-alignment-plan.md` §3 (BM-1…BM-5, approved).
+Plan: `docs/bb-methodology-alignment-plan.md` §3–§4 (BM-1…BM-9, approved).
 Methodology source is the operator's own `bb-methodology` skill; skill
 files are read-only inputs and are never modified. Safety precedence
 (plan §2): written program scope/RoE first, then RustySec invariants;
@@ -118,11 +118,119 @@ rustysec engagement sessions example              # recorded sessions
 - `--plan-only` validates type/definition and shows the constrained
   plan without writing.
 
+## 5-phase non-linear planner (BM-6, migration 0008)
+
+Phase state is durable per engagement **and per asset**:
+`session-start → recon → map → find → prove → validate-report`.
+Movement is evidence-driven and non-linear, evaluated between intent
+batches and recorded in `phase_transitions` (from/to/event/reason,
+back-edges flagged):
+
+- session defined → `recon`; new surface in recon → `map`;
+  mapping intents done → `find`.
+- **Back-edges:** new API endpoint in find/prove → `map`; WAF/storm
+  block in prove → `recon`; validation failure / report done → `find`.
+- Low-impact primitive → `prove` (chain; minimum sufficient proof,
+  §2 precedence); confirmed (validated) bug → `find` sibling hunt;
+  Critical found in any phase → `validate-report` immediately, then
+  resume.
+- Per-asset phase follows the latest intent for that asset.
+  `rustysec engagement phase <name>` shows state, asset-phase counts,
+  effort guidance, and transitions; `--move <phase> --reason <why>`
+  records an explicit operator move. Hunt plan/summary and the TUI
+  Engage screen show phase + effort guidance.
+
+Effort heuristics by engagement type are planning guidance in the
+summary, never quotas: SaaS bug-bounty 10/70/20, red-team 40/30/30,
+WAPT (pentest) 0/60/40, on-prem/audit 5/50/45
+(recon+map / find / prove+validate-report). Lab/learn show a balanced
+20/60/20 guidance split (disclosed as guidance, not methodology
+figures).
+
+## Methodology intent kinds; manual intents
+
+New intent kinds: `map-auth`, `map-flows`, `map-js` (map phase),
+`hypothesis`, `sibling-hunt` (find), `triage`, `evidence`,
+`report-draft` (validate-report). The deterministic planner proposes
+map/sibling/triage/evidence/report-draft intents from surface and
+findings; `hypothesis` is operator/LLM-authored only. Mapping and
+sibling work execute as typed crawl / JS analysis through the full
+policy gate (network-active, fixed risk class); hypothesis/triage/
+evidence/report-draft are read-only deterministic inventories (zero
+tokens, no tool call, no coverage assertion, no invented narrative).
+
+Manual (operator) methodology intents are **typed and budgeted,
+never free-form shell**:
+
+```sh
+rustysec intent propose --engagement example --kind hypothesis \
+  --asset <asset_id> --vuln-class idor --risk-class read-only \
+  --note "order id in path may lack ownership check" \
+  --budget-tokens 1200 --budget-tools 0 --budget-seconds 1200
+```
+
+Storage refuses shell-shaped notes, missing/over-range budgets,
+wrong risk class for the kind, and classless hypothesis/sibling
+intents. The note is recorded data; it is never executed or sent as
+tool arguments.
+
+## Rotation timers + negatives (BM-7)
+
+Clocks sync from graph timestamps (first-seen / first-reported) and
+prompt with a progress summary — they never auto-kill work or expand
+scope: host-recon 5 min, endpoint 20 min, parameter 45 min
+(rabbit hole), class/session rotation 20 min, candidate
+unreproduced 4 h (drop + document), sibling hunt 20 min after a
+find. Interactive hunts ask `rotate / continue / stop`; continue
+re-arms for one more interval. Non-interactive hunts record the
+prompt in the summary disclosures and keep hunting.
+`rustysec engagement timers <name>` lists clocks + due prompts and
+records decisions (`--kind … --key … --decision rotate|continue|stop`).
+
+Negative results are coverage evidence: tested-clean completions and
+rotation closures write `negative_results` rows and count on matching
+timers (`rustysec engagement negatives <name>`).
+
+## Interest pause (BM-8)
+
+When a **newly observed** asset scores ≥ threshold (default 20,
+`--interest-threshold`) on the deterministic interest scorer, the
+hunt pauses between intent batches: "interesting [score] host —
+reasons; continue testing / skip / mark for later". Interactive CLI
+prompts; TUI Engage shows the pending pause with `c`/`s`/`l`
+decision keys (confirm modal). Skip/later excludes the asset from
+the planner (this run and later runs until decided otherwise);
+continue proceeds and the asset never re-pauses. **Non-interactive
+runs record the pause point and stop cleanly**
+(`stop_reason: interest_pause`), never auto-continuing intrusive
+work; decide offline and resume:
+
+```sh
+rustysec engagement pause example            # list pauses
+rustysec engagement pause example --asset <asset_id> --decision continue
+rustysec hunt resume example --scope scope.toml
+```
+
+## Skill slices per intent (BM-9)
+
+With `--skills-compat`, each planned intent routes at most 3
+topic-matched skills, `bb-methodology` first as workflow authority
+(competing orchestrators such as `optional/bug-bounty` are refused
+as slice refs), sharing one **≤1,200 est.-token** slice budget per
+intent (authority slice bounded to 400 when other skills load).
+Slices load per intent only (compat section slicing, re-validated,
+redacted; native bodies truncate with disclosure), feed the
+LLM-planner context/plan display, and only refs + token total are
+stored on the intent row. Skill files are never modified.
+
 ## TUI
 
 The Engage screen header shows `engagement_type`, the latest
-Define/Select/route line, and platform; the dashboard engagement
-panel shows type + definition. Browsing stays zero-token.
+Define/Select/route line, and platform; Wave B adds phase +
+asset-phase counts, effort guidance, pending interest pause
+(`c`/`s`/`l` decide via confirm modal), due rotation prompts, and
+negative count. The dashboard engagement panel shows type +
+definition. Browsing stays zero-token.
 
 ## Limits (honest)
 
@@ -132,6 +240,13 @@ panel shows type + definition. Browsing stays zero-token.
 - Hygiene detection is a deterministic title/rule/class classifier,
   not impact analysis; a hygiene-looking observation with demonstrated
   impact should be recorded as a new impact finding.
-- Waves B–F (5-phase planner, timers, interest pause, discipline
-  gates, triage/reporting gates, tool routing, pushback/deep
-  coverage) are not implemented in Wave A.
+- Waves C–F (discipline gates, triage/reporting gates, tool
+  routing, pushback/deep coverage) are not implemented yet.
+- Wave B phase derivation is deterministic heuristics over
+  before/after batch snapshots (new assets/findings, storm blocks,
+  mapping completion), one transition per batch; it does not infer
+  proof sufficiency beyond validated/critical finding states.
+- Interest pause fires once per asset (first threshold crossing);
+  a decided asset never re-pauses even if its score later rises.
+- Skill slice text feeds plan display / LLM-planner context; the
+  deterministic workers themselves spend no tokens on slices.
