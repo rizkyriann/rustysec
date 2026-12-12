@@ -12,15 +12,20 @@
 //! classification/control mapping; `graph` module) + bb-methodology
 //! Wave B migration 0008 (5-phase planner state per engagement/asset,
 //! phase transitions, rotation timers, negative results, interest
-//! pauses, intent phase/note/skill-slice columns; `graph` module).
+//! pauses, intent phase/note/skill-slice columns; `graph` module) +
+//! bb-methodology Wave C migration 0009 (candidate state machine with
+//! first-class rejected/retracted history, discipline gate records;
+//! `discipline` module).
 //! Cache payloads are redacted envelopes only
 //! (Phase 4 plan §9.3); Phase 6 text writes are redacted before
 //! persist (Phase 6 plan §4.2/§8.2).
 
 pub mod capture;
+pub mod discipline;
 pub mod graph;
 pub mod phase6;
 pub use capture::*;
+pub use discipline::*;
 pub use graph::*;
 pub use phase6::*;
 
@@ -30,7 +35,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 8;
+pub const CURRENT_SCHEMA_VERSION: i64 = 9;
 
 /// `prev_hash` of the first hash-chained audit event (Phase 6 plan
 /// §7.1/§8.3): pre-0004 events are unchained and reported honestly as
@@ -1712,6 +1717,69 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), StorageError> {
                     task_id: None,
                     event_type: "schema_migrated".to_string(),
                     detail_redacted_json: "{\"migration\":8}".to_string(),
+                    created_at: rustysec_core::now_rfc3339(),
+                },
+            )?;
+        }
+        tx.commit()?;
+    }
+    if from < 9 {
+        // bb-methodology Wave C (alignment plan §5, BM-10..BM-14):
+        // candidate state machine (hypothesis -> signal ->
+        // reproduced -> chain-proven -> 7q-passed -> report-ready,
+        // plus first-class rejected/retracted with the full
+        // retraction record) and discipline gate verdict records
+        // (marker/body-diff/timing/layer-ordering/iteration).
+        // Additive only; existing findings keep their status until
+        // Wave D maps the lifecycle.
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS candidates(
+                 id TEXT PRIMARY KEY,
+                 finding_id TEXT REFERENCES findings(id),
+                 engagement_id TEXT REFERENCES engagements(id),
+                 title TEXT NOT NULL, vuln_class TEXT, asset TEXT,
+                 state TEXT NOT NULL DEFAULT 'hypothesis',
+                 original_signal TEXT,
+                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS idx_candidates_state
+                 ON candidates(state, created_at);
+             CREATE INDEX IF NOT EXISTS idx_candidates_engagement
+                 ON candidates(engagement_id, state);
+             CREATE TABLE IF NOT EXISTS candidate_transitions(
+                 id TEXT PRIMARY KEY,
+                 candidate_id TEXT NOT NULL REFERENCES candidates(id),
+                 from_state TEXT NOT NULL, to_state TEXT NOT NULL,
+                 reason TEXT, evidence_ref TEXT, original_signal TEXT,
+                 disproving_evidence TEXT, why_looked_like_bug TEXT,
+                 created_at TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS idx_candidate_transitions_candidate
+                 ON candidate_transitions(candidate_id, created_at);
+             CREATE TABLE IF NOT EXISTS discipline_records(
+                 id TEXT PRIMARY KEY,
+                 candidate_id TEXT REFERENCES candidates(id),
+                 finding_id TEXT REFERENCES findings(id),
+                 kind TEXT NOT NULL, verdict TEXT NOT NULL,
+                 summary TEXT NOT NULL, detail_json TEXT NOT NULL,
+                 created_at TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS idx_discipline_records_candidate
+                 ON discipline_records(candidate_id, kind);
+             CREATE INDEX IF NOT EXISTS idx_discipline_records_finding
+                 ON discipline_records(finding_id, kind);",
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (9, ?1)",
+            params![rustysec_core::now_rfc3339()],
+        )?;
+        if from > 0 {
+            insert_audit_conn(
+                &tx,
+                &AuditEventRow {
+                    id: rustysec_core::new_id("audit"),
+                    session_id: None,
+                    task_id: None,
+                    event_type: "schema_migrated".to_string(),
+                    detail_redacted_json: "{\"migration\":9}".to_string(),
                     created_at: rustysec_core::now_rfc3339(),
                 },
             )?;

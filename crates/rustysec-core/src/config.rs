@@ -778,6 +778,8 @@ impl Config {
                     | "race_probe"
                     | "cache_probe"
                     | "smuggling_probe"
+                    | "timing_probe"
+                    | "bypass_probe"
             ) {
                 errors.push(format!(
                     "tools.disabled_tools entry '{name}' is not a known external adapter"

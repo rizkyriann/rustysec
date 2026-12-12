@@ -670,8 +670,10 @@ const PHASES: &[(&str, &[&str], &str)] = &[
             "race_probe",
             "cache_probe",
             "smuggling_probe",
+            "timing_probe",
+            "bypass_probe",
         ],
-        "no active validation executed yet (ssrf_probe/ssti_probe/sqlmap_detect/idor_probe/race_probe/cache_probe/smuggling_probe); intrusive approve-each, detection-only",
+        "no active validation executed yet (ssrf_probe/ssti_probe/sqlmap_detect/idor_probe/race_probe/cache_probe/smuggling_probe/timing_probe/bypass_probe); intrusive approve-each, detection-only",
     ),
     (
         "local-audit",

@@ -909,7 +909,13 @@ impl Store {
     pub fn resolve_id(&self, table: &str, prefix: &str) -> Result<String, StorageError> {
         if !matches!(
             table,
-            "sessions" | "tasks" | "projects" | "findings" | "memory_items" | "evidence"
+            "sessions"
+                | "tasks"
+                | "projects"
+                | "findings"
+                | "memory_items"
+                | "evidence"
+                | "candidates"
         ) {
             return Err(validation(format!("resolve_id: unknown table {table}")));
         }
@@ -3362,7 +3368,7 @@ mod tests {
         let verify = store.audit_verify().unwrap();
         assert!(verify.ok, "{verify:?}");
         assert_eq!(verify.pre_chain, 2);
-        assert_eq!(verify.chained, 5); // 0004 genesis + 0005 + 0006 + 0007 + 0008 migration events
+        assert_eq!(verify.chained, 6); // 0004 genesis + 0005 + 0006 + 0007 + 0008 + 0009 migration events
         // Idempotent reopen.
         drop(store);
         let store = Store::open(&path).unwrap();

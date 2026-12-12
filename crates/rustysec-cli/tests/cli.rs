@@ -2484,7 +2484,8 @@ fn wave_c_findings_validate_promotion_and_denial() {
         "{}",
         stdout(&out)
     );
-    assert_eq!(counter.load(Ordering::SeqCst), 2);
+    // BM-10: no-marker baseline + marker + special-char = 3.
+    assert_eq!(counter.load(Ordering::SeqCst), 3);
     let out = run(home, &["--json", "findings", "show", &find_id], &[]);
     let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(v["finding"]["status"], "validated");
@@ -3599,6 +3600,8 @@ fn phase11_wave_e_active_validation_doctor_and_pins() {
         "race_probe",
         "cache_probe",
         "smuggling_probe",
+        "timing_probe",
+        "bypass_probe",
     ] {
         assert_eq!(find(name)["available"], true, "{name} built-in");
         assert_eq!(find(name)["risk_class"], "intrusive", "{name}");
@@ -4392,4 +4395,231 @@ fn bb_wave_b_manual_intent_slices_timers_phase() {
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let out = run_args(&["engagement", "show", "waveb"]);
     assert!(stdout(&out).contains("phase=map"), "{}", stdout(&out));
+}
+
+#[test]
+fn wave_c_candidate_and_discipline_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+
+    // Marker gate: generated marker is valid + OOB sub-tagged;
+    // an English-word marker is refused (BM-10).
+    let out = run(
+        home,
+        &["--json", "discipline", "marker", "--sink", "ssrf-param-url"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert!(v["marker"].as_str().unwrap().len() >= 8);
+    assert!(
+        v["oob"]["token"]
+            .as_str()
+            .unwrap()
+            .ends_with("-ssrf-param-url")
+    );
+    let out = run(
+        home,
+        &["discipline", "marker", "--check", "rustysecmarker12"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+
+    // Candidate lifecycle: hypothesis -> signal -> reproduced,
+    // skipping and evidence-less advances refused (BM-14).
+    let out = run(
+        home,
+        &[
+            "--json",
+            "candidate",
+            "new",
+            "--title",
+            "IDOR on /orders",
+            "--class",
+            "idor",
+            "--signal",
+            "account B got 200 on A order",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let id = v["id"].as_str().unwrap().to_string();
+    assert_eq!(v["state"], "hypothesis");
+    let out = run(
+        home,
+        &[
+            "candidate",
+            "advance",
+            &id,
+            "reproduced",
+            "--evidence",
+            "ev_1",
+        ],
+        &[],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "skip must fail: {}",
+        stdout(&out)
+    );
+    let out = run(
+        home,
+        &["candidate", "advance", &id, "signal", "--evidence", "ev_1"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("hypothesis -> signal"),
+        "{}",
+        stdout(&out)
+    );
+
+    // Body-diff gate persisted against the candidate: volatile-only
+    // diff refuses the bypass claim (BM-11).
+    let baseline = home.join("baseline.json");
+    let test = home.join("test.json");
+    std::fs::write(&baseline, r#"{"user":"alice","ts":1735689600}"#).unwrap();
+    std::fs::write(&test, r#"{"user":"alice","ts":1735689605}"#).unwrap();
+    let out = run(
+        home,
+        &[
+            "--json",
+            "discipline",
+            "body-diff",
+            "--baseline-file",
+            baseline.to_str().unwrap(),
+            "--test-file",
+            test.to_str().unwrap(),
+            "--candidate",
+            &id,
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["class"], "volatile-only");
+    assert_eq!(v["bypass_claim_allowed"], false);
+    assert_eq!(
+        v["baseline_normalized_sha256"], v["test_normalized_sha256"],
+        "normalized hashes retained"
+    );
+
+    // Timing gate: n<10 insufficient; interleaved signal at >=2 sigma.
+    let out = run(
+        home,
+        &[
+            "--json",
+            "discipline",
+            "timing",
+            "--samples",
+            "control:100,suspect:900",
+        ],
+        &[],
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["label"], "insufficient");
+    let mut samples = Vec::new();
+    for i in 0..10 {
+        samples.push(format!("control:{}", 100 + i % 3));
+        samples.push(format!("suspect:{}", 300 + i % 3));
+    }
+    let out = run(
+        home,
+        &[
+            "--json",
+            "discipline",
+            "timing",
+            "--samples",
+            &samples.join(","),
+            "--candidate",
+            &id,
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["label"], "signal");
+    assert_eq!(v["request_volume"], 20);
+
+    // Layer-ordering: no retest -> refused; trap -> refused.
+    let malformed = home.join("malformed.txt");
+    let well = home.join("well.txt");
+    std::fs::write(&malformed, "Invalid JSON: unexpected token").unwrap();
+    std::fs::write(&well, "unauthorized: login required").unwrap();
+    let out = run(
+        home,
+        &[
+            "--json",
+            "discipline",
+            "layer",
+            "--malformed-status",
+            "400",
+            "--malformed-file",
+            malformed.to_str().unwrap(),
+        ],
+        &[],
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["requires_well_formed_retest"], true);
+    assert_eq!(v["bypass_claim_allowed"], false);
+    let out = run(
+        home,
+        &[
+            "--json",
+            "discipline",
+            "layer",
+            "--malformed-status",
+            "400",
+            "--malformed-file",
+            malformed.to_str().unwrap(),
+            "--well-formed-status",
+            "401",
+            "--well-formed-file",
+            well.to_str().unwrap(),
+        ],
+        &[],
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["well_formed_layer"], "auth-denied");
+    assert_eq!(v["bypass_claim_allowed"], false);
+
+    // Retraction is first-class; terminal state cannot resurrect.
+    let out = run(
+        home,
+        &[
+            "candidate",
+            "retract",
+            &id,
+            "--disproving-evidence",
+            "ev_9 body-identical login page",
+            "--why",
+            "status-only check",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let out = run(
+        home,
+        &[
+            "candidate",
+            "advance",
+            &id,
+            "reproduced",
+            "--evidence",
+            "ev_2",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "terminal must not resurrect");
+    let out = run(home, &["--json", "candidate", "show", &id], &[]);
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["candidate"]["state"], "retracted");
+    assert_eq!(v["transitions"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        v["transitions"][1]["original_signal"],
+        "account B got 200 on A order"
+    );
+    assert_eq!(v["discipline_records"].as_array().unwrap().len(), 2);
 }

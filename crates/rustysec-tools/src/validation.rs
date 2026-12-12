@@ -6,10 +6,19 @@
 //!
 //! Playbooks are Rust data tables per vulnerability class (DX-15),
 //! not authored skills:
-//! - reflected XSS: unique non-executing marker, then marker +
+//! - reflected XSS: no-marker baseline first (searched for the
+//!   marker; a natural occurrence regenerates it, BM-10), then a
+//!   Rust-generated unique non-executing marker, then marker +
 //!   special characters; promotion requires raw (unencoded)
 //!   reflection of the special-character probe. No script/event
 //!   payload is ever sent by the validation engine itself.
+//!
+//! Wave C discipline (bb-methodology plan §5): markers are
+//! Rust-generated >=8 chars with the forbidden-word list enforced,
+//! SSRF callback tokens are OOB sub-tagged per sink, body
+//! differentials are normalized/classified with retained hashes
+//! (BM-11), and every plan carries typed iteration accounting
+//! (expected vs actual, shortfall disclosed, BM-13).
 //! - SQLi: baseline, single-quote error probe, boolean true/false
 //!   pair with benign values only. No extraction, no UNION, no
 //!   time-based probes.
@@ -40,6 +49,10 @@
 
 use crate::auth::AuthMaterial;
 use crate::scope::NetworkScope;
+use rustysec_core::discipline::{
+    IterationLedger, IterationOutcome, body_diff, bypass_claim_allowed, fresh_marker,
+    marker_in_baseline, oob_marker, parse_oob_token, validate_marker,
+};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
@@ -83,7 +96,7 @@ impl ValidationClass {
     /// Fixed request volume per class table (approval disclosure).
     pub fn request_volume(&self) -> u64 {
         match self {
-            ValidationClass::ReflectedXss => 2,
+            ValidationClass::ReflectedXss => 3,
             ValidationClass::Sqli => 4,
             ValidationClass::Ssti => 6,
             ValidationClass::Ssrf => 2,
@@ -283,6 +296,13 @@ impl ProbePlan {
                 "purpose": r.purpose, "method": r.method, "url": r.display_url(),
             })).collect::<Vec<_>>(),
             "request_volume": self.requests.len(),
+            "max_request_volume_with_marker_regeneration":
+                self.requests.len() + if self.class == ValidationClass::ReflectedXss { 4 } else { 0 },
+            "discipline": {
+                "marker": "rust-generated >=8 chars, forbidden-word list enforced, no-marker baseline searched first; natural occurrence regenerates (BM-10)",
+                "body_diff": "normalized differential with retained baseline/test hashes; byte-identical or volatile-only body is never a bypass (BM-11)",
+                "iteration": format!("expected {} item(s); per-item results recorded, shortfall disclosed (BM-13)", self.requests.len()),
+            },
             "rate_cap_per_second": rate_cap.clamp(1, 10),
             "cache": "none (active probe)",
             "llm_calls": 0,
@@ -414,10 +434,16 @@ pub fn build_plan(
     if target_url.contains('#') {
         return Err("probe URL must not contain a fragment".into());
     }
-    let marker = format!(
-        "rustysecmarker{}",
-        &crate::sha256_hex(marker_seed.as_bytes())[..12]
-    );
+    // BM-10: Rust-generated marker, >=8 alphanumeric chars, no
+    // English/protocol words. Entropy is the caller seed hashed
+    // per attempt; the no-marker baseline check happens at
+    // execution (baseline response searched, collision
+    // regenerates before any marker probe is sent).
+    let marker = fresh_marker(None, |attempt| {
+        crate::sha256_hex(format!("{marker_seed}:{attempt}").as_bytes()).into_bytes()
+    })
+    .map_err(|e| e.to_string())?
+    .marker;
     let method = options
         .method
         .clone()
@@ -509,13 +535,17 @@ pub fn build_plan(
     let (requests, ssrf, description) = match class {
         ValidationClass::ReflectedXss => (
             vec![
-                make_request("marker-baseline", &marker),
+                // No-marker baseline first (BM-10): searched for
+                // the marker before any marker probe is sent; a
+                // natural occurrence regenerates the marker.
+                make_request("baseline-no-marker", "1"),
+                make_request("marker-reflection", &marker),
                 // Non-executing special-character probe: no tag,
                 // event handler, or script is ever sent.
                 make_request("special-char-reflection", &format!("{marker}\"'<>")),
             ],
             None,
-            "unique non-executing marker, then marker + special characters; promotion requires raw unencoded reflection".to_string(),
+            "no-marker baseline, unique non-executing marker, then marker + special characters; promotion requires raw unencoded reflection and a marker absent from baseline".to_string(),
         ),
         ValidationClass::Sqli => (
             vec![
@@ -529,7 +559,7 @@ pub fn build_plan(
         ),
         ValidationClass::Ssti => {
             let (a, b, _product) = crate::active_validation::ssti_operands(&marker);
-            let mut requests = vec![make_request("baseline", &marker)];
+            let mut requests = vec![make_request("baseline-no-marker", "1")];
             for (family, open, close) in crate::active_validation::SSTI_FAMILIES {
                 requests.push(make_request(
                     &format!("canary-{family}"),
@@ -562,14 +592,32 @@ pub fn build_plan(
             let port: u16 = port
                 .parse()
                 .map_err(|_| "ssrf listener port is invalid".to_string())?;
-            let token = format!("rsx{}", &crate::sha256_hex(marker_seed.as_bytes())[..16]);
+            // BM-10: OOB token sub-tagged per sink so the callback
+            // identifies which parameter fired.
+            let sink = format!(
+                "ssrf-param-{}",
+                param
+                    .as_deref()
+                    .unwrap_or("unknown")
+                    .to_ascii_lowercase()
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                    .collect::<String>()
+                    .trim_matches('-')
+                    .chars()
+                    .take(20)
+                    .collect::<String>()
+            );
+            let token = oob_marker(&marker, &sink)
+                .map_err(|e| e.to_string())?
+                .token;
             // Port 0 is resolved at bind time in execute_plan; the
             // callback URL is finalized there and scope-checked
             // before the probe is sent.
             let callback_url = format!("http://{host}:{port}/{token}");
             (
                 vec![
-                    make_request("baseline", &marker),
+                    make_request("baseline-no-marker", "1"),
                     make_request("callback-probe", &callback_url),
                 ],
                 Some(SsrfPlan {
@@ -1052,8 +1100,14 @@ pub fn evaluate(
     let verdict_summary = match plan.class {
         ValidationClass::ReflectedXss => {
             let baseline = responses.first();
-            let special = responses.get(1);
-            let marker_reflected = baseline.is_some_and(|r| r.body_text().contains(&plan.marker));
+            let marker_resp = responses.get(1);
+            let special = responses.get(2);
+            // BM-10: the no-marker baseline is searched first; a
+            // marker that occurs naturally proves nothing.
+            let in_baseline =
+                baseline.is_some_and(|r| marker_in_baseline(&plan.marker, &r.body_text()));
+            let marker_reflected =
+                marker_resp.is_some_and(|r| r.body_text().contains(&plan.marker));
             let raw_special = special.is_some_and(|r| {
                 let body = r.body_text();
                 body.contains(&format!("{}\"'<>", plan.marker))
@@ -1065,12 +1119,35 @@ pub fn evaluate(
                     && (body.contains("&lt;") || body.contains("&#"))
                     && !raw_special
             });
+            // BM-11: normalized body differential, hashes retained.
+            let diff = match (baseline, marker_resp) {
+                (Some(b), Some(m)) => {
+                    Some(body_diff(&b.body_text(), &m.body_text(), crate::sha256_hex))
+                }
+                _ => None,
+            };
             signals = json!({
+                "marker_in_baseline": in_baseline,
                 "marker_reflected": marker_reflected,
                 "special_chars_raw": raw_special,
                 "special_chars_encoded": encoded_special,
+                "body_diff": diff.as_ref().map(|d| json!({
+                    "class": d.class.as_str(),
+                    "baseline_sha256": d.baseline_sha256,
+                    "test_sha256": d.test_sha256,
+                    "baseline_normalized_sha256": d.baseline_normalized_sha256,
+                    "test_normalized_sha256": d.test_normalized_sha256,
+                    "len_delta": d.len_delta,
+                    "normalized_changed_bytes": d.normalized_changed_bytes,
+                    "normalization": d.normalization,
+                })),
             });
-            if raw_special {
+            if in_baseline {
+                (
+                    Verdict::Inconclusive,
+                    "marker occurs naturally in the no-marker baseline; reflection would prove nothing — regenerate the marker and re-probe (BM-10)".into(),
+                )
+            } else if raw_special {
                 (
                     Verdict::Positive,
                     "marker reflected with raw special characters (unencoded reflection confirmed; no executing payload sent)".into(),
@@ -1189,15 +1266,37 @@ pub fn evaluate(
                 .map(|r| exposed_signatures(&plan.target_url, &r.body_text()))
                 .unwrap_or_default();
             let control_status = control.map(|r| r.status).unwrap_or(0);
+            // BM-11: normalized differential vs the soft-404
+            // control; byte-identical/volatile-only bodies are
+            // the same page whatever the status says.
+            let diff = match (control, presence) {
+                (Some(c), Some(p)) => {
+                    Some(body_diff(&c.body_text(), &p.body_text(), crate::sha256_hex))
+                }
+                _ => None,
+            };
+            let same_page = diff.as_ref().is_some_and(|d| !bypass_claim_allowed(d).0);
             let soft404 = control_status == 200
-                && presence.is_some_and(|p| {
-                    control.is_some_and(|c| similarity(&p.body_text(), &c.body_text()) > 0.9)
-                });
+                && (same_page
+                    || presence.is_some_and(|p| {
+                        control.is_some_and(|c| similarity(&p.body_text(), &c.body_text()) > 0.9)
+                    }));
             signals = json!({
                 "status": status,
                 "signatures": signatures,
                 "control_status": control_status,
                 "soft404_suspect": soft404,
+                "body_diff": diff.as_ref().map(|d| json!({
+                    "class": d.class.as_str(),
+                    "baseline_sha256": d.baseline_sha256,
+                    "test_sha256": d.test_sha256,
+                    "baseline_normalized_sha256": d.baseline_normalized_sha256,
+                    "test_normalized_sha256": d.test_normalized_sha256,
+                    "len_delta": d.len_delta,
+                    "normalized_changed_bytes": d.normalized_changed_bytes,
+                    "bypass_claim_allowed": bypass_claim_allowed(d).0,
+                    "normalization": d.normalization,
+                })),
             });
             if status == 200 && !signatures.is_empty() && !soft404 {
                 (
@@ -1352,15 +1451,28 @@ pub fn execute_plan(
         }
     }
 
-    for request in &plan.requests {
+    // BM-13 typed iteration accounting: expected vs actual with
+    // per-item results; a shortfall is disclosed in evidence and
+    // can never read as a clean success.
+    let mut ledger = IterationLedger::new(plan.requests.len());
+    let mut marker_regenerations = 0u32;
+    let mut baseline_checked = false;
+    let mut index = 0usize;
+    while index < plan.requests.len() {
+        let request = plan.requests[index].clone();
         if !scope.verdict(&request.url).allowed() {
+            ledger.record(
+                request.purpose.clone(),
+                IterationOutcome::Failed,
+                "out of scope or excluded; refusing",
+            );
             transport_error = Some(format!(
                 "probe URL {} is out of scope or excluded; refusing",
                 request.display_url()
             ));
             break;
         }
-        match transport.send(request, auth) {
+        match transport.send(&request, auth) {
             Ok(response) => {
                 requests_sent += 1;
                 if auth.is_some()
@@ -1373,7 +1485,7 @@ pub fn execute_plan(
                 {
                     session_lost = true;
                 }
-                let mut entry = response_evidence(request, &response);
+                let mut entry = response_evidence(&request, &response);
                 if let Some(location) = response.header("location") {
                     let in_scope = scope.verdict(location).allowed();
                     if let Some(obj) = entry.as_object_mut() {
@@ -1381,15 +1493,57 @@ pub fn execute_plan(
                         obj.insert("redirect_followed".into(), Value::Bool(false));
                     }
                 }
+                ledger.record(
+                    request.purpose.clone(),
+                    IterationOutcome::Completed,
+                    format!("status {}", response.status),
+                );
                 evidence_requests.push(entry);
+                // BM-10: search the no-marker baseline before any
+                // marker probe is sent; a natural occurrence
+                // regenerates the marker (bounded, volume was
+                // disclosed at approval) and rewrites the
+                // remaining probes.
+                if plan.class == ValidationClass::ReflectedXss
+                    && request.purpose == "baseline-no-marker"
+                {
+                    baseline_checked = true;
+                    let baseline_text = response.body_text();
+                    while marker_in_baseline(&plan.marker, &baseline_text)
+                        && marker_regenerations < 2
+                    {
+                        let old = plan.marker.clone();
+                        match fresh_marker(Some(&baseline_text), |attempt| {
+                            crate::sha256_hex(
+                                format!("{}:{attempt}", rustysec_core::new_id("marker")).as_bytes(),
+                            )
+                            .into_bytes()
+                        }) {
+                            Ok(fresh) => {
+                                plan.marker = fresh.marker;
+                                marker_regenerations += 1;
+                                for remaining in plan.requests.iter_mut().skip(index + 1) {
+                                    remaining.url = remaining.url.replace(&old, &plan.marker);
+                                    if let Some(body) = &mut remaining.body {
+                                        *body = body.replace(&old, &plan.marker);
+                                    }
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
                 responses.push(response);
             }
             Err(e) => {
+                ledger.record(request.purpose.clone(), IterationOutcome::Failed, e.clone());
                 transport_error = Some(e);
                 break;
             }
         }
+        index += 1;
     }
+    let iteration = ledger.summary();
 
     let mut callback_received = false;
     if let (Some(listener), Some(ssrf)) = (&listener, &plan.ssrf)
@@ -1403,7 +1557,7 @@ pub fn execute_plan(
                     let mut buf = [0u8; 4096];
                     let read = stream.read(&mut buf).unwrap_or(0);
                     let text = String::from_utf8_lossy(&buf[..read]).to_string();
-                    if text.contains(&ssrf.token) {
+                    if text.contains(&ssrf.token) && parse_oob_token(&ssrf.token).is_some() {
                         callback_received = true;
                         let _ = stream.write_all(
                             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
@@ -1432,6 +1586,11 @@ pub fn execute_plan(
         verdict = Verdict::Inconclusive;
         summary = "validation probe inconclusive: incomplete response set".into();
     }
+    if let Some(disclosure) = &iteration.disclosure
+        && verdict != Verdict::Inconclusive
+    {
+        summary = format!("{summary}; {disclosure}");
+    }
     let evidence = json!({
         "schema_version": "validation-evidence/v1",
         "class": plan.class.as_str(),
@@ -1450,6 +1609,25 @@ pub fn execute_plan(
         "auth_profile": auth.map(|m| m.label().to_string()),
         "scope_hash_prefix": &scope.hash[..12.min(scope.hash.len())],
         "promotion_rule": "positive deterministic probe evidence only; model opinion never promotes; negative never auto-false-positive",
+        "discipline": {
+            "marker_valid": validate_marker(&plan.marker).is_ok(),
+            "marker_baseline_checked": baseline_checked,
+            "marker_regenerations": marker_regenerations,
+            "oob_sink": plan.ssrf.as_ref().and_then(|ssrf| parse_oob_token(&ssrf.token).map(|(_, sink)| sink)),
+            "iteration": {
+                "expected": iteration.expected,
+                "actual": iteration.actual,
+                "completed": iteration.completed,
+                "failed": iteration.failed,
+                "skipped": iteration.skipped,
+                "shortfall": iteration.shortfall,
+                "disclosure": iteration.disclosure,
+                "clean_success": iteration.clean_success,
+                "items": ledger.items.iter().map(|i| json!({
+                    "label": i.label, "outcome": i.outcome.as_str(), "detail": i.detail,
+                })).collect::<Vec<_>>(),
+            },
+        },
     });
     ValidationOutcome {
         verdict,
@@ -1592,7 +1770,10 @@ mod tests {
             "seed-1",
         )
         .unwrap();
-        assert_eq!(plan.requests.len(), 2);
+        assert_eq!(plan.requests.len(), 3);
+        assert_eq!(plan.requests[0].purpose, "baseline-no-marker");
+        assert!(!plan.requests[0].url.contains(&plan.marker));
+        validate_marker(&plan.marker).unwrap();
         // No executing payload in any probe URL.
         for request in &plan.requests {
             assert!(!request.url.contains("alert"), "{}", request.url);
@@ -1601,6 +1782,7 @@ mod tests {
         let marker = plan.marker.clone();
         let mut transport = FakeTransport {
             responses: vec![
+                response(200, "hello guest"),
                 response(200, &format!("hello {marker}")),
                 response(200, &format!("hello {marker}\"'<>")),
             ],
@@ -1608,10 +1790,15 @@ mod tests {
         };
         let outcome = execute_plan(&plan, &scope(), &mut transport, None, 10);
         assert_eq!(outcome.verdict, Verdict::Positive, "{}", outcome.summary);
-        assert_eq!(outcome.requests_sent, 2);
+        assert_eq!(outcome.requests_sent, 3);
+        assert_eq!(
+            outcome.evidence["discipline"]["iteration"]["clean_success"],
+            json!(true)
+        );
         // Encoded reflection is negative, never false-positive.
         let mut transport = FakeTransport {
             responses: vec![
+                response(200, "hello guest"),
                 response(200, &format!("hello {marker}")),
                 response(200, &format!("hello {marker}&quot;&#39;&lt;&gt;")),
             ],
@@ -1863,6 +2050,113 @@ mod tests {
                 "seed-6"
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn xss_baseline_collision_regenerates_marker() {
+        // BM-10 fixture: the marker occurs naturally in the
+        // no-marker baseline, so execution regenerates it before
+        // sending marker probes; the regenerated marker is the
+        // one reflected in the positive verdict.
+        let f = finding(
+            "dalfox_xss",
+            "Reflected XSS (dalfox V): param q",
+            "http://127.0.0.1:8080/x?q",
+            json!({"validation": {"class": "xss-reflected", "param": "q"}}),
+        );
+        let plan = build_plan(
+            ValidationClass::ReflectedXss,
+            &f,
+            &ValidationOptions::default(),
+            "seed-collision",
+        )
+        .unwrap();
+        let original = plan.marker.clone();
+        // Baseline contains the original marker naturally. The
+        // fake transport echoes whatever marker it is sent, so
+        // only a regenerated marker can produce this transcript.
+        struct EchoTransport {
+            sent: Vec<String>,
+            baseline: String,
+        }
+        impl ProbeTransport for EchoTransport {
+            fn send(
+                &mut self,
+                request: &ProbeRequest,
+                _auth: Option<&AuthMaterial>,
+            ) -> Result<ProbeResponse, String> {
+                self.sent.push(request.url.clone());
+                if request.purpose == "baseline-no-marker" {
+                    return Ok(response(200, &self.baseline));
+                }
+                let value = request
+                    .url
+                    .split("q=")
+                    .nth(1)
+                    .unwrap_or("")
+                    .replace("%22", "\"")
+                    .replace("%27", "'")
+                    .replace("%3C", "<")
+                    .replace("%3E", ">");
+                Ok(response(200, &format!("hello {value}")))
+            }
+        }
+        let mut transport = EchoTransport {
+            sent: Vec::new(),
+            baseline: format!("natural page mentioning {original} already"),
+        };
+        let outcome = execute_plan(&plan, &scope(), &mut transport, None, 10);
+        assert_eq!(outcome.verdict, Verdict::Positive, "{}", outcome.summary);
+        assert_eq!(
+            outcome.evidence["discipline"]["marker_regenerations"],
+            json!(1)
+        );
+        assert_eq!(
+            outcome.evidence["discipline"]["marker_baseline_checked"],
+            json!(true)
+        );
+        assert_ne!(outcome.evidence["marker"], json!(original));
+        assert!(
+            !transport.sent[1].contains(&original),
+            "regenerated marker must replace the colliding one: {}",
+            transport.sent[1]
+        );
+    }
+
+    #[test]
+    fn iteration_shortfall_disclosed_in_evidence() {
+        // BM-13: a transport failure mid-plan discloses expected
+        // vs actual; never a silent partial success.
+        let f = finding(
+            "nuclei",
+            "sqli: SQL Injection",
+            "http://127.0.0.1:8080/item?id=1",
+            json!({}),
+        );
+        let plan = build_plan(
+            ValidationClass::Sqli,
+            &f,
+            &ValidationOptions::default(),
+            "seed-shortfall",
+        )
+        .unwrap();
+        let mut transport = FakeTransport {
+            responses: vec![response(200, "page")],
+            sent: Vec::new(),
+        };
+        let outcome = execute_plan(&plan, &scope(), &mut transport, None, 10);
+        assert_eq!(outcome.verdict, Verdict::Inconclusive);
+        let iteration = &outcome.evidence["discipline"]["iteration"];
+        assert_eq!(iteration["expected"], json!(4));
+        assert_eq!(iteration["actual"], json!(2));
+        assert_eq!(iteration["shortfall"], json!(2));
+        assert_eq!(iteration["clean_success"], json!(false));
+        assert!(
+            iteration["disclosure"]
+                .as_str()
+                .unwrap()
+                .contains("expected 4, actual 2")
         );
     }
 

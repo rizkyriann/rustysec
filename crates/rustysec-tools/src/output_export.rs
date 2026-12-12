@@ -48,6 +48,8 @@ pub fn is_exportable_tool(tool: &str) -> bool {
             | "race_probe"
             | "cache_probe"
             | "smuggling_probe"
+            | "timing_probe"
+            | "bypass_probe"
     )
 }
 

@@ -377,6 +377,25 @@ const DEFS: &[AdapterDef] = &[
         cache_class: "none (active payloads)",
         install_hint: "built-in request-smuggling safe differential probe (no desync payloads, DH-17)",
     },
+    // bb-methodology Wave C discipline probes (plan §5, BM-11/BM-12).
+    AdapterDef {
+        tool: "timing_probe",
+        binary: "typed probe (native)",
+        version_args: &[],
+        min_version: (0, 0, 0),
+        risk_class: RiskClass::Intrusive,
+        cache_class: "none (active payloads)",
+        install_hint: "built-in statistical timing probe (n>=10 interleaved per group, >=2 sigma signal, volume disclosed)",
+    },
+    AdapterDef {
+        tool: "bypass_probe",
+        binary: "typed probe (native)",
+        version_args: &[],
+        min_version: (0, 0, 0),
+        risk_class: RiskClass::Intrusive,
+        cache_class: "none (active payloads)",
+        install_hint: "built-in authz/layer-ordering probe (malformed vs well-formed {} retest, normalized body-diff gate)",
+    },
 ];
 
 /// Wave D adapters implemented in Rust (typed probes / native
@@ -392,6 +411,8 @@ pub const BUILTIN_ADAPTERS: &[&str] = &[
     "race_probe",
     "cache_probe",
     "smuggling_probe",
+    "timing_probe",
+    "bypass_probe",
 ];
 
 pub fn adapter_defs() -> Vec<(&'static str, &'static str)> {

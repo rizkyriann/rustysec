@@ -271,7 +271,16 @@ rustysec auth forget dvwa-lab
   ≥20 (interactive continue/skip/later; non-interactive stops
   cleanly at the recorded pause point), effort guidance by
   engagement type, and per-intent skill slices (≤1,200 est. tokens,
-  ≤3 skills, `bb-methodology` authority). See
+  ≤3 skills, `bb-methodology` authority). Wave C adds Rust-enforced
+  discipline gates: unique baseline-checked markers (forbidden-word
+  list, OOB sub-tags per sink), normalized body-diff (byte-identical
+  or volatile-only is never a bypass), statistical timing
+  (n≥10 interleaved/group, ≥2σ signal, jitter labelling, volume
+  disclosed; `timing_probe`), layer-ordering trap check with
+  well-formed `{}` retest (`bypass_probe`), typed iteration
+  accounting (expected vs actual, shortfall disclosed), and the
+  candidate state machine (`rustysec candidate new|advance|reject|retract`;
+  rejected/retracted first-class, migration 0009). See
   [docs/methodology.md](docs/methodology.md). Bind runs with
   `scan|chat|audit --engagement <name>` (scope-hash mismatch exits 3
   before any provider/tool call).

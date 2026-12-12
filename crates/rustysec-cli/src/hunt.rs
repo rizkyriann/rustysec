@@ -518,7 +518,8 @@ pub fn attach_skill_slices(
 /// Classes with a typed adapter that can actually test them today.
 /// Other gap classes (csrf/rce/lfi/…) are disclosed, never
 /// fake-tested: a nuclei default-profile run does not mark them.
-/// Wave E adds ssrf/ssti/sqli/idor/race/cache/smuggling probes.
+/// Wave E adds ssrf/ssti/sqli/idor/race/cache/smuggling probes;
+/// Wave C adds auth (bypass_probe).
 pub fn class_has_adapter(class: &str) -> bool {
     matches!(
         class,
@@ -535,6 +536,7 @@ pub fn class_has_adapter(class: &str) -> bool {
             | "race"
             | "cache"
             | "smuggling"
+            | "auth"
     )
 }
 
@@ -555,6 +557,10 @@ pub fn wave_e_tool(class: &str, available: &BTreeSet<String>) -> Option<&'static
         "race" => Some("race_probe"),
         "cache" => Some("cache_probe"),
         "smuggling" => Some("smuggling_probe"),
+        // Wave C discipline: authz/layer-ordering probe. Timing
+        // claims need operator control/suspect values, so
+        // timing_probe is never auto-routed by the planner.
+        "auth" => Some("bypass_probe"),
         _ => None,
     }
 }
@@ -1542,7 +1548,7 @@ pub fn tool_for_intent(
         ("validate", "endpoint" | "service")
             if matches!(
                 intent.vuln_class.as_deref(),
-                Some("idor" | "race" | "cache" | "smuggling")
+                Some("idor" | "race" | "cache" | "smuggling" | "auth")
             ) && (asset.kind == "endpoint"
                 || intent.vuln_class.as_deref() == Some("smuggling")) =>
         {
@@ -1555,6 +1561,7 @@ pub fn tool_for_intent(
                     serde_json::json!({"target": url.clone(), "method": "GET", "parallel": 5}),
                 ),
                 "cache" => ("cache_probe", serde_json::json!({"target": url.clone()})),
+                "auth" => ("bypass_probe", serde_json::json!({"target": url.clone()})),
                 _ => (
                     "smuggling_probe",
                     serde_json::json!({"target": url.clone()}),
@@ -1624,6 +1631,7 @@ pub fn coverage_precise(tool: &str, vuln_class: Option<&str>) -> bool {
             | ("race_probe", Some("race"))
             | ("cache_probe", Some("cache"))
             | ("smuggling_probe", Some("smuggling"))
+            | ("bypass_probe", Some("auth"))
     )
 }
 
@@ -2031,6 +2039,13 @@ pub struct HuntStats {
     pub interest_pauses: u64,
     pub skill_slice_tokens: u64,
     pub phase_transitions: u64,
+    /// Wave C typed iteration accounting (BM-13): expected =
+    /// intents proposed this run, actual = intents executed;
+    /// a shortfall is disclosed, never a silent zero.
+    pub iteration_expected: u64,
+    pub iteration_actual: u64,
+    pub iteration_shortfall: u64,
+    pub iteration_disclosure: Option<String>,
     pub disclosures: Vec<String>,
 }
 
@@ -4141,6 +4156,40 @@ pub fn hunt_command(cli: &Cli, args: &HuntArgs) -> CliResult<u8> {
     }
 
     let mut final_stats = stats_arc.lock().unwrap().clone();
+    // BM-13: expected vs actual intent iteration for this run.
+    {
+        let mut ledger =
+            rustysec_core::discipline::IterationLedger::new(final_stats.intents_proposed as usize);
+        for i in 0..final_stats.intents_done {
+            ledger.record(
+                format!("intent-done-{i}"),
+                rustysec_core::discipline::IterationOutcome::Completed,
+                "",
+            );
+        }
+        for i in 0..final_stats.intents_failed {
+            ledger.record(
+                format!("intent-failed-{i}"),
+                rustysec_core::discipline::IterationOutcome::Failed,
+                "",
+            );
+        }
+        for i in 0..final_stats.intents_blocked {
+            ledger.record(
+                format!("intent-blocked-{i}"),
+                rustysec_core::discipline::IterationOutcome::Skipped,
+                "blocked (see disclosures)",
+            );
+        }
+        let summary = ledger.summary();
+        final_stats.iteration_expected = summary.expected as u64;
+        final_stats.iteration_actual = summary.actual as u64;
+        final_stats.iteration_shortfall = summary.shortfall as u64;
+        final_stats.iteration_disclosure = summary.disclosure.clone();
+        if let Some(disclosure) = summary.disclosure {
+            final_stats.disclose(disclosure);
+        }
+    }
     final_stats.approvals_served = ctx.approvals.served.load(Ordering::SeqCst) as u64;
     final_stats.findings_touched = touched.lock().unwrap().finding_ids.len() as u64;
     let counts = store
@@ -4926,6 +4975,7 @@ mod tests {
             ("race", "race_probe"),
             ("cache", "cache_probe"),
             ("smuggling", "smuggling_probe"),
+            ("auth", "bypass_probe"),
         ] {
             let call = tool_for_intent(
                 &intent("validate", Some(class), "intrusive"),

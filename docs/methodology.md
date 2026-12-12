@@ -1,11 +1,11 @@
-# bb-methodology alignment — Waves A+B (mode/program/session; 5-phase planner, timers, interest pause)
+# bb-methodology alignment — Waves A+B+C (mode/program/session; 5-phase planner, timers, interest pause; discipline gates)
 
-Plan: `docs/bb-methodology-alignment-plan.md` §3–§4 (BM-1…BM-9, approved).
+Plan: `docs/bb-methodology-alignment-plan.md` §3–§5 (BM-1…BM-14, approved).
 Methodology source is the operator's own `bb-methodology` skill; skill
 files are read-only inputs and are never modified. Safety precedence
 (plan §2): written program scope/RoE first, then RustySec invariants;
 minimum sufficient non-destructive proof overrides maximum-impact
-escalation. Waves B–F are not built yet.
+escalation. Waves D–F are not built yet.
 
 ## Engagement type gate (BM-1/BM-2)
 
@@ -223,6 +223,116 @@ redacted; native bodies truncate with disclosure), feed the
 LLM-planner context/plan display, and only refs + token total are
 stored on the intent row. Skill files are never modified.
 
+## Discipline gates (Wave C, BM-10…BM-14, migration 0009)
+
+False-positive discipline is Rust code (`rustysec-core::discipline`),
+enforced in the validation engine, the active-validation probes,
+storage, and the hunt summary — not prompt advice. Rejecting a
+candidate continues coverage; it never expands scope or raises
+request volume.
+
+### Unique markers (BM-10)
+
+All reflection/cache/param-pollution/OOB probes use Rust-generated
+random alphanumeric markers (16 chars, ≥8 minimum, mixed
+letter/digit) with a forbidden English/protocol word list enforced
+(`test`, `admin`, `script`, `sleep`, `http`, `rustysec`, … — a
+marker containing one is regenerated). The no-marker baseline
+response is fetched and searched first; a marker occurring
+naturally regenerates before any marker probe is sent (bounded,
+max volume disclosed at approval). OOB callback tokens are
+sub-tagged per sink (`<marker>-ssrf-param-<name>`), so a callback
+identifies its source parameter. Offline checks:
+
+```sh
+rustysec discipline marker --baseline-file baseline.html --sink ssrf-param-url
+rustysec discipline marker --check <marker>   # refused if it breaks BM-10
+```
+
+### Body-diff rule (BM-11)
+
+Bypass/authz claims require a normalized body differential vs
+baseline: volatile spans (timestamp/correlation/trace/nonce/csrf
+key values, UUIDs, ISO-8601 datetimes, epoch s/ms, long hex) are
+normalized away, everything else is content. Byte-identical or
+volatile-only bodies are **not a bypass regardless of status**;
+small diffs are classified (`small-content`) and shown. Baseline
+and test hashes (raw + normalized), lengths, and changed-byte
+counts are retained in evidence. Wired into IDOR (same-object
+decision), SSRF/smuggling differentials, exposed-file soft-404,
+XSS reflection, and the new `bypass_probe`.
+
+```sh
+rustysec discipline body-diff --baseline-file a.json --test-file b.json --candidate <id>
+```
+
+### Statistical timing (BM-12)
+
+Timing claims (user-enum, blind SQLi/NoSQLi, side channels) need
+n ≥ 10 interleaved trials per group in randomized order;
+mean/median/σ are recorded per group and a signal requires the
+suspect mean ≥ 2σ above control (median also above). Single
+outliers are labelled **jitter**, never findings; blocked
+(non-interleaved) batches are refused as insufficient. Request
+volume is disclosed pre-approval and the rate ceiling still
+applies. `timing_probe` is the typed intrusive probe (operator
+control/suspect values, trials 10–30/group, never auto-routed by
+the hunt planner); offline analysis:
+
+```sh
+rustysec discipline timing --samples control:101,suspect:305,... --candidate <id>
+```
+
+### Layer-ordering trap
+
+Validation errors from malformed bodies do not prove auth bypass.
+`bypass_probe` runs unauthenticated well-formed baseline →
+malformed body → simplest well-formed (`{}`) retest, classifies
+which layer answered (parser/sanitizer vs domain-field vs
+edge/WAF vs auth-denied vs success), and only lets a claim proceed
+when the retest reaches domain/success **and** the body-diff gate
+passes. Hunt routes `auth` validate intents to `bypass_probe`.
+
+```sh
+rustysec discipline layer --malformed-status 400 --malformed-file m.txt \
+  --well-formed-status 401 --well-formed-file w.txt
+```
+
+### Typed iteration accounting (BM-13)
+
+Every multi-item probe (validation plans, IDOR ids, SSTI families,
+race burst, cache/smuggling steps, timing trials, bypass arms)
+records expected vs actual counts with per-item results in the
+envelope/evidence. Silent zero-iteration success is impossible: a
+shortfall is disclosed (`expected N, actual M …`) and blocks a
+clean-success verdict. The hunt summary carries the same
+accounting for intents (`iteration_expected/actual/shortfall`).
+
+### Candidate state machine (BM-14)
+
+```sh
+rustysec candidate new --title "IDOR on /orders" --class idor --signal "B got 200 on A order"
+rustysec candidate advance <id> signal --evidence ev_123
+rustysec candidate advance <id> reproduced --evidence ev_124
+rustysec candidate reject <id> --reason "body-identical, volatile-only diff"
+rustysec candidate retract <id> --disproving-evidence "ev_999 login page" --why "status-only check"
+rustysec candidate show <id>   # history + persisted gate records
+```
+
+States: `hypothesis → signal → reproduced → chain-proven →
+7q-passed → report-ready`, one step at a time, evidence reference
+required per forward step (storage enforces; no caller can skip).
+`rejected` needs a reason; `retracted` is a first-class record
+(original signal, disproving evidence, why it looked like a bug,
+date) — there is no delete, and terminal states never resurrect
+(a revived idea is a new candidate). Gate verdicts persisted with
+`--candidate/--finding` land in `discipline_records`
+(`rustysec discipline records`). The candidate lifecycle is
+separate from finding status until Wave D maps them; `7q-passed`
+currently records the operator's gate evidence reference (the 7Q
+gate itself is Wave D).
+
+
 ## TUI
 
 The Engage screen header shows `engagement_type`, the latest
@@ -240,8 +350,15 @@ definition. Browsing stays zero-token.
 - Hygiene detection is a deterministic title/rule/class classifier,
   not impact analysis; a hygiene-looking observation with demonstrated
   impact should be recorded as a new impact finding.
-- Waves C–F (discipline gates, triage/reporting gates, tool
-  routing, pushback/deep coverage) are not implemented yet.
+- Waves D–F (triage/reporting gates, tool routing,
+  pushback/deep coverage) are not implemented yet.
+- Wave C limits: body-diff normalization is a disclosed heuristic
+  rule set (volatile keys/UUID/datetime/epoch/long-hex), not
+  semantic equivalence; layer classification is signature-based;
+  timing σ is the control group's sample σ; `timing_probe` is
+  operator-invoked only (planner never invents control/suspect
+  values); candidate `7q-passed` records an evidence reference
+  until the Wave D 7-Question Gate exists.
 - Wave B phase derivation is deterministic heuristics over
   before/after batch snapshots (new assets/findings, storm blocks,
   mapping completion), one transition per batch; it does not infer

@@ -28,6 +28,11 @@ use crate::observations as obs;
 use crate::{
     PreparedCall, RateLimitClass, ScopeCheck, Tool, ToolContext, ToolError, ToolOutcome, ToolSpec,
 };
+use rustysec_core::discipline::{
+    BodyDiff, IterationLedger, IterationOutcome, TimingGroup, TimingLabel, TimingSample,
+    WELL_FORMED_RETEST_BODY, analyze_timing, body_diff, bypass_claim_allowed, fresh_marker,
+    layer_ordering_check, marker_in_baseline, oob_marker, timing_plan,
+};
 use rustysec_core::{Mode, RiskClass};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -234,11 +239,66 @@ fn probe_request(pt: &ProbeTarget, value: &str) -> (String, Option<String>) {
     }
 }
 
-fn canary_token(tag: &str) -> String {
-    format!(
-        "rsx{tag}{}",
-        &crate::sha256_hex(rustysec_core::new_id("canary").as_bytes())[..16]
-    )
+/// BM-10 canary: Rust-generated marker (>=8 alphanumeric, no
+/// English/protocol words) OOB sub-tagged per sink, so a callback
+/// or reflection identifies its source probe.
+fn canary_token(sink: &str) -> String {
+    let marker = fresh_marker(None, |attempt| {
+        crate::sha256_hex(format!("{}:{attempt}", rustysec_core::new_id("canary")).as_bytes())
+            .into_bytes()
+    })
+    .expect("fresh marker generation cannot exhaust attempts from OS entropy")
+    .marker;
+    let sink: String = sink
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .chars()
+        .take(28)
+        .collect();
+    oob_marker(&marker, &sink)
+        .expect("sanitized sink label is valid")
+        .token
+}
+
+/// BM-13 iteration accounting as envelope data.
+fn iteration_json(ledger: &IterationLedger) -> Value {
+    let summary = ledger.summary();
+    json!({
+        "expected": summary.expected,
+        "actual": summary.actual,
+        "completed": summary.completed,
+        "failed": summary.failed,
+        "skipped": summary.skipped,
+        "shortfall": summary.shortfall,
+        "disclosure": summary.disclosure,
+        "clean_success": summary.clean_success,
+        "items": ledger.items.iter().map(|i| json!({
+            "label": i.label, "outcome": i.outcome.as_str(), "detail": i.detail,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// BM-11 body differential as envelope data (hashes retained,
+/// excerpt redacted by the caller-facing scrub in probe_outcome
+/// data capping; bodies themselves are never stored).
+fn body_diff_json(diff: &BodyDiff) -> Value {
+    json!({
+        "class": diff.class.as_str(),
+        "baseline_len": diff.baseline_len,
+        "test_len": diff.test_len,
+        "len_delta": diff.len_delta,
+        "baseline_sha256": diff.baseline_sha256,
+        "test_sha256": diff.test_sha256,
+        "baseline_normalized_sha256": diff.baseline_normalized_sha256,
+        "test_normalized_sha256": diff.test_normalized_sha256,
+        "normalized_changed_bytes": diff.normalized_changed_bytes,
+        "bypass_claim_allowed": bypass_claim_allowed(diff).0,
+        "bypass_claim_reason": bypass_claim_allowed(diff).1,
+        "normalization": diff.normalization,
+    })
 }
 
 /// (authority, path?query) of an http(s) URL.
@@ -681,7 +741,10 @@ fn run_ssrf(
     if !scope.verdict(&pt.target).allowed() {
         return ToolOutcome::error(ErrorCode::Scope, "ssrf target is out of scope or excluded");
     }
-    let token = canary_token("ssrf");
+    let token = canary_token(&format!(
+        "ssrf-param-{}",
+        pt.parameter.as_deref().unwrap_or("unknown")
+    ));
     // Bind the loopback listener before probing so the callback
     // URL carries the real ephemeral port.
     let mut listener: Option<TcpListener> = None;
@@ -745,7 +808,7 @@ fn run_ssrf(
     });
     let mut client = ProbeClient::new(adapter, scope, ctx);
     let auth = adapter.settings.auth.clone();
-    let (url, body) = probe_request(pt, &format!("rustysec-ssrf-baseline-{}", &token[..12]));
+    let (url, body) = probe_request(pt, "1");
     let baseline = client.request(&pt.method, &url, body.as_deref(), auth.as_deref(), &[]);
     let (url, body) = probe_request(pt, &callback_url);
     let probe = client.request(&pt.method, &url, body.as_deref(), auth.as_deref(), &[]);
@@ -805,8 +868,21 @@ fn run_ssrf(
             );
         }
     };
-    let differential = baseline.status != probe.status
-        || baseline.body.len().abs_diff(probe.body.len()) > (baseline.body.len() / 5).max(256);
+    // BM-11: differential is the normalized body diff, not a
+    // status/length heuristic.
+    let diff = body_diff(&body_text(&baseline), &body_text(&probe), crate::sha256_hex);
+    let differential = bypass_claim_allowed(&diff).0;
+    let mut ledger = IterationLedger::new(2);
+    ledger.record(
+        "baseline-no-marker",
+        IterationOutcome::Completed,
+        format!("status {}", baseline.status),
+    );
+    ledger.record(
+        "callback-probe",
+        IterationOutcome::Completed,
+        format!("status {}", probe.status),
+    );
     let callback: Option<Value> = callback_rx
         .as_ref()
         .and_then(|rx| rx.recv_timeout(Duration::from_secs(wait_seconds)).ok());
@@ -819,6 +895,8 @@ fn run_ssrf(
         "baseline_length": baseline.body.len(),
         "probe_length": probe.body.len(),
         "response_differential": differential,
+        "body_diff": body_diff_json(&diff),
+        "iteration": iteration_json(&ledger),
         "wait_seconds": wait_seconds,
         "note": "callback receipt is egress evidence, not exploitable-SSRF proof; promotion needs response differential or internal-service evidence plus bound proof (DH-10/DH-14). DNS-only confirmation is not in the native listener v1.",
     });
@@ -1008,7 +1086,7 @@ fn run_ssti(adapter: &Adapter, pt: &ProbeTarget, ctx: &ToolContext) -> ToolOutco
     let product_s = product.to_string();
     let mut client = ProbeClient::new(adapter, scope, ctx);
     let auth = adapter.settings.auth.clone();
-    let (url, body) = probe_request(pt, &format!("rustysec-ssti-baseline-{a}"));
+    let (url, body) = probe_request(pt, "1");
     let baseline = match client.request(&pt.method, &url, body.as_deref(), auth.as_deref(), &[]) {
         Ok((resp, _)) => resp,
         Err(e) => {
@@ -1029,6 +1107,12 @@ fn run_ssti(adapter: &Adapter, pt: &ProbeTarget, ctx: &ToolContext) -> ToolOutco
     let baseline_text = body_text(&baseline);
     let product_in_baseline = baseline_text.contains(&product_s);
     let mut probes: Vec<Value> = Vec::new();
+    let mut ledger = IterationLedger::new(1 + SSTI_FAMILIES.len());
+    ledger.record(
+        "baseline-no-marker",
+        IterationOutcome::Completed,
+        format!("status {}", baseline.status),
+    );
     let mut evaluated: Option<(String, String)> = None; // family, snippet
     let mut error_differential = false;
     let mut completed = 0usize;
@@ -1038,6 +1122,11 @@ fn run_ssti(adapter: &Adapter, pt: &ProbeTarget, ctx: &ToolContext) -> ToolOutco
         match client.request(&pt.method, &url, body.as_deref(), auth.as_deref(), &[]) {
             Ok((resp, _)) => {
                 completed += 1;
+                ledger.record(
+                    *family,
+                    IterationOutcome::Completed,
+                    format!("status {}", resp.status),
+                );
                 let text = body_text(&resp);
                 let rendered =
                     !product_in_baseline && text.contains(&product_s) && !text.contains(&expr);
@@ -1060,12 +1149,25 @@ fn run_ssti(adapter: &Adapter, pt: &ProbeTarget, ctx: &ToolContext) -> ToolOutco
                 }
             }
             Err(e) => {
+                ledger.record(*family, IterationOutcome::Failed, e.clone());
                 probes.push(json!({"family": family, "error": e}));
                 break;
             }
         }
     }
+    // Families after an evaluated canary are accounted as
+    // skipped, never silently unrun (BM-13).
+    if evaluated.is_some() {
+        for (family, _, _) in SSTI_FAMILIES.iter().skip(completed) {
+            ledger.record(
+                *family,
+                IterationOutcome::Skipped,
+                "canary already evaluated",
+            );
+        }
+    }
     let data = json!({
+        "iteration": iteration_json(&ledger),
         "operands": [a, b],
         "expected_product": product,
         "product_in_baseline": product_in_baseline,
@@ -1658,6 +1760,7 @@ fn run_idor(
     }
     let mut client = ProbeClient::new(adapter, scope, ctx);
     let mut ids_out: Vec<Value> = Vec::new();
+    let mut ledger = IterationLedger::new(urls.len());
     let mut finding_ids: Vec<Value> = Vec::new();
     let mut any_clean = false;
     let mut any_inconclusive = false;
@@ -1676,21 +1779,42 @@ fn run_idor(
             (Ok(a), Ok(b), Ok(u)) => (a, b, u),
             _ => {
                 any_inconclusive = true;
+                ledger.record(
+                    format!("id-{idx}"),
+                    IterationOutcome::Failed,
+                    "request failed",
+                );
                 ids_out.push(json!({"index": idx, "verdict": "inconclusive (request failed)"}));
                 continue;
             }
         };
         let (text_a, text_b, text_u) = (body_text(&resp_a), body_text(&resp_b), body_text(&resp_u));
         let marker_in = |text: &str| owner_marker.is_some_and(|m| text.contains(m));
-        let same = |status: u64, text: &str| {
+        // BM-11: same-object is a normalized body differential,
+        // not status/length/similarity alone. Byte-identical or
+        // volatile-only bodies are the same object; a small
+        // content diff needs near-total similarity plus the
+        // owner marker or it reads as a different object.
+        let diff_b = body_diff(&text_a, &text_b, crate::sha256_hex);
+        let diff_u = body_diff(&text_a, &text_u, crate::sha256_hex);
+        let same = |status: u64, text: &str, diff: &BodyDiff| {
             (200..300).contains(&status)
-                && (crate::sha256_hex(text.as_bytes()) == crate::sha256_hex(text_a.as_bytes())
-                    || similarity(&text_a, text) >= 0.9
-                    || marker_in(text))
+                && (marker_in(text)
+                    || !bypass_claim_allowed(diff).0
+                    || (diff.class == rustysec_core::discipline::BodyDiffClass::SmallContent
+                        && similarity(&text_a, text) >= 0.95))
         };
         let a_ok = (200..300).contains(&resp_a.status);
-        let b_same = same(resp_b.status, &text_b);
-        let u_same = same(resp_u.status, &text_u);
+        let b_same = same(resp_b.status, &text_b, &diff_b);
+        let u_same = same(resp_u.status, &text_u, &diff_u);
+        ledger.record(
+            format!("id-{idx}"),
+            IterationOutcome::Completed,
+            format!(
+                "a={} b={} unauth={}",
+                resp_a.status, resp_b.status, resp_u.status
+            ),
+        );
         let verdict = if !a_ok {
             any_inconclusive = true;
             "inconclusive (account A cannot access the object; wrong id or session)"
@@ -1739,10 +1863,13 @@ fn run_idor(
             "a": {"status": resp_a.status, "length": resp_a.body.len(), "body_sha256": crate::sha256_hex(&resp_a.body), "owner_marker": marker_in(&text_a)},
             "b": {"status": resp_b.status, "length": resp_b.body.len(), "body_sha256": crate::sha256_hex(&resp_b.body), "owner_marker": marker_in(&text_b), "similarity_to_a": (similarity(&text_a, &text_b) * 1000.0).round() / 1000.0},
             "unauthenticated": {"status": resp_u.status, "length": resp_u.body.len(), "body_sha256": crate::sha256_hex(&resp_u.body), "owner_marker": marker_in(&text_u)},
+            "body_diff_b_vs_a": body_diff_json(&diff_b),
+            "body_diff_unauth_vs_a": body_diff_json(&diff_u),
             "verdict": verdict,
         }));
     }
     let data = json!({
+        "iteration": iteration_json(&ledger),
         "ids": ids_out,
         "account_a": material_a.label(),
         "account_b": material_b.label(),
@@ -2025,7 +2152,22 @@ fn run_race(
         && baseline_sigs[0].0 == baseline_sigs[1].0
         && baseline_sigs[0].1.abs_diff(baseline_sigs[1].1) <= 64;
     let differential = statuses.len() > 1 || length_spread > 256;
+    let mut ledger = IterationLedger::new(2 + parallel as usize);
+    ledger.record("baseline-1", IterationOutcome::Completed, "");
+    ledger.record("baseline-2", IterationOutcome::Completed, "");
+    for (i, result) in burst.iter().enumerate() {
+        if result.get("status").is_some() {
+            ledger.record(format!("burst-{i}"), IterationOutcome::Completed, "");
+        } else {
+            ledger.record(
+                format!("burst-{i}"),
+                IterationOutcome::Failed,
+                "burst request failed",
+            );
+        }
+    }
     let data = json!({
+        "iteration": iteration_json(&ledger),
         "baseline": baseline,
         "burst": burst,
         "burst_wall_ms": burst_ms,
@@ -2208,7 +2350,7 @@ fn run_cache(adapter: &Adapter, pt: &ProbeTarget, ctx: &ToolContext) -> ToolOutc
     let canary_host = format!("{token}.invalid");
     let busted = |suffix: &str| {
         let sep = if pt.target.contains('?') { "&" } else { "?" };
-        format!("{}{sep}rustysec_cb={token}{suffix}", pt.target)
+        format!("{}{sep}cb={token}{suffix}", pt.target)
     };
     let mut client = ProbeClient::new(adapter, scope, ctx);
     let auth = adapter.settings.auth.clone();
@@ -2228,7 +2370,9 @@ fn run_cache(adapter: &Adapter, pt: &ProbeTarget, ctx: &ToolContext) -> ToolOutc
         ),
     ];
     let mut probes: Vec<Value> = Vec::new();
+    let mut ledger = IterationLedger::new(steps.len());
     let mut canary_reflected = false;
+    let mut canary_in_baseline = false;
     let mut canary_cacheable = false;
     let mut canary_snippet = String::new();
     let mut completed = 0usize;
@@ -2236,9 +2380,20 @@ fn run_cache(adapter: &Adapter, pt: &ProbeTarget, ctx: &ToolContext) -> ToolOutc
         match client.request("GET", url, None, auth.as_deref(), headers) {
             Ok((resp, elapsed)) => {
                 completed += 1;
+                ledger.record(
+                    *name,
+                    IterationOutcome::Completed,
+                    format!("status {}", resp.status),
+                );
                 let text = body_text(&resp);
                 let location = resp.header("location").unwrap_or("");
                 let reflected = text.contains(&canary_host) || location.contains(&canary_host);
+                // BM-10: the baseline (sent before the canary
+                // header) is searched for the canary host; a
+                // natural occurrence voids the reflection claim.
+                if *name == "baseline" && marker_in_baseline(&canary_host, &text) {
+                    canary_in_baseline = true;
+                }
                 if *name == "unkeyed-header-canary" {
                     canary_reflected = reflected;
                     canary_cacheable = response_cacheable(&resp);
@@ -2259,12 +2414,15 @@ fn run_cache(adapter: &Adapter, pt: &ProbeTarget, ctx: &ToolContext) -> ToolOutc
                 }));
             }
             Err(e) => {
+                ledger.record(*name, IterationOutcome::Failed, e.clone());
                 probes.push(json!({"step": name, "error": e}));
                 break;
             }
         }
     }
     let data = json!({
+        "iteration": iteration_json(&ledger),
+        "canary_in_baseline": canary_in_baseline,
         "canary_host": canary_host,
         "probes": probes,
         "canary_reflected": canary_reflected,
@@ -2283,6 +2441,20 @@ fn run_cache(adapter: &Adapter, pt: &ProbeTarget, ctx: &ToolContext) -> ToolOutc
             None,
             client.requests,
             true,
+        );
+    }
+    if canary_in_baseline {
+        return probe_outcome(
+            adapter,
+            "cache_probe",
+            pt,
+            "inconclusive",
+            "cache_probe: canary host occurs naturally in the baseline response; reflection proves nothing — re-run to regenerate the marker (BM-10)".into(),
+            data,
+            Vec::new(),
+            None,
+            client.requests,
+            false,
         );
     }
     if canary_reflected && canary_cacheable {
@@ -2454,7 +2626,9 @@ fn run_smuggling(adapter: &Adapter, pt: &ProbeTarget, ctx: &ToolContext) -> Tool
     ];
     let mut pacer = Pacer::new(adapter.rate_capped_10(ctx));
     let mut probes: Vec<Value> = Vec::new();
+    let mut ledger = IterationLedger::new(steps.len());
     let mut baseline: Option<(u64, usize, u64)> = None;
+    let mut baseline_body: Option<String> = None;
     let mut differential = false;
     let mut completed = 0usize;
     let mut requests = 0u64;
@@ -2474,12 +2648,27 @@ fn run_smuggling(adapter: &Adapter, pt: &ProbeTarget, ctx: &ToolContext) -> Tool
         ) {
             Ok(resp) => {
                 completed += 1;
+                ledger.record(
+                    *name,
+                    IterationOutcome::Completed,
+                    format!("status {}", resp.status),
+                );
                 let elapsed_ms = started.elapsed().as_millis() as u64;
                 match baseline {
-                    None => baseline = Some((resp.status, resp.body.len(), elapsed_ms)),
-                    Some((b_status, b_len, b_ms)) => {
+                    None => {
+                        baseline = Some((resp.status, resp.body.len(), elapsed_ms));
+                        baseline_body = Some(body_text(&resp));
+                    }
+                    Some((b_status, _b_len, b_ms)) => {
+                        // BM-11: body differential is normalized;
+                        // status/timing remain disclosed signals.
+                        let diff = body_diff(
+                            baseline_body.as_deref().unwrap_or(""),
+                            &body_text(&resp),
+                            crate::sha256_hex,
+                        );
                         if resp.status != b_status
-                            || resp.body.len().abs_diff(b_len) > (b_len / 5).max(256)
+                            || bypass_claim_allowed(&diff).0
                             || elapsed_ms > b_ms.saturating_mul(3).saturating_add(2000)
                         {
                             differential = true;
@@ -2494,12 +2683,14 @@ fn run_smuggling(adapter: &Adapter, pt: &ProbeTarget, ctx: &ToolContext) -> Tool
                 }));
             }
             Err(e) => {
+                ledger.record(*name, IterationOutcome::Failed, adapter.scrub_auth(&e));
                 probes.push(json!({"step": name, "error": adapter.scrub_auth(&e)}));
                 break;
             }
         }
     }
     let data = json!({
+        "iteration": iteration_json(&ledger),
         "probes": probes,
         "differential": differential,
         "note": "safe differential v1 only (DH-17): no desync payloads were sent; a differential indicates parser discrepancy surface for manual follow-up, consistency does not rule out smuggling",
@@ -2528,6 +2719,571 @@ fn run_smuggling(adapter: &Adapter, pt: &ProbeTarget, ctx: &ToolContext) -> Tool
     )
 }
 
+// ------------------------------------------------------------ timing
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TimingArgs {
+    target: String,
+    #[serde(default)]
+    parameter: Option<String>,
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(default)]
+    data: Option<String>,
+    /// Benign control value for the parameter.
+    control_value: String,
+    /// Suspect value (e.g. existing vs non-existing user, boolean
+    /// condition); detection only, never extraction.
+    suspect_value: String,
+    /// Trials per group; BM-12 floor is 10, probe cap 30.
+    #[serde(default)]
+    trials_per_group: Option<usize>,
+    /// Coverage class the timing claim belongs to.
+    #[serde(default)]
+    vuln_class: Option<String>,
+    #[serde(default)]
+    revalidate: bool,
+}
+
+pub struct TimingProbe(pub(crate) Adapter);
+impl Tool for TimingProbe {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "timing_probe",
+            "Statistical timing probe (BM-12): n>=10 interleaved randomized trials per group, mean/median/sigma, signal only at >=2 sigma; outliers are jitter. Volume disclosed pre-approval. Intrusive.",
+            json!({"type":"object","properties":{
+                "target":{"type":"string"},
+                "parameter":{"type":"string"},
+                "method":{"type":"string","enum":["GET","POST"]},
+                "data":{"type":"string"},
+                "control_value":{"type":"string"},
+                "suspect_value":{"type":"string"},
+                "trials_per_group":{"type":"integer","minimum":10,"maximum":30},
+                "vuln_class":{"type":"string"},
+                "revalidate":{"type":"boolean","default":false}},
+                "required":["target","control_value","suspect_value"],"additionalProperties":false}),
+            600,
+        )
+    }
+    fn availability(&self) -> Availability {
+        self.0.availability.clone()
+    }
+    fn external_descriptor(&self) -> Option<ExternalDescriptor> {
+        Some(descriptor(&self.0))
+    }
+    fn prepare(&self, args: &Value) -> Result<PreparedCall, ToolError> {
+        let a: TimingArgs = serde_json::from_value(args.clone())
+            .map_err(|e| ToolError::validation(format!("invalid arguments: {e}")))?;
+        let _ = a.revalidate;
+        let method = a.method.as_deref().unwrap_or("GET");
+        let pt = validate_probe(
+            &a.target,
+            a.parameter.as_deref(),
+            method,
+            a.data.as_deref(),
+            true,
+            true,
+        )?;
+        for (name, value) in [
+            ("control_value", &a.control_value),
+            ("suspect_value", &a.suspect_value),
+        ] {
+            if value.is_empty() || value.len() > 128 || value.chars().any(|c| c.is_control()) {
+                return Err(ToolError::validation(format!(
+                    "{name} must be 1-128 chars without control characters"
+                )));
+            }
+        }
+        if a.control_value == a.suspect_value {
+            return Err(ToolError::validation(
+                "control_value and suspect_value must differ",
+            ));
+        }
+        let trials = a.trials_per_group.unwrap_or(10);
+        if !(10..=30).contains(&trials) {
+            return Err(ToolError::validation(
+                "trials_per_group must be 10..=30 (BM-12: n>=10 interleaved per group; volume bound)",
+            ));
+        }
+        let vuln_class = a.vuln_class.as_deref().unwrap_or("auth").to_string();
+        if !rustysec_core::coverage::valid_vuln_class(&vuln_class) {
+            return Err(ToolError::validation(format!(
+                "invalid vuln_class '{vuln_class}'"
+            )));
+        }
+        // Deterministic randomized order: the approved plan is
+        // the executed plan; volume disclosed before approval.
+        let seed = crate::sha256_hex(
+            format!(
+                "{}|{}|{}|{}|{trials}",
+                pt.target,
+                pt.parameter.as_deref().unwrap_or(""),
+                a.control_value,
+                a.suspect_value
+            )
+            .as_bytes(),
+        );
+        let plan = timing_plan(trials, seed.as_bytes()).map_err(ToolError::validation)?;
+        let adapter = self.0.clone();
+        let label = format!(
+            "{} {} timing probe ({} requests: {trials} control + {trials} suspect, interleaved)",
+            strip_query_values(&pt.target),
+            pt.parameter.as_deref().unwrap_or(""),
+            plan.request_volume
+        );
+        let normalized = json!({
+            "requests_planned": plan.request_volume,
+            "trials_per_group": trials,
+            "volume_disclosure": plan.disclosure,
+            "signal_rule": "suspect mean >= control mean + 2 sigma and median above control; single outliers labelled jitter, never findings (BM-12)",
+            "vuln_class": vuln_class,
+        });
+        let auth = adapter.auth_binding(std::slice::from_ref(&pt.target));
+        let pt_exec = pt.clone();
+        let adapter_exec = adapter.clone();
+        let order = plan.order.clone();
+        let control_value = a.control_value.clone();
+        let suspect_value = a.suspect_value.clone();
+        Ok(prepared(
+            &adapter,
+            "timing_probe",
+            &pt,
+            normalized,
+            label,
+            auth,
+            Box::new(move |ctx, _| {
+                run_timing(
+                    &adapter_exec,
+                    &pt_exec,
+                    &order,
+                    &control_value,
+                    &suspect_value,
+                    &vuln_class,
+                    ctx,
+                )
+            }),
+        ))
+    }
+}
+
+fn run_timing(
+    adapter: &Adapter,
+    pt: &ProbeTarget,
+    order: &[TimingGroup],
+    control_value: &str,
+    suspect_value: &str,
+    vuln_class: &str,
+    ctx: &ToolContext,
+) -> ToolOutcome {
+    let scope = match scope_or_error(ctx) {
+        Ok(s) => s,
+        Err(o) => return *o,
+    };
+    if !scope.verdict(&pt.target).allowed() {
+        return ToolOutcome::error(
+            ErrorCode::Scope,
+            "timing target is out of scope or excluded",
+        );
+    }
+    let mut client = ProbeClient::new(adapter, scope, ctx);
+    let auth = adapter.settings.auth.clone();
+    let mut ledger = IterationLedger::new(order.len());
+    let mut samples: Vec<TimingSample> = Vec::new();
+    for (i, group) in order.iter().enumerate() {
+        let value = match group {
+            TimingGroup::Control => control_value,
+            TimingGroup::Suspect => suspect_value,
+        };
+        let (url, body) = probe_request(pt, value);
+        match client.request(&pt.method, &url, body.as_deref(), auth.as_deref(), &[]) {
+            Ok((_resp, elapsed)) => {
+                let millis = elapsed.as_secs_f64() * 1000.0;
+                samples.push(TimingSample {
+                    group: *group,
+                    millis,
+                });
+                ledger.record(
+                    format!("trial-{i}-{}", group.as_str()),
+                    IterationOutcome::Completed,
+                    format!("{millis:.1}ms"),
+                );
+            }
+            Err(e) => {
+                ledger.record(
+                    format!("trial-{i}-{}", group.as_str()),
+                    IterationOutcome::Failed,
+                    e,
+                );
+            }
+        }
+    }
+    let verdict = analyze_timing(&samples);
+    let stats = |s: &rustysec_core::discipline::GroupStats| {
+        json!({
+            "n": s.n,
+            "mean_ms": (s.mean_ms * 10.0).round() / 10.0,
+            "median_ms": (s.median_ms * 10.0).round() / 10.0,
+            "stddev_ms": (s.stddev_ms * 10.0).round() / 10.0,
+            "min_ms": (s.min_ms * 10.0).round() / 10.0,
+            "max_ms": (s.max_ms * 10.0).round() / 10.0,
+        })
+    };
+    let data = json!({
+        "iteration": iteration_json(&ledger),
+        "timing": {
+            "label": verdict.label.as_str(),
+            "control": stats(&verdict.control),
+            "suspect": stats(&verdict.suspect),
+            "interleaved": verdict.interleaved,
+            "request_volume": verdict.request_volume,
+            "sigma_above_control": verdict.sigma_above_control,
+            "reason": verdict.reason,
+            "disclosure": verdict.disclosure,
+        },
+        "note": "timing signal is a candidate, not proof; reproduce and bind proof before reporting as validated",
+    });
+    if client.session_lost {
+        return probe_outcome(
+            adapter,
+            "timing_probe",
+            pt,
+            "inconclusive",
+            "timing_probe: inconclusive (auth session-lost heuristic)".into(),
+            data,
+            Vec::new(),
+            None,
+            client.requests,
+            true,
+        );
+    }
+    match verdict.label {
+        TimingLabel::Signal => {
+            let f = probe_finding(
+                &format!(
+                    "Timing side channel signal via parameter {} (suspect mean {:.0}ms vs control {:.0}ms, sigma {:.0}ms)",
+                    pt.parameter.as_deref().unwrap_or(""),
+                    verdict.suspect.mean_ms,
+                    verdict.control.mean_ms,
+                    verdict.control.stddev_ms
+                ),
+                "medium",
+                pt,
+                "medium (statistical timing signal, n>=10 interleaved, >=2 sigma)",
+                vuln_class,
+                "CWE-208",
+                &verdict.reason,
+                "re-run timing_probe with the same values; bind proxy proof before reporting as validated",
+            );
+            probe_outcome(
+                adapter,
+                "timing_probe",
+                pt,
+                "timing-signal",
+                format!(
+                    "timing_probe: signal on {} ({})",
+                    strip_query_values(&pt.target),
+                    verdict.reason
+                ),
+                data,
+                vec![f],
+                Some((vuln_class, true)),
+                client.requests,
+                false,
+            )
+        }
+        TimingLabel::Jitter => probe_outcome(
+            adapter,
+            "timing_probe",
+            pt,
+            "jitter",
+            format!(
+                "timing_probe: no signal on {} — slow trials labelled jitter, not a finding (tested-clean for this profile)",
+                strip_query_values(&pt.target)
+            ),
+            data,
+            Vec::new(),
+            Some((vuln_class, false)),
+            client.requests,
+            false,
+        ),
+        TimingLabel::Insufficient => probe_outcome(
+            adapter,
+            "timing_probe",
+            pt,
+            "inconclusive",
+            format!("timing_probe: inconclusive ({})", verdict.reason),
+            data,
+            Vec::new(),
+            None,
+            client.requests,
+            false,
+        ),
+    }
+}
+
+// ------------------------------------------------------------ bypass
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BypassArgs {
+    target: String,
+    /// Malformed JSON body for the layer-ordering arm.
+    #[serde(default)]
+    malformed_body: Option<String>,
+    /// Simplest well-formed JSON body (default `{}`).
+    #[serde(default)]
+    well_formed_body: Option<String>,
+    #[serde(default)]
+    revalidate: bool,
+}
+
+pub struct BypassProbe(pub(crate) Adapter);
+impl Tool for BypassProbe {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "bypass_probe",
+            "Authz/layer-ordering probe (BM-11): unauthenticated well-formed baseline vs malformed body vs simplest well-formed {} retest; byte-identical/volatile-only body is never a bypass. Intrusive.",
+            json!({"type":"object","properties":{
+                "target":{"type":"string"},
+                "malformed_body":{"type":"string"},
+                "well_formed_body":{"type":"string"},
+                "revalidate":{"type":"boolean","default":false}},
+                "required":["target"],"additionalProperties":false}),
+            120,
+        )
+    }
+    fn availability(&self) -> Availability {
+        self.0.availability.clone()
+    }
+    fn external_descriptor(&self) -> Option<ExternalDescriptor> {
+        Some(descriptor(&self.0))
+    }
+    fn prepare(&self, args: &Value) -> Result<PreparedCall, ToolError> {
+        let a: BypassArgs = serde_json::from_value(args.clone())
+            .map_err(|e| ToolError::validation(format!("invalid arguments: {e}")))?;
+        let _ = a.revalidate;
+        let pt = validate_probe(&a.target, None, "POST", Some("{}"), false, true)?;
+        let malformed = a.malformed_body.unwrap_or_else(|| "{invalid".to_string());
+        let well_formed = a
+            .well_formed_body
+            .unwrap_or_else(|| WELL_FORMED_RETEST_BODY.to_string());
+        for (name, body) in [
+            ("malformed_body", &malformed),
+            ("well_formed_body", &well_formed),
+        ] {
+            if body.len() > 4096 || body.chars().any(|c| c.is_control()) {
+                return Err(ToolError::validation(format!(
+                    "{name} must be <= 4096 bytes without control characters"
+                )));
+            }
+        }
+        if serde_json::from_str::<Value>(&well_formed).is_err() {
+            return Err(ToolError::validation(
+                "well_formed_body must be valid JSON (simplest well-formed body, default {})",
+            ));
+        }
+        if serde_json::from_str::<Value>(&malformed).is_ok() {
+            return Err(ToolError::validation(
+                "malformed_body must actually be malformed JSON for the layer-ordering arm",
+            ));
+        }
+        let adapter = self.0.clone();
+        let label = format!(
+            "{} bypass/layer-ordering probe (3 requests: unauth baseline, malformed, well-formed retest)",
+            strip_query_values(&pt.target)
+        );
+        let normalized = json!({
+            "requests_planned": 3,
+            "arms": ["unauthenticated well-formed baseline", "malformed body", "well-formed {} retest"],
+            "gate": "validation errors from malformed bodies do not prove auth bypass; byte-identical or volatile-only body vs baseline is not a bypass regardless of status (BM-11)",
+        });
+        let auth = adapter.auth_binding(std::slice::from_ref(&pt.target));
+        let pt_exec = pt.clone();
+        let adapter_exec = adapter.clone();
+        Ok(prepared(
+            &adapter,
+            "bypass_probe",
+            &pt,
+            normalized,
+            label,
+            auth,
+            Box::new(move |ctx, _| {
+                run_bypass(&adapter_exec, &pt_exec, &malformed, &well_formed, ctx)
+            }),
+        ))
+    }
+}
+
+fn run_bypass(
+    adapter: &Adapter,
+    pt: &ProbeTarget,
+    malformed_body: &str,
+    well_formed_body: &str,
+    ctx: &ToolContext,
+) -> ToolOutcome {
+    let scope = match scope_or_error(ctx) {
+        Ok(s) => s,
+        Err(o) => return *o,
+    };
+    if !scope.verdict(&pt.target).allowed() {
+        return ToolOutcome::error(
+            ErrorCode::Scope,
+            "bypass target is out of scope or excluded",
+        );
+    }
+    let mut client = ProbeClient::new(adapter, scope, ctx);
+    let auth = adapter.settings.auth.clone();
+    let headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+    let mut ledger = IterationLedger::new(3);
+    let arm = |client: &mut ProbeClient,
+               ledger: &mut IterationLedger,
+               label: &str,
+               body: &str,
+               material: Option<&crate::auth::AuthMaterial>|
+     -> Result<FetchResponse, String> {
+        match client.request("POST", &pt.target, Some(body), material, &headers) {
+            Ok((resp, _)) => {
+                ledger.record(
+                    label,
+                    IterationOutcome::Completed,
+                    format!("status {}", resp.status),
+                );
+                Ok(resp)
+            }
+            Err(e) => {
+                ledger.record(label, IterationOutcome::Failed, e.clone());
+                Err(e)
+            }
+        }
+    };
+    let baseline = arm(
+        &mut client,
+        &mut ledger,
+        "unauth-well-formed-baseline",
+        well_formed_body,
+        None,
+    );
+    let malformed = arm(
+        &mut client,
+        &mut ledger,
+        "malformed-body",
+        malformed_body,
+        auth.as_deref(),
+    );
+    let well_formed = arm(
+        &mut client,
+        &mut ledger,
+        "well-formed-retest",
+        well_formed_body,
+        auth.as_deref(),
+    );
+    let (baseline, malformed, well_formed) = match (baseline, malformed, well_formed) {
+        (Ok(b), Ok(m), Ok(w)) => (b, m, w),
+        _ => {
+            return probe_outcome(
+                adapter,
+                "bypass_probe",
+                pt,
+                "inconclusive",
+                "bypass_probe: inconclusive (an arm failed; shortfall disclosed)".into(),
+                json!({"iteration": iteration_json(&ledger)}),
+                Vec::new(),
+                None,
+                client.requests,
+                client.session_lost,
+            );
+        }
+    };
+    let layer = layer_ordering_check(
+        (malformed.status, &body_text(&malformed)),
+        Some((well_formed.status, &body_text(&well_formed))),
+    );
+    let diff = body_diff(
+        &body_text(&baseline),
+        &body_text(&well_formed),
+        crate::sha256_hex,
+    );
+    let (diff_allowed, diff_reason) = bypass_claim_allowed(&diff);
+    let data = json!({
+        "iteration": iteration_json(&ledger),
+        "baseline_status": baseline.status,
+        "malformed_status": malformed.status,
+        "well_formed_status": well_formed.status,
+        "layer_ordering": {
+            "malformed_layer": layer.malformed_layer.as_str(),
+            "well_formed_layer": layer.well_formed_layer.map(|l| l.as_str()),
+            "requires_well_formed_retest": layer.requires_well_formed_retest,
+            "bypass_claim_allowed": layer.bypass_claim_allowed,
+            "reason": layer.reason,
+            "retest_body": layer.retest_body,
+        },
+        "body_diff": body_diff_json(&diff),
+        // A 401 on the well-formed arm is itself the auth-denied
+        // evidence; the session-lost heuristic is disclosed, not
+        // allowed to void the trap verdict (the safe direction).
+        // A suspected bypass additionally requires a content
+        // body-diff, which a lost session cannot fabricate.
+        "session_lost_heuristic": client.session_lost,
+        "note": "status alone never validates; both the layer-ordering check and the normalized body-diff gate must allow the claim",
+    });
+    if layer.bypass_claim_allowed && diff_allowed {
+        let f = probe_finding(
+            &format!(
+                "Possible auth bypass/authz differential on {} (well-formed retest reached {}, body diff {})",
+                strip_query_values(&pt.target),
+                layer
+                    .well_formed_layer
+                    .map(|l| l.as_str())
+                    .unwrap_or("unknown"),
+                diff.class.as_str()
+            ),
+            "high",
+            pt,
+            "medium (layer-ordering + normalized body-diff gates passed; proof binding still required)",
+            "auth",
+            "CWE-862",
+            &format!("{}; {}", layer.reason, diff_reason),
+            "re-run bypass_probe; bind proxy proof for baseline and retest captures before reporting as validated",
+        );
+        return probe_outcome(
+            adapter,
+            "bypass_probe",
+            pt,
+            "bypass-suspected",
+            format!(
+                "bypass_probe: bypass suspected on {} (layer + body-diff gates passed)",
+                strip_query_values(&pt.target)
+            ),
+            data,
+            vec![f],
+            Some(("auth", true)),
+            client.requests,
+            client.session_lost,
+        );
+    }
+    probe_outcome(
+        adapter,
+        "bypass_probe",
+        pt,
+        "not-a-bypass",
+        format!(
+            "bypass_probe: not a bypass on {} ({})",
+            strip_query_values(&pt.target),
+            if !layer.bypass_claim_allowed {
+                layer.reason.clone()
+            } else {
+                diff_reason.to_string()
+            }
+        ),
+        data,
+        Vec::new(),
+        Some(("auth", false)),
+        client.requests,
+        client.session_lost,
+    )
+}
+
 /// Register Wave E active-validation probes.
 pub fn register_active_validation(registry: &mut crate::Registry, settings: &ExternalSettings) {
     registry.register(Box::new(SsrfProbe(Adapter::new("ssrf_probe", settings))));
@@ -2541,6 +3297,14 @@ pub fn register_active_validation(registry: &mut crate::Registry, settings: &Ext
     registry.register(Box::new(CacheProbe(Adapter::new("cache_probe", settings))));
     registry.register(Box::new(SmugglingProbe(Adapter::new(
         "smuggling_probe",
+        settings,
+    ))));
+    registry.register(Box::new(TimingProbe(Adapter::new(
+        "timing_probe",
+        settings,
+    ))));
+    registry.register(Box::new(BypassProbe(Adapter::new(
+        "bypass_probe",
         settings,
     ))));
 }
@@ -2672,6 +3436,33 @@ mod tests {
                             "Cache-Control: public, max-age=60\r\n",
                             format!("page for host {host}"),
                         )
+                    } else if target.starts_with("/timing") {
+                        // Existing user is slow, unknown user fast:
+                        // a textbook enumeration side channel.
+                        if query_value(&request, "user") == "alice" {
+                            std::thread::sleep(Duration::from_millis(250));
+                        }
+                        (200, "", "login failed".to_string())
+                    } else if target.starts_with("/bypass-trap") {
+                        // Layer-ordering trap: parser error for
+                        // malformed, auth-denied for well-formed.
+                        if request.contains("{invalid") {
+                            (400, "", "Invalid JSON: unexpected token".to_string())
+                        } else {
+                            (401, "", "unauthorized: login required".to_string())
+                        }
+                    } else if target.starts_with("/bypass-real") {
+                        if request.contains("{invalid") {
+                            (400, "", "Invalid JSON: unexpected token".to_string())
+                        } else if request.contains("session=alice") {
+                            (
+                                200,
+                                "",
+                                "admin dashboard secret settings panel for alice".to_string(),
+                            )
+                        } else {
+                            (401, "", "unauthorized: login required".to_string())
+                        }
                     } else if target.starts_with("/race") {
                         (200, "", "redeemed success".to_string())
                     } else {
@@ -2847,6 +3638,101 @@ mod tests {
             "{}",
             out.envelope.summary
         );
+    }
+
+    #[test]
+    fn timing_and_bypass_discipline_fixture_flow() {
+        let port = fixture_server();
+        let dir = tempfile::tempdir().unwrap();
+        let scope = scope_for(port);
+        let vault = crate::auth::AuthVault::new(dir.path());
+        let now = crate::cache::now_epoch_seconds();
+        vault
+            .add(
+                "alice",
+                "session=alice",
+                &scope.hash,
+                &["127.0.0.1".into()],
+                1,
+                false,
+                now,
+            )
+            .unwrap();
+        let settings = ExternalSettings {
+            auth: Some(std::sync::Arc::new(vault.load("alice").unwrap())),
+            ..Default::default()
+        };
+        let mut gate = gate_with(&settings, dir.path(), scope);
+        let base = format!("http://127.0.0.1:{port}");
+
+        // n<10 is refused at prepare time (BM-12).
+        let out = gate.process(
+            "timing_probe",
+            &format!(
+                r#"{{"target":"{base}/timing?user=x","control_value":"mallory","suspect_value":"alice","trials_per_group":5}}"#
+            ),
+            &mut ApproveOnce,
+            0,
+        );
+        assert_eq!(out.envelope.error_code, Some(ErrorCode::Validation));
+
+        // Statistical signal: 10+10 interleaved, volume disclosed
+        // in the envelope iteration accounting.
+        let out = gate.process(
+            "timing_probe",
+            &format!(
+                r#"{{"target":"{base}/timing?user=x","control_value":"mallory","suspect_value":"alice","trials_per_group":10}}"#
+            ),
+            &mut ApproveOnce,
+            0,
+        );
+        assert_eq!(
+            out.envelope.data["verdict"], "timing-signal",
+            "{}",
+            out.envelope.summary
+        );
+        assert_eq!(out.envelope.data["timing"]["label"], "signal");
+        assert_eq!(out.envelope.data["timing"]["control"]["n"], 10);
+        assert_eq!(out.envelope.data["timing"]["suspect"]["n"], 10);
+        assert_eq!(out.envelope.data["timing"]["interleaved"], true);
+        assert_eq!(out.envelope.data["iteration"]["expected"], 20);
+        assert_eq!(out.envelope.data["iteration"]["actual"], 20);
+        assert_eq!(out.envelope.data["findings"][0]["status"], "unverified");
+
+        // Layer-ordering trap: malformed 400, {} retest 401.
+        let out = gate.process(
+            "bypass_probe",
+            &format!(r#"{{"target":"{base}/bypass-trap"}}"#),
+            &mut ApproveOnce,
+            0,
+        );
+        assert_eq!(
+            out.envelope.data["verdict"], "not-a-bypass",
+            "{}",
+            out.envelope.summary
+        );
+        assert_eq!(
+            out.envelope.data["layer_ordering"]["well_formed_layer"],
+            "auth-denied"
+        );
+        assert_eq!(out.envelope.data["coverage"]["state"], "tested-clean");
+
+        // Real differential: unauth baseline 401, authenticated
+        // {} reaches content, body-diff gate passes.
+        let out = gate.process(
+            "bypass_probe",
+            &format!(r#"{{"target":"{base}/bypass-real"}}"#),
+            &mut ApproveOnce,
+            0,
+        );
+        assert_eq!(
+            out.envelope.data["verdict"], "bypass-suspected",
+            "{}",
+            out.envelope.summary
+        );
+        assert_eq!(out.envelope.data["body_diff"]["bypass_claim_allowed"], true);
+        assert_eq!(out.envelope.data["iteration"]["expected"], 3);
+        assert_eq!(out.envelope.data["findings"][0]["status"], "unverified");
     }
 
     #[test]

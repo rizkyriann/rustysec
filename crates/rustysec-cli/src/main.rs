@@ -7,6 +7,7 @@
 
 mod benchmark;
 mod config_load;
+mod discipline_cli;
 mod hunt;
 mod phase10_cli;
 mod phase11_cli;
@@ -271,7 +272,7 @@ enum Command {
     Scan {
         /// Target domain/host/URL (must be in the scope file)
         target: String,
-        /// Pin a scanner step (repeatable, executed deterministically by Rust before synthesis): subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl|ffuf_discover|whatweb_fingerprint|dalfox_xss|archive_urls|cert_mining|dns_resolve|js_analyze|param_discover|ssrf_probe|ssti_probe|sqlmap_detect|idor_probe|race_probe|cache_probe|smuggling_probe
+        /// Pin a scanner step (repeatable, executed deterministically by Rust before synthesis): subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl|ffuf_discover|whatweb_fingerprint|dalfox_xss|archive_urls|cert_mining|dns_resolve|js_analyze|param_discover|ssrf_probe|ssti_probe|sqlmap_detect|idor_probe|race_probe|cache_probe|smuggling_probe|timing_probe|bypass_probe
         #[arg(long = "tool")]
         tools: Vec<String>,
         /// Pre-approve a risk class for this run (repeatable)
@@ -406,6 +407,19 @@ enum Command {
     Findings {
         #[command(subcommand)]
         action: phase6_cli::FindingsAction,
+    },
+    /// Candidate state machine (bb-methodology Wave C, BM-14):
+    /// hypothesis -> signal -> reproduced -> chain-proven ->
+    /// 7q-passed -> report-ready, plus rejected/retracted
+    Candidate {
+        #[command(subcommand)]
+        action: discipline_cli::CandidateAction,
+    },
+    /// Discipline gates (bb-methodology Wave C, BM-10..BM-13):
+    /// marker/body-diff/timing/layer-ordering checks (offline)
+    Discipline {
+        #[command(subcommand)]
+        action: discipline_cli::DisciplineAction,
     },
     /// Explicit long-term memory: list/show/add/forget (offline)
     Memory {
@@ -826,6 +840,8 @@ fn run(cli: &Cli) -> CliResult<u8> {
         Some(Command::Skills { action }) => skills_command(cli, action),
         Some(Command::Session { action }) => phase6_cli::session_command(cli, action),
         Some(Command::Findings { action }) => phase6_cli::findings_command(cli, action),
+        Some(Command::Candidate { action }) => discipline_cli::candidate_command(cli, action),
+        Some(Command::Discipline { action }) => discipline_cli::discipline_command(cli, action),
         Some(Command::Memory { action }) => phase6_cli::memory_command(cli, action),
         Some(Command::Data { action }) => phase6_cli::data_command(cli, action),
         Some(Command::Report { args, action }) => match action {
@@ -1725,11 +1741,13 @@ pub(crate) fn guided_scan_plan_auth(
                 | "race_probe"
                 | "cache_probe"
                 | "smuggling_probe"
+                | "timing_probe"
+                | "bypass_probe"
         ) {
             return Err(CliError::new(
                 2,
                 format!(
-                    "unknown scanner tool '{tool}' (subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl|ffuf_discover|whatweb_fingerprint|dalfox_xss|archive_urls|cert_mining|dns_resolve|js_analyze|param_discover|ssrf_probe|ssti_probe|sqlmap_detect|idor_probe|race_probe|cache_probe|smuggling_probe)"
+                    "unknown scanner tool '{tool}' (subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl|ffuf_discover|whatweb_fingerprint|dalfox_xss|archive_urls|cert_mining|dns_resolve|js_analyze|param_discover|ssrf_probe|ssti_probe|sqlmap_detect|idor_probe|race_probe|cache_probe|smuggling_probe|timing_probe|bypass_probe)"
                 ),
             ));
         }
@@ -1738,7 +1756,7 @@ pub(crate) fn guided_scan_plan_auth(
                 return Err(CliError::new(
                     2,
                     format!(
-                        "unknown scanner tool '{tool}' (subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl|ffuf_discover|whatweb_fingerprint|dalfox_xss|archive_urls|cert_mining|dns_resolve|js_analyze|param_discover|ssrf_probe|ssti_probe|sqlmap_detect|idor_probe|race_probe|cache_probe|smuggling_probe)"
+                        "unknown scanner tool '{tool}' (subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl|ffuf_discover|whatweb_fingerprint|dalfox_xss|archive_urls|cert_mining|dns_resolve|js_analyze|param_discover|ssrf_probe|ssti_probe|sqlmap_detect|idor_probe|race_probe|cache_probe|smuggling_probe|timing_probe|bypass_probe)"
                     ),
                 ));
             }
@@ -1936,7 +1954,13 @@ pub(crate) fn guided_scan_plan_auth(
                     }
                     serde_json::json!({"target": target, "method": "GET", "parallel": 5})
                 }
-                "cache_probe" | "smuggling_probe" => {
+                "timing_probe" => {
+                    return Err(CliError::new(
+                        2,
+                        "timing_probe needs operator control_value/suspect_value (BM-12 statistical sampling); run it as a typed tool call, not a guided pin — values are never invented",
+                    ));
+                }
+                "cache_probe" | "smuggling_probe" | "bypass_probe" => {
                     if !target.contains("://") {
                         return Err(CliError::new(
                             2,
