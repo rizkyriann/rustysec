@@ -4807,6 +4807,39 @@ fn plain_turn(
     result
 }
 
+/// Terminal-output routing for agent events in `run_agent_task`.
+///
+/// The TUI owns the alternate screen, so when `suppress_output` is
+/// set (TUI backend) nothing may reach stdout/stderr: raw streamed
+/// deltas or JSON event lines would corrupt the rendered frame
+/// (events still reach the TUI through the UI sink). `--quiet`
+/// likewise suppresses streamed deltas and stderr notices on the
+/// CLI; the final assistant text is printed once at task end
+/// instead. `--json` remains the primary CLI output, so
+/// `--json --quiet` still emits JSON events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AgentEventOutput {
+    /// Emit JSON event lines to stdout.
+    json: bool,
+    /// Suppress stderr notices and streamed deltas
+    /// (`--quiet` or TUI output suppression).
+    quiet: bool,
+}
+
+impl AgentEventOutput {
+    fn new(json: bool, quiet: bool, suppress_output: bool) -> Self {
+        Self {
+            json: json && !suppress_output,
+            quiet: quiet || suppress_output,
+        }
+    }
+
+    /// Print streamed assistant deltas directly to stdout.
+    fn print_assistant_delta(self) -> bool {
+        !self.json && !self.quiet
+    }
+}
+
 /// Run one bounded agent task; returns the process exit code for the task.
 fn run_agent_task(
     cli: &Cli,
@@ -4903,7 +4936,7 @@ fn run_agent_task(
         .session_totals(&ctx.session_id)
         .map(|t| t.input_tokens + t.output_tokens)
         .unwrap_or(0);
-    if cli.json {
+    if cli.json && !ctx.suppress_output() {
         println!(
             "{}",
             serde_json::json!({
@@ -4920,8 +4953,9 @@ fn run_agent_task(
         );
         let _ = std::io::stdout().flush();
     }
-    let json = cli.json;
-    let quiet = cli.quiet || ctx.suppress_output();
+    let output = AgentEventOutput::new(cli.json, cli.quiet, ctx.suppress_output());
+    let json = output.json;
+    let quiet = output.quiet;
     let ui_sink = ctx.ui.as_ref().map(|ui| ui.on_event.clone());
     let streamed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let streamed_cb = streamed.clone();
@@ -5015,8 +5049,13 @@ fn run_agent_task(
                 }
             }
             AgentEvent::AssistantDelta(text) => {
-                streamed_cb.store(true, std::sync::atomic::Ordering::Relaxed);
-                if !json {
+                // Never write raw deltas to a terminal the TUI owns
+                // (quiet includes suppress_output); the UI sink above
+                // already received the delta. In CLI --quiet mode the
+                // final text is printed once at task end instead, so
+                // only mark streamed when actually printed.
+                if output.print_assistant_delta() {
+                    streamed_cb.store(true, std::sync::atomic::Ordering::Relaxed);
                     print!("{text}");
                     let _ = std::io::stdout().flush();
                 }
@@ -5220,7 +5259,7 @@ fn run_agent_task(
     ctx.last_tool_calls = outcome.tool_calls;
     ctx.last_blocked_calls = outcome.blocked_calls;
     ctx.last_cache_hits = outcome.cache_hits;
-    if cli.json {
+    if cli.json && !ctx.suppress_output() {
         println!(
             "{}",
             serde_json::json!({
@@ -6142,6 +6181,32 @@ fn repl(cli: &Cli, ctx: &mut ChatContext, runtime: &tokio::runtime::Runtime) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_event_output_never_writes_to_tui_terminal() {
+        // Normal CLI: deltas stream, notices show, no JSON.
+        let out = AgentEventOutput::new(false, false, false);
+        assert!(!out.json && !out.quiet && out.print_assistant_delta());
+        // CLI --quiet: no streamed deltas/notices (final text is
+        // printed once at task end), no JSON.
+        let out = AgentEventOutput::new(false, true, false);
+        assert!(!out.json && out.quiet && !out.print_assistant_delta());
+        // CLI --json (with or without --quiet): JSON events are the
+        // primary output and are preserved; deltas never print raw.
+        for quiet in [false, true] {
+            let out = AgentEventOutput::new(true, quiet, false);
+            assert!(out.json && !out.print_assistant_delta());
+        }
+        // TUI (suppress_output, --json/--quiet rejected at entry):
+        // regression — deltas must not corrupt the alternate screen;
+        // they reach the TUI via the UI sink only.
+        let out = AgentEventOutput::new(false, false, true);
+        assert!(!out.json && out.quiet && !out.print_assistant_delta());
+        // Defense in depth: even if JSON were set under suppression,
+        // no JSON event lines or deltas reach the TUI terminal.
+        let out = AgentEventOutput::new(true, false, true);
+        assert!(!out.json && out.quiet && !out.print_assistant_delta());
+    }
 
     #[test]
     fn approval_decision_parsing_defaults_to_deny() {
