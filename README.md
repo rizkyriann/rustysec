@@ -154,6 +154,21 @@ Injected policy flags always apply: rate cap 10 req/s (scope may lower),
 no redirect following, no OAST/interactsh, intrusive template classes
 excluded. Missing or too-old tools are not advertised to the model.
 
+**Output documents (optional).** Raw tool output normally lives only in
+the local evidence store; the model sees compact envelopes. If you also
+want human-readable output files as your own documents, pass
+`--save-output <dir>` (or set `tools.save_output_dir` in config) on
+`scan`, `hunt`, `audit`, or `chat`. Each external tool execution —
+including cache hits, written from stored evidence — saves
+`<dir>/<engagement-or-date>/<tool>-<target>-<timestamp>.txt|json`
+(native JSON shape preserved), mode `0600`, never overwritten, with a
+`manifest.json` index mapping each file to its evidence ID, tool,
+target, time, and cache status. Secrets are **redacted by default**;
+`--save-output-raw` is an explicit per-run opt-in to unredacted bytes
+(with a warning; never settable from config). The evidence store
+remains the system of record — findings, proof, and cache reference
+evidence IDs, and nothing reads the documents back.
+
 ### Authenticated testing (auth-session vault)
 
 Operator-supplied session material for authorized authenticated testing,

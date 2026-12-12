@@ -16,6 +16,7 @@ pub mod evidence;
 pub mod external;
 pub mod fs_tools;
 pub mod observations;
+pub mod output_export;
 pub mod policy;
 pub mod proxy;
 pub mod ratelimit;
@@ -40,6 +41,7 @@ pub use evidence::{EvidenceBlob, EvidenceProvider};
 pub use observations::{
     AssetRef, CoverageSignal, GraphSink, GraphWrite, GraphWriteReport, Observations,
 };
+pub use output_export::{OutputExportConfig, OutputExporter, is_exportable_tool};
 pub use policy::{
     ApprovalDecision, ApprovalHandler, ApprovalRequest, AuditRecord, AuditSink, EvidenceSink,
     GateConfig, GateOutcome, MemoryAuditSink, PolicyGate, SessionApproval,

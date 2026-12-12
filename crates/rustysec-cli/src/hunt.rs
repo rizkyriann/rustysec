@@ -12,7 +12,9 @@
 
 use crate::phase6_cli::{Touched, make_finding_sink, storage_err};
 use crate::phase11_cli::StoreGraphSink;
-use crate::{Cli, CliApproval, CliError, CliResult, StoreAuditSink, StoreEvidenceSink};
+use crate::{
+    Cli, CliApproval, CliError, CliResult, StoreAuditSink, StoreEvidenceSink, output_exporter_for,
+};
 use clap::{Args, Subcommand};
 use rustysec_core::{Autonomy, Mode, RiskClass};
 use rustysec_providers::{
@@ -25,6 +27,7 @@ use rustysec_storage::{
 use rustysec_tools::PolicyGate;
 use rustysec_tools::envelope::Status as EnvelopeStatus;
 use rustysec_tools::external::ExternalSettings;
+use rustysec_tools::output_export::OutputExporter;
 use rustysec_tools::policy::{ApprovalDecision, ApprovalHandler, ApprovalRequest, GateConfig};
 use rustysec_tools::registry::phase5_registry;
 use rustysec_tools::scope::NetworkScope;
@@ -1658,6 +1661,8 @@ pub struct WorkerContext {
     pub deadline: Instant,
     pub project_id: Option<String>,
     pub touched: Arc<Mutex<Touched>>,
+    /// Operator output documents, shared across workers.
+    pub output_exporter: Option<Arc<OutputExporter>>,
 }
 
 fn finish(
@@ -1862,6 +1867,9 @@ pub fn execute_intent(ctx: &WorkerContext, worker: &str, intent: &IntentRow) {
         store: ctx.store.clone(),
         engagement_id: ctx.engagement_id.clone(),
     }));
+    if let Some(exporter) = &ctx.output_exporter {
+        gate.set_output_exporter(exporter.clone());
+    }
     let mut handler = QueuedApprovalHandler {
         queue: ctx.approvals.clone(),
     };
@@ -2684,6 +2692,7 @@ pub fn hunt_command(cli: &Cli, args: &HuntArgs) -> CliResult<u8> {
         deadline,
         project_id,
         touched: touched.clone(),
+        output_exporter: output_exporter_for(cli, cfg, Some(engagement.name.clone()))?,
     });
 
     let prior_provider_tokens = store

@@ -38,6 +38,7 @@ use rustysec_token::{
 use rustysec_tools::cache::{CacheSettings, CacheStoreEntry, CachedEnvelope, ToolCache};
 use rustysec_tools::evidence::{EvidenceBlob, EvidenceProvider};
 use rustysec_tools::external::ExternalSettings;
+use rustysec_tools::output_export::{OutputExportConfig, OutputExporter};
 use rustysec_tools::policy::{
     ApprovalDecision, ApprovalHandler, ApprovalRecord, ApprovalRequest, AuditRecord, AuditSink,
     EvidenceSink, ExecutionRecord, GateConfig,
@@ -147,6 +148,17 @@ pub(crate) struct Cli {
     /// Bypass the tool-output cache (read and write) for this run
     #[arg(long = "no-cache", global = true)]
     no_cache: bool,
+    /// Save a copy of each external tool output as a user document
+    /// under this directory (redacted by default; evidence store
+    /// remains the system of record). Overrides
+    /// tools.save_output_dir config. Applies to scan/hunt/audit/chat.
+    #[arg(long = "save-output", global = true)]
+    pub(crate) save_output: Option<PathBuf>,
+    /// With --save-output (or tools.save_output_dir): write output
+    /// documents RAW and unredacted. Explicit per-run opt-in only;
+    /// files may contain secrets.
+    #[arg(long = "save-output-raw", global = true)]
+    pub(crate) save_output_raw: bool,
     #[command(subcommand)]
     command: Option<Command>,
     /// Compat dirs from `tui --skills-compat`, threaded to the backend.
@@ -172,6 +184,8 @@ impl Cli {
             no_budget: self.no_budget,
             scope: self.scope.clone(),
             no_cache: self.no_cache,
+            save_output: self.save_output.clone(),
+            save_output_raw: self.save_output_raw,
             command: None,
             skills_compat_dirs: self.skills_compat_dirs.clone(),
         }
@@ -1247,6 +1261,43 @@ fn cache_settings_for(cli: &Cli, cfg: &rustysec_core::Config, mode: Mode) -> Cac
         passive_ttl_hours: cfg.cache.passive_ttl_hours,
         active_ttl_hours: cfg.cache.active_ttl_hours,
         mode: mode.as_str().to_string(),
+    }
+}
+
+/// Resolve the operator output-document exporter: `--save-output`
+/// flag wins over `tools.save_output_dir` config; raw export is
+/// per-run flag only and requires a directory. `label` is the
+/// engagement name when bound (else the exporter uses the date).
+pub(crate) fn output_exporter_for(
+    cli: &Cli,
+    cfg: &rustysec_core::Config,
+    label: Option<String>,
+) -> CliResult<Option<Arc<OutputExporter>>> {
+    let dir = cli.save_output.clone().or_else(|| {
+        cfg.tools
+            .save_output_dir
+            .as_ref()
+            .map(|p| config_load::expand_home(p))
+    });
+    match dir {
+        Some(dir) => {
+            if cli.save_output_raw {
+                eprintln!(
+                    "rustysec: WARNING --save-output-raw: tool output documents under {} will be UNREDACTED and may contain secrets",
+                    dir.display()
+                );
+            }
+            Ok(Some(Arc::new(OutputExporter::new(OutputExportConfig {
+                dir,
+                raw: cli.save_output_raw,
+                label,
+            }))))
+        }
+        None if cli.save_output_raw => Err(CliError::new(
+            2,
+            "--save-output-raw requires --save-output <dir> or tools.save_output_dir config",
+        )),
+        None => Ok(None),
     }
 }
 
@@ -4420,6 +4471,10 @@ pub(crate) fn prepare_chat(
         None
     };
 
+    // Resolve (and validate --save-output-raw) even when tools
+    // are off, so a bad flag combination fails clearly up front.
+    let output_exporter =
+        output_exporter_for(cli, cfg, engagement.as_ref().map(|(_, name)| name.clone()))?;
     let gate = if tools_enabled {
         let mut external_settings = external_settings_from_config(cfg);
         external_settings.auth = auth_material.clone();
@@ -4456,6 +4511,9 @@ pub(crate) fn prepare_chat(
                 store: store.clone(),
                 engagement_id: engagement_id.clone(),
             }));
+        }
+        if let Some(exporter) = output_exporter {
+            gate.set_output_exporter(exporter);
         }
         Some(gate)
     } else {

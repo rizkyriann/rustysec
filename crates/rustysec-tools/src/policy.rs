@@ -208,6 +208,10 @@ pub struct PolicyGate {
     /// Phase 11 Wave A graph-write seam: bound engagement sink.
     /// `None` = no engagement; observations dropped, no writes.
     graph_sink: Option<Box<dyn crate::observations::GraphSink>>,
+    /// Operator output documents (`--save-output` /
+    /// `tools.save_output_dir`): side copy of external tool
+    /// output; evidence remains the system of record.
+    output_exporter: Option<Arc<crate::output_export::OutputExporter>>,
     /// Intent this execution serves (Wave B workers set it);
     /// recorded on the exploration row.
     intent_id: Option<String>,
@@ -286,6 +290,7 @@ impl PolicyGate {
             cache: None,
             evidence_provider: None,
             graph_sink: None,
+            output_exporter: None,
             intent_id: None,
         }
     }
@@ -315,6 +320,103 @@ impl PolicyGate {
     /// exploration and must not refresh last_seen/coverage).
     pub fn set_graph_sink(&mut self, sink: Box<dyn crate::observations::GraphSink>) {
         self.graph_sink = Some(sink);
+    }
+
+    /// Install the operator output-document exporter. Shared via
+    /// `Arc` so hunt workers append to one manifest safely.
+    pub fn set_output_exporter(&mut self, exporter: Arc<crate::output_export::OutputExporter>) {
+        self.output_exporter = Some(exporter);
+    }
+
+    /// Write the user output document for one executed/cached
+    /// external tool call. Failure is disclosed (warning returned
+    /// for the envelope + audit event), never fatal: evidence is
+    /// already stored and remains authoritative.
+    #[allow(clippy::too_many_arguments)]
+    fn export_output_document(
+        &mut self,
+        tool: &str,
+        target: Option<&str>,
+        execution_id: &str,
+        evidence_id: Option<&str>,
+        raw: &[u8],
+        cached: bool,
+        truncated: bool,
+        contains_secret_patterns: bool,
+    ) -> Option<String> {
+        let exporter = self.output_exporter.clone()?;
+        if !crate::output_export::is_exportable_tool(tool) {
+            return None;
+        }
+        match exporter.export(
+            tool,
+            target,
+            execution_id,
+            evidence_id,
+            raw,
+            cached,
+            truncated,
+            contains_secret_patterns,
+        ) {
+            Ok(path) => {
+                let _ = self.write_audit(
+                    "output-exported",
+                    serde_json::json!({
+                        "tool": tool, "target": target, "cached": cached,
+                        "redacted": !exporter.raw(),
+                        "evidence_id": evidence_id,
+                        "file": path.file_name().map(|f| f.to_string_lossy().to_string()),
+                    }),
+                );
+                None
+            }
+            Err(e) => {
+                let _ = self.write_audit(
+                    "output-export-failed",
+                    serde_json::json!({"tool": tool, "error": e}),
+                );
+                Some(crate::compact_summary(&format!(
+                    "output document could not be saved: {e} (evidence store unaffected)"
+                )))
+            }
+        }
+    }
+
+    /// Cache-hit export: bytes come back from the evidence store
+    /// through the installed provider; without evidence/provider
+    /// the skip is disclosed, never silently absent.
+    fn export_cached_document(
+        &mut self,
+        envelope: &CompactToolResult,
+        execution_id: &str,
+    ) -> Option<String> {
+        if self.output_exporter.is_none()
+            || !crate::output_export::is_exportable_tool(&envelope.tool)
+        {
+            return None;
+        }
+        let blob = envelope
+            .evidence_id
+            .as_deref()
+            .and_then(|id| self.evidence_provider.as_ref()?.fetch(id));
+        match blob {
+            Some(blob) => self.export_output_document(
+                &envelope.tool.clone(),
+                envelope.target.as_deref(),
+                execution_id,
+                envelope.evidence_id.as_deref(),
+                &blob.content,
+                true,
+                false,
+                {
+                    let text = String::from_utf8_lossy(&blob.content);
+                    rustysec_core::redact::redact(&text) != text
+                },
+            ),
+            None => Some(
+                "output document skipped for cache hit: stored evidence unavailable".to_string(),
+            ),
+        }
     }
 
     pub fn set_intent(&mut self, intent_id: Option<String>) {
@@ -493,12 +595,15 @@ impl PolicyGate {
     /// Record a dedup cache hit (agent-level): audited, not re-executed,
     /// not re-approved (plan §5.3).
     pub fn record_cached(&mut self, envelope: &CompactToolResult, args_redacted: &Value) {
+        let execution_id = rustysec_core::new_id("exec");
+        // In-run dedup hit: still a user document, from evidence.
+        let _ = self.export_cached_document(envelope, &execution_id);
         let _ = self.write_audit(
             "executed",
             serde_json::json!({"tool": envelope.tool, "cached": true, "evidence_id": envelope.evidence_id}),
         );
         let _ = self.audit.execution(&ExecutionRecord {
-            id: rustysec_core::new_id("exec"),
+            id: execution_id,
             session_id: self.config.session_id.clone(),
             task_id: self.task_id.clone(),
             tool: envelope.tool.clone(),
@@ -1079,6 +1184,11 @@ impl PolicyGate {
                         cached: true,
                         created_at: rustysec_core::now_rfc3339(),
                     });
+                    if let Some(warning) =
+                        self.export_cached_document(&envelope.clone(), &execution_id)
+                    {
+                        envelope.warnings.push(warning);
+                    }
                     return GateOutcome {
                         envelope,
                         execution_id,
@@ -1190,6 +1300,21 @@ impl PolicyGate {
                 }
             }
         };
+
+        // Operator output document: side copy of the same bytes
+        // just stored as evidence; envelope/token flow unchanged.
+        if let Some(warning) = self.export_output_document(
+            tool_name,
+            prepared.target.as_deref(),
+            &execution_id,
+            evidence_id.as_deref(),
+            &outcome.raw,
+            false,
+            outcome.raw_truncated,
+            outcome.contains_secret_patterns,
+        ) {
+            warnings.push(warning);
+        }
 
         // Phase 11 Wave A graph-write seam: deterministic, pre-LLM.
         // Failure is disclosed on the envelope + audit, never silent;
@@ -1526,6 +1651,74 @@ mod tests {
                 .unwrap()
                 .contains("observations")
         );
+    }
+
+    #[test]
+    fn output_exporter_writes_fresh_and_cached_documents() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_dir = dir.path().join("output");
+        let mut g = gate(dir.path(), Autonomy::Assisted, perms(), None, None);
+        g.set_output_exporter(std::sync::Arc::new(
+            crate::output_export::OutputExporter::new(crate::output_export::OutputExportConfig {
+                dir: out_dir.clone(),
+                raw: false,
+                label: Some("lab".into()),
+            }),
+        ));
+        // Fresh execution document.
+        let warning = g.export_output_document(
+            "subfinder_enum",
+            Some("example.com"),
+            "exec_1",
+            Some("ev_1"),
+            b"a.example.com\n",
+            false,
+            false,
+            false,
+        );
+        assert!(warning.is_none(), "{warning:?}");
+        // Cache-hit document from stored evidence.
+        struct FakeProvider;
+        impl crate::evidence::EvidenceProvider for FakeProvider {
+            fn fetch(&self, _id: &str) -> Option<crate::evidence::EvidenceBlob> {
+                Some(crate::evidence::EvidenceBlob {
+                    session_id: "sess_TEST".into(),
+                    content: b"b.example.com\n".to_vec(),
+                })
+            }
+        }
+        g.set_evidence_provider(std::sync::Arc::new(FakeProvider));
+        let mut envelope = CompactToolResult::blocked(
+            "subfinder_enum",
+            Some("example.com".into()),
+            ErrorCode::ToolFailed,
+            "placeholder",
+        );
+        envelope.status = crate::Status::Ok;
+        envelope.evidence_id = Some("ev_1".into());
+        envelope.cached = true;
+        let warning = g.export_cached_document(&envelope, "exec_2");
+        assert!(warning.is_none(), "{warning:?}");
+        // Internal tools never export.
+        assert!(
+            g.export_output_document(
+                "fs_read",
+                None,
+                "exec_3",
+                None,
+                b"secret file",
+                false,
+                false,
+                false,
+            )
+            .is_none()
+        );
+        let manifest = std::fs::read_to_string(out_dir.join("lab/manifest.json")).unwrap();
+        let entries: Vec<serde_json::Value> = serde_json::from_str(&manifest).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["cached"], false);
+        assert_eq!(entries[1]["cached"], true);
+        assert_eq!(entries[1]["evidence_id"], "ev_1");
     }
 
     #[test]

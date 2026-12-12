@@ -182,6 +182,7 @@ semgrep_registry_opt_in = false # registry packs need explicit opt-in (network +
 # nuclei_templates_dir = "~/nuclei-templates" # user-installed templates
 # nuclei_custom_templates_dir = "~/my-nuclei-templates" # intrusive profile
 # subfinder_provider_config = "~/.config/subfinder/provider-config.yaml"
+# save_output_dir = "~/rustysec-output" # optional user documents: redacted copy of each external tool output + manifest.json (--save-output overrides; raw export is --save-output-raw flag only, never config)
 external_rate_per_second = 10 # injected cap; scope file may only lower it
 disabled_tools = [] # e.g. ["nuclei_scan"]
 

@@ -289,6 +289,12 @@ pub struct Tools {
     pub external_rate_per_second: u64,
     /// Adapter tool names disabled by the operator.
     pub disabled_tools: Vec<String>,
+    /// Operator output documents: directory receiving a
+    /// redacted-by-default copy of each external tool output
+    /// (`--save-output` flag overrides). Evidence store remains
+    /// the system of record; raw export is CLI-flag-only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub save_output_dir: Option<String>,
 }
 impl Default for Tools {
     fn default() -> Self {
@@ -340,6 +346,7 @@ impl Default for Tools {
             subfinder_provider_config: None,
             external_rate_per_second: 10,
             disabled_tools: Vec::new(),
+            save_output_dir: None,
         }
     }
 }
@@ -808,6 +815,7 @@ impl Config {
                 "subfinder_provider_config",
                 &self.tools.subfinder_provider_config,
             ),
+            ("save_output_dir", &self.tools.save_output_dir),
         ] {
             if let Some(p) = path
                 && (p.trim().is_empty() || p.contains('\0'))
