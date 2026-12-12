@@ -273,6 +273,47 @@ pub struct Tools {
     pub sqlmap_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ssrf_callback_url: Option<String>,
+
+    // bb-methodology Wave E tool routing (BM-19..BM-21): adopted
+    // naabu/wafw00f, constrained interactsh/waymore/arjun/
+    // nomore403/amass/puredns/s3scanner/trufflehog. All external,
+    // user-installed; GPL/AGPL never bundled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub naabu_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wafw00f_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interactsh_path: Option<String>,
+    /// Self-hosted interactsh server base (preferred over public
+    /// OAST, which needs per-call acknowledgement).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interactsh_server: Option<String>,
+    /// Env var NAME holding the interactsh token (never the token).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interactsh_token_env: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interactsh_session_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waymore_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arjun_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nomore403_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amass_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub puredns_path: Option<String>,
+    /// Operator puredns wordlist/resolver provenance (local files).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub puredns_wordlist: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub puredns_resolvers: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub puredns_resolvers_trusted: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub s3scanner_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trufflehog_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gitleaks_config: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -338,6 +379,22 @@ impl Default for Tools {
             param_wordlist: None,
             sqlmap_path: None,
             ssrf_callback_url: None,
+            naabu_path: None,
+            wafw00f_path: None,
+            interactsh_path: None,
+            interactsh_server: None,
+            interactsh_token_env: None,
+            interactsh_session_file: None,
+            waymore_path: None,
+            arjun_path: None,
+            nomore403_path: None,
+            amass_path: None,
+            puredns_path: None,
+            puredns_wordlist: None,
+            puredns_resolvers: None,
+            puredns_resolvers_trusted: None,
+            s3scanner_path: None,
+            trufflehog_path: None,
             gitleaks_config: None,
             semgrep_rules_dir: None,
             semgrep_registry_opt_in: false,
@@ -780,6 +837,18 @@ impl Config {
                     | "smuggling_probe"
                     | "timing_probe"
                     | "bypass_probe"
+                    | "naabu_ports"
+                    | "wafw00f_fingerprint"
+                    | "reflection_triage"
+                    | "url_dedup"
+                    | "interactsh_oob"
+                    | "waymore_archive"
+                    | "arjun_params"
+                    | "nomore403_bypass"
+                    | "amass_enum"
+                    | "puredns_resolve"
+                    | "s3scanner_buckets"
+                    | "trufflehog_scan"
             ) {
                 errors.push(format!(
                     "tools.disabled_tools entry '{name}' is not a known external adapter"
@@ -806,6 +875,26 @@ impl Config {
             ("jsluice_path", &self.tools.jsluice_path),
             ("param_wordlist", &self.tools.param_wordlist),
             ("sqlmap_path", &self.tools.sqlmap_path),
+            ("naabu_path", &self.tools.naabu_path),
+            ("wafw00f_path", &self.tools.wafw00f_path),
+            ("interactsh_path", &self.tools.interactsh_path),
+            (
+                "interactsh_session_file",
+                &self.tools.interactsh_session_file,
+            ),
+            ("waymore_path", &self.tools.waymore_path),
+            ("arjun_path", &self.tools.arjun_path),
+            ("nomore403_path", &self.tools.nomore403_path),
+            ("amass_path", &self.tools.amass_path),
+            ("puredns_path", &self.tools.puredns_path),
+            ("puredns_wordlist", &self.tools.puredns_wordlist),
+            ("puredns_resolvers", &self.tools.puredns_resolvers),
+            (
+                "puredns_resolvers_trusted",
+                &self.tools.puredns_resolvers_trusted,
+            ),
+            ("s3scanner_path", &self.tools.s3scanner_path),
+            ("trufflehog_path", &self.tools.trufflehog_path),
             ("gitleaks_config", &self.tools.gitleaks_config),
             ("semgrep_rules_dir", &self.tools.semgrep_rules_dir),
             ("nuclei_templates_dir", &self.tools.nuclei_templates_dir),
@@ -851,6 +940,43 @@ impl Config {
             && let Err(e) = validate_ssrf_callback_url(callback)
         {
             errors.push(format!("tools.ssrf_callback_url {e}"));
+        }
+        if let Some(server) = &self.tools.interactsh_server
+            && (server.trim().is_empty()
+                || server.contains(char::is_whitespace)
+                || server.contains('@'))
+        {
+            errors.push(
+                "tools.interactsh_server must be a bare host or https URL without userinfo (self-hosted preferred)"
+                    .into(),
+            );
+        }
+        if let Some(env_name) = &self.tools.interactsh_token_env
+            && (env_name.is_empty()
+                || !env_name
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+        {
+            errors.push(
+                "tools.interactsh_token_env must be an environment variable NAME (uppercase/digits/underscore), never the token itself"
+                    .into(),
+            );
+        }
+        for (name, path) in [
+            ("puredns_wordlist", &self.tools.puredns_wordlist),
+            ("puredns_resolvers", &self.tools.puredns_resolvers),
+            (
+                "puredns_resolvers_trusted",
+                &self.tools.puredns_resolvers_trusted,
+            ),
+        ] {
+            if let Some(path) = path
+                && path.contains("://")
+            {
+                errors.push(format!(
+                    "tools.{name} must be a local operator-supplied file path, never a URL (no downloads)"
+                ));
+            }
         }
         for root in &self.scope.roots {
             if root.trim().is_empty() || root.contains('\0') {

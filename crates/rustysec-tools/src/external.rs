@@ -88,6 +88,21 @@ pub struct ExternalSettings {
     /// loopback listener. Public OAST is denied at config
     /// validation and re-checked at prepare time.
     pub ssrf_callback_url: Option<String>,
+    /// bb-methodology Wave E: operator interactsh server base
+    /// (self-hosted preferred, BM-20). `None` = no operator server;
+    /// public OAST then needs the explicit per-call acknowledgement.
+    pub interactsh_server: Option<String>,
+    /// Name of the env var holding the interactsh token (never the
+    /// token itself in config); passed to the child via env only.
+    pub interactsh_token_env: Option<String>,
+    /// Operator session file for interactsh resume (`-sf`): lets a
+    /// later call poll the same payload. Operator path only.
+    pub interactsh_session_file: Option<PathBuf>,
+    /// Operator puredns wordlist/resolver files (provenance pinned
+    /// in config; never model-supplied, never downloaded).
+    pub puredns_wordlist: Option<PathBuf>,
+    pub puredns_resolvers: Option<PathBuf>,
+    pub puredns_resolvers_trusted: Option<PathBuf>,
 }
 impl Default for ExternalSettings {
     fn default() -> Self {
@@ -112,6 +127,12 @@ impl Default for ExternalSettings {
             crtsh_base_url: None,
             auth_b: None,
             ssrf_callback_url: None,
+            interactsh_server: None,
+            interactsh_token_env: None,
+            interactsh_session_file: None,
+            puredns_wordlist: None,
+            puredns_resolvers: None,
+            puredns_resolvers_trusted: None,
         }
     }
 }
@@ -396,6 +417,121 @@ const DEFS: &[AdapterDef] = &[
         cache_class: "none (active payloads)",
         install_hint: "built-in authz/layer-ordering probe (malformed vs well-formed {} retest, normalized body-diff gate)",
     },
+    // bb-methodology Wave E tool routing (plan §7, BM-19..BM-21).
+    // Adopted: naabu/wafw00f. Native: reflection_triage/url_dedup.
+    // Constrained (intrusive = approve-each, never session-approved):
+    // interactsh/waymore/arjun/nomore403/amass/puredns/s3scanner/
+    // trufflehog. GPL/AGPL (arjun, puredns, trufflehog) are external
+    // subprocesses only, never bundled/linked. Rejected tools
+    // (ghauri/mantra/subzy/byp4xx/cewl/paramspider) have no adapter.
+    AdapterDef {
+        tool: "naabu_ports",
+        binary: "naabu",
+        version_args: &["-version"],
+        min_version: (2, 0, 0),
+        risk_class: RiskClass::NetworkActive,
+        cache_class: "active-network",
+        install_hint: "install naabu yourself (https://github.com/projectdiscovery/naabu) and ensure it is on PATH or set tools.naabu_path; CONNECT unprivileged only",
+    },
+    AdapterDef {
+        tool: "wafw00f_fingerprint",
+        binary: "wafw00f",
+        version_args: &["--version"],
+        min_version: (2, 0, 0),
+        risk_class: RiskClass::NetworkActive,
+        cache_class: "active-network",
+        install_hint: "install wafw00f yourself (pipx install wafw00f) and ensure it is on PATH or set tools.wafw00f_path",
+    },
+    AdapterDef {
+        tool: "reflection_triage",
+        binary: "typed probe (native)",
+        version_args: &[],
+        min_version: (0, 0, 0),
+        risk_class: RiskClass::NetworkActive,
+        cache_class: "none (active payloads)",
+        install_hint: "built-in kxss-style reflection triage; no binary required (candidate-only, shortlists before dalfox)",
+    },
+    AdapterDef {
+        tool: "url_dedup",
+        binary: "typed transform (native)",
+        version_args: &[],
+        min_version: (0, 0, 0),
+        risk_class: RiskClass::ReadOnly,
+        cache_class: "local-content",
+        install_hint: "built-in uro-style URL dedup; no binary required (dedup decisions counted, never silent)",
+    },
+    AdapterDef {
+        tool: "interactsh_oob",
+        binary: "interactsh-client",
+        version_args: &["-version"],
+        min_version: (1, 0, 0),
+        risk_class: RiskClass::Intrusive,
+        cache_class: "none (active payloads)",
+        install_hint: "install interactsh-client yourself and set tools.interactsh_server to your self-hosted server (preferred); public OAST needs explicit per-call acknowledgement",
+    },
+    AdapterDef {
+        tool: "waymore_archive",
+        binary: "waymore",
+        version_args: &["--version"],
+        min_version: (4, 0, 0),
+        risk_class: RiskClass::Intrusive,
+        cache_class: "none (constrained)",
+        install_hint: "install waymore yourself (pipx install waymore) and ensure it is on PATH or set tools.waymore_path; deep archive, approve-each",
+    },
+    AdapterDef {
+        tool: "arjun_params",
+        binary: "arjun",
+        version_args: &["-h"],
+        min_version: (0, 0, 0),
+        risk_class: RiskClass::Intrusive,
+        cache_class: "none (active payloads)",
+        install_hint: "install arjun yourself (pipx install arjun; AGPL external subprocess only, never bundled) and ensure it is on PATH or set tools.arjun_path",
+    },
+    AdapterDef {
+        tool: "nomore403_bypass",
+        binary: "nomore403",
+        version_args: &["--version"],
+        min_version: (0, 0, 0),
+        risk_class: RiskClass::Intrusive,
+        cache_class: "none (active payloads)",
+        install_hint: "install nomore403 yourself (https://github.com/devploit/nomore403) and ensure it is on PATH or set tools.nomore403_path",
+    },
+    AdapterDef {
+        tool: "amass_enum",
+        binary: "amass",
+        version_args: &["-version"],
+        min_version: (4, 0, 0),
+        risk_class: RiskClass::Intrusive,
+        cache_class: "none (constrained)",
+        install_hint: "install amass yourself (https://github.com/owasp-amass/amass) and ensure it is on PATH or set tools.amass_path; passive-only, approve-each",
+    },
+    AdapterDef {
+        tool: "puredns_resolve",
+        binary: "puredns",
+        version_args: &["--version"],
+        min_version: (2, 0, 0),
+        risk_class: RiskClass::Intrusive,
+        cache_class: "none (constrained)",
+        install_hint: "install puredns + massdns yourself (GPL-3.0 external subprocess only, never bundled); set tools.puredns_wordlist and tools.puredns_resolvers (operator provenance)",
+    },
+    AdapterDef {
+        tool: "s3scanner_buckets",
+        binary: "s3scanner",
+        version_args: &["-version"],
+        min_version: (0, 0, 0),
+        risk_class: RiskClass::Intrusive,
+        cache_class: "none (constrained)",
+        install_hint: "install s3scanner yourself (https://github.com/sa7mon/S3Scanner) and ensure it is on PATH or set tools.s3scanner_path; discovered bucket names only",
+    },
+    AdapterDef {
+        tool: "trufflehog_scan",
+        binary: "trufflehog",
+        version_args: &["--version"],
+        min_version: (3, 0, 0),
+        risk_class: RiskClass::Intrusive,
+        cache_class: "none (constrained)",
+        install_hint: "install trufflehog v3 yourself (AGPL external subprocess only, never bundled; gitleaks remains default) and ensure it is on PATH or set tools.trufflehog_path",
+    },
 ];
 
 /// Wave D adapters implemented in Rust (typed probes / native
@@ -413,6 +549,8 @@ pub const BUILTIN_ADAPTERS: &[&str] = &[
     "smuggling_probe",
     "timing_probe",
     "bypass_probe",
+    "reflection_triage",
+    "url_dedup",
 ];
 
 pub fn adapter_defs() -> Vec<(&'static str, &'static str)> {
@@ -542,6 +680,15 @@ pub fn detect(settings: &ExternalSettings, tool: &str) -> Availability {
                         def.min_version.0, def.min_version.1, def.min_version.2
                     ),
                 },
+                // arjun has no --version upstream (argparse -h only,
+                // banner carries the version on real runs): a clean
+                // -h probe is available with unknown version.
+                None if def.tool == "arjun_params" && out.exit_status == Some(0) => {
+                    Availability::Available {
+                        version: "unknown".into(),
+                        path,
+                    }
+                }
                 None => Availability::ProbeFailed("unrecognized version output".into()),
             }
         }
@@ -2609,6 +2756,7 @@ pub fn register_adapters(registry: &mut crate::Registry, settings: &ExternalSett
     crate::wave_c::register_wave_c(registry, settings);
     crate::deep_recon::register_deep_recon(registry, settings);
     crate::active_validation::register_active_validation(registry, settings);
+    crate::methodology_tools::register_methodology_tools(registry, settings);
 }
 
 #[cfg(test)]

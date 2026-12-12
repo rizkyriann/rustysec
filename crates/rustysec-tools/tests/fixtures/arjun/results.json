@@ -1,0 +1,1 @@
+{"https://www.example.com/search": {"method": "GET", "params": ["debug", "admin"], "headers": {"Cookie": "synthetic-session-value-0001"}}, "https://evil.other.com/x": {"method": "GET", "params": ["pwn"], "headers": {}}}

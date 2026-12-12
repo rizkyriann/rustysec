@@ -1,0 +1,2 @@
+{"technique":"header-confusion","status":200,"score":100,"item":"X-Original-URL: /admin","curl":"curl -H 'Cookie: synthetic-session-value-0001' https://www.example.com/admin"}
+{"technique":"endpaths","status":403,"score":18,"item":"/admin/"}

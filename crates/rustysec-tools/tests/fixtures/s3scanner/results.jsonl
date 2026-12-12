@@ -1,0 +1,3 @@
+{"level":"info","msg":"scanning"}
+{"bucket":{"name":"example-uploads","exists":1,"region":"us-east-1","permissions":["Read"],"objects":["secret.txt"]}}
+{"bucket":{"name":"not-requested-bucket","exists":1,"region":"us-east-1","permissions":["Write"]}}

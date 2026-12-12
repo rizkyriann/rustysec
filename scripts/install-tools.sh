@@ -24,13 +24,15 @@ TRIVY_VERSION="0.77.0"
 GAU_VERSION="2.2.4"
 DNSX_VERSION="1.3.1"
 SQLMAP_VERSION="1.10.12"
+NAABU_VERSION="2.8.0"
+WAFW00F_VERSION="2.4.2"
 
 usage() {
   cat <<'EOF'
 Usage: rustysec-install-tools.sh [--core|--deep|--all] [--dry-run]
 
   --core     subfinder, httpx, nuclei (+templates), katana, nmap,
-             gitleaks, semgrep
+             gitleaks, semgrep, naabu, wafw00f
   --deep     ffuf, whatweb, trivy, dalfox, gau, dnsx, sqlmap
   --all      core + deep (default)
   --dry-run  print what would happen, change nothing
@@ -204,6 +206,8 @@ install_core() {
   install_pd httpx httpx "$HTTPX_VERSION"
   install_pd nuclei nuclei "$NUCLEI_VERSION"
   install_pd katana katana "$KATANA_VERSION" "katana-${KATANA_VERSION}-checksums.txt"
+  # naabu publishes naabu-checksums.txt (no version in the name).
+  install_pd naabu naabu "$NAABU_VERSION" "naabu-checksums.txt"
 
   local gl="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
   install_archive gitleaks "$GITLEAKS_VERSION" \
@@ -212,6 +216,7 @@ install_core() {
     gitleaks
 
   install_pipx semgrep "$SEMGREP_VERSION"
+  install_pipx wafw00f "$WAFW00F_VERSION"
 
   # nuclei templates: per-user, never sudo.
   if [[ "$DRY_RUN" == 1 ]]; then
@@ -288,6 +293,8 @@ if [[ "$MODE" != "deep" ]]; then
   probe nmap nmap --version
   probe gitleaks gitleaks version
   probe semgrep semgrep --version
+  probe naabu naabu -version
+  probe wafw00f wafw00f --version
 fi
 if [[ "$MODE" != "core" ]]; then
   probe ffuf ffuf -V

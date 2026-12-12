@@ -1,0 +1,5 @@
+{"ip":"93.184.216.34","host":"www.example.com","timestamp":"2026-12-12T00:00:00Z","port":443,"protocol":"tcp","tls":true}
+{"ip":"93.184.216.34","host":"www.example.com","port":8443,"protocol":"tcp","tls":false,"cdn":true}
+{"ip":"10.0.0.5","host":"admin.example.com","port":22,"protocol":"tcp"}
+{"ip":"203.0.113.9","host":"evil.other.com","port":80,"protocol":"tcp"}
+not-json

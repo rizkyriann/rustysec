@@ -1,0 +1,2 @@
+{"protocol":"dns","unique-id":"abc123","remote-address":"203.0.113.7","timestamp":"2026-12-12T00:00:00Z","raw-request":"GET /secret HTTP/1.1"}
+{"protocol":"http","unique-id":"abc123","remote-address":"203.0.113.7","timestamp":"2026-12-12T00:00:05Z"}

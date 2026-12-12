@@ -1,11 +1,11 @@
-# bb-methodology alignment — Waves A+B+C+D (mode/program/session; 5-phase planner, timers, interest pause; discipline gates; triage/evidence/platform reporting)
+# bb-methodology alignment — Waves A+B+C+D+E (mode/program/session; 5-phase planner, timers, interest pause; discipline gates; triage/evidence/platform reporting; tool routing)
 
-Plan: `docs/bb-methodology-alignment-plan.md` §3–§6 (BM-1…BM-18, approved).
+Plan: `docs/bb-methodology-alignment-plan.md` §3–§7 (BM-1…BM-21, approved).
 Methodology source is the operator's own `bb-methodology` skill; skill
 files are read-only inputs and are never modified. Safety precedence
 (plan §2): written program scope/RoE first, then RustySec invariants;
 minimum sufficient non-destructive proof overrides maximum-impact
-escalation. Waves E–F are not built yet.
+escalation. Wave F is not built yet.
 
 ## Engagement type gate (BM-1/BM-2)
 
@@ -432,6 +432,105 @@ rustysec triage records --candidate <id>
   them as live findings.
 
 
+## Tool routing (Wave E, BM-19…BM-21)
+
+37 adapters total (25 pre-Wave-E + 12). All external tools are
+user-installed, detected/version-probed, never bundled — GPL/AGPL
+tools are external subprocesses only. Missing binary =
+registered-but-unavailable (not advertised, typed `tool-missing`).
+Constrained tools are Intrusive class, so every run is
+approve-each (never session/pre-approved) and uncached.
+
+### Adopt (normal routing)
+- `naabu_ports` (naabu, MIT): breadth stage subfinder → dnsx →
+  naabu → httpx → nmap. CONNECT unprivileged only (SYN/root has
+  no argv path), top-100 (default) / top-1000 or ≤100 pinned
+  ports, `-exclude-cdn` always, rate ≤10 pps class ceiling
+  (scope/config may lower), ≤32 hosts, scope-generated targets,
+  exclusions removed at target generation and post-filtered
+  per host:port (naabu aborts on unresolvable `-exclude-hosts`
+  entries, live-verified), handoff targets for httpx. Planner proposes a
+  `ports` intent for hosts/subdomains when naabu is available.
+  Host discovery is skipped (`-Pn`): CONNECT probes are the
+  check and ICMP/ARP discovery hangs unprivileged in restricted
+  netns (live-verified naabu 2.8.0 on localhost).
+- `wafw00f_fingerprint` (wafw00f, BSD-3): once per host after
+  httpx/whatweb; result is routing context (rate, payload
+  profile, 403 interpretation per BM-11), never a finding.
+  Redirects not followed; auth via 0600 header file.
+
+### Native (no new dependency)
+- `reflection_triage`: kxss-style marker probe per pinned
+  parameter (≤10, 1 baseline + 1 probe each, paced), reports
+  unescaped vs entity-encoded XSS-significant characters and
+  reflection context; candidate-only shortlist for `dalfox_xss`.
+- `url_dedup`: uro-style structural dedup (numeric/UUID/long-hex
+  path segments folded, query names kept, values stripped,
+  static assets optionally dropped); every removal counted by
+  reason — dedup decisions are never silent. Shared as the
+  mandatory pipeline inside `waymore_archive`.
+
+### Constrained (deep / approve-each / evidence-triggered)
+- `interactsh_oob`: blind-proof listener, unique payload per
+  asset/class with OOB sub-tag (BM-10), bounded wait 5–300 s.
+  Self-hosted `tools.interactsh_server` preferred; public OAST
+  only with `use_public_oast` + `acknowledge_public_oast`
+  (warning in the approval prompt). Token via env-var name
+  (`tools.interactsh_token_env`), never in config; optional
+  `tools.interactsh_session_file` resume.
+- `waymore_archive`: deep archive, keyless source allowlist
+  (wayback/commoncrawl default; otx/urlscan opt-in;
+  virustotal/intelx/ghostarchive excluded), URLs only (archived
+  responses never downloaded), hard `max_urls`/`max_requests`
+  caps, mandatory dedup/scope pipeline with counts.
+- `arjun_params` (AGPL, external only): hidden-parameter
+  discovery on interest-scored endpoints, GET default,
+  POST/JSON/XML disclosed state-changing, built-in wordlist
+  profiles (small default), threads=1, rate capped, redirects
+  off, auth headers via argv (disclosed, scrubbed).
+- `nomore403_bypass`: 401/403 parser-differential matrix on one
+  discovered endpoint (baseline status checked and disclosed),
+  GET-first technique allowlist (verbs need
+  `acknowledge_non_get`; `raw-desync`/`raw-*` denied),
+  `--strict-calibrate`, host-delay pacing, candidates require
+  replay + normalized body-diff proof (BM-11); no
+  default-credential testing.
+- `amass_enum`: passive-only (`enum -passive`, empty controlled
+  config), root pinned to scope, candidates scope post-filtered
+  and never auto-promoted into the graph.
+- `puredns_resolve` (GPL-3.0, external only): bruteforce with
+  operator wordlist/resolvers from config (provenance pinned,
+  ≤100k words), recorded justification (why dnsx wildcard
+  filtering was insufficient), rate caps, wildcard roots
+  disclosed. Requires massdns (puredns dependency).
+- `s3scanner_buckets`: only bucket names discovered from an
+  in-scope asset (`discovered_from` required and scope-checked),
+  ≤50 names, permission metadata only — enumeration/download
+  and wordlist guessing have no argv path.
+- `trufflehog_scan` (AGPL, external only): filesystem/git
+  artifacts confined to filesystem roots, `--no-verification`
+  default; verification is a separate approve-each action
+  requiring `acknowledge_verification` with an explicit warning
+  (credentials sent to third-party APIs). Secret values dropped
+  pre-persist; gitleaks remains the default.
+
+### Reject (BM-21)
+No adapters for ghauri (duplicates sqlmap), mantra (duplicates
+js_analyze+gitleaks), subzy (duplicates takeover+nuclei),
+byp4xx (unverified licence; prefer nomore403), cewl
+(password-attack routing out of scope), paramspider (subset of
+archive routing). Enforced by test: none is registered.
+
+Config: `tools.<tool>_path` overrides for every Wave E binary,
+plus `tools.interactsh_server`, `tools.interactsh_token_env`,
+`tools.interactsh_session_file`, `tools.puredns_wordlist`,
+`tools.puredns_resolvers`, `tools.puredns_resolvers_trusted`.
+Guided `scan --tool` pins exist for adopted/constrained
+target-shaped tools; corpus/typed-input tools refuse the pin
+rather than inventing inputs. Hunt intent kinds `ports`/`waf`/
+`reflect` map to naabu/wafw00f/reflection; constrained tools are
+never planner-routed.
+
 ## TUI
 
 The Engage screen header shows `engagement_type`, the latest
@@ -449,8 +548,15 @@ definition. Browsing stays zero-token.
 - Hygiene detection is a deterministic title/rule/class classifier,
   not impact analysis; a hygiene-looking observation with demonstrated
   impact should be recorded as a new impact finding.
-- Waves E–F (tool routing, pushback/deep coverage) are not
-  implemented yet.
+- Wave F (pushback/deep coverage) is not implemented yet.
+- Wave E limits: constrained adapters whose binaries are not
+  installed are registered-but-unavailable (fixture-tested parsers
+  only); interactsh payloads are not reusable after the bounded
+  listen window unless `tools.interactsh_session_file` enables
+  resume; arjun has no upstream `--version` (probe is `-h`,
+  version reported unknown); puredns bruteforce only (no resolve
+  mode) and needs massdns; nomore403 JSONL schema is young, so
+  parsing is defensive/alias-based.
 - Wave D limits: gate answers are operator-supplied structured
   fields — Rust enforces order, completeness, consistency, and
   blocking, but cannot verify that a claimed search or

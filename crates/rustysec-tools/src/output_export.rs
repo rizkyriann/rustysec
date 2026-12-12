@@ -50,6 +50,18 @@ pub fn is_exportable_tool(tool: &str) -> bool {
             | "smuggling_probe"
             | "timing_probe"
             | "bypass_probe"
+            | "naabu_ports"
+            | "wafw00f_fingerprint"
+            | "reflection_triage"
+            | "url_dedup"
+            | "interactsh_oob"
+            | "waymore_archive"
+            | "arjun_params"
+            | "nomore403_bypass"
+            | "amass_enum"
+            | "puredns_resolve"
+            | "s3scanner_buckets"
+            | "trufflehog_scan"
     )
 }
 

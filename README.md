@@ -150,9 +150,26 @@ never auto-installed or downloaded:
 | sqlmap (`sqlmap_detect`) | intrusive | detection-only flag allowlist (level/risk 1, technique BE, 1 thread, paced, redirects ignored); no enumeration/dump/OS/file flags ever constructed; GPL-2.0 subprocess only, never bundled; **no cache** |
 | `ssrf_probe` / `ssti_probe` / `idor_probe` / `race_probe` / `cache_probe` / `smuggling_probe` (native) | intrusive | Wave E typed active-validation probes: operator-callback SSRF (public OAST denied), SSTI arithmetic canary, IDOR two-account read-only, race/cache/smuggling safe differentials; detection only, **no cache**, findings `unverified` until proof-bound |
 
+| naabu (`naabu_ports`) | network-active | CONNECT unprivileged breadth scan, top-100/1000 or pinned ports, CDN-excluded, rate-capped; SYN/root has no argv path; handoff to httpx/nmap |
+| wafw00f (`wafw00f_fingerprint`) | network-active | WAF fingerprint as routing context (rate/payload/403 interpretation), never a finding; redirects not followed |
+| `reflection_triage` / `url_dedup` (native) | network-active / read-only | kxss-style unescaped-reflection shortlist before dalfox (candidate-only); uro-style structural URL dedup with counted decisions |
+| interactsh (`interactsh_oob`) | intrusive | constrained blind-proof listener; self-hosted server preferred, public OAST only with explicit acknowledgement; bounded wait, sub-tagged payload per asset/class |
+| waymore (`waymore_archive`) | intrusive | constrained deep archive; keyless source allowlist, hard caps, mandatory dedup/scope pipeline; responses never downloaded |
+| arjun (`arjun_params`) | intrusive | constrained hidden-parameter discovery (AGPL external only); GET default, POST/JSON/XML disclosed, rate-capped |
+| nomore403 (`nomore403_bypass`) | intrusive | constrained 401/403 parser-differential matrix, GET-first, raw-desync denied; replay + body-diff proof required |
+| amass (`amass_enum`) | intrusive | constrained passive-only enumeration, root pinned to scope; candidates never auto-promoted |
+| puredns (`puredns_resolve`) | intrusive | constrained wildcard-filtered bruteforce (GPL-3.0 external only); operator wordlist/resolvers + recorded justification required |
+| s3scanner (`s3scanner_buckets`) | intrusive | constrained permission metadata for bucket names discovered from in-scope assets only; no enumeration/download/guessing |
+| trufflehog (`trufflehog_scan`) | intrusive | constrained secret scan (AGPL external only), `--no-verification` default; verification is a separate acknowledged approve-each action; gitleaks remains default |
+
+37 adapters total. Rejected by methodology (no adapter): ghauri,
+mantra, subzy, byp4xx, cewl, paramspider.
+
 Injected policy flags always apply: rate cap 10 req/s (scope may lower),
-no redirect following, no OAST/interactsh, intrusive template classes
-excluded. Missing or too-old tools are not advertised to the model.
+no redirect following, intrusive template classes excluded, and OAST
+only through the constrained `interactsh_oob` adapter (self-hosted
+preferred; public OAST needs explicit acknowledgement). Missing or
+too-old tools are not advertised to the model.
 
 **Output documents (optional).** Raw tool output normally lives only in
 the local evidence store; the model sees compact envelopes. If you also
@@ -404,7 +421,11 @@ has a 300 ms arming delay, and Enter/Space/paste/mouse can never approve.
 - Optional, only for the adapters you use: gitleaks, semgrep (plus local
   rules), subfinder, httpx, nuclei (plus templates), nmap, katana, ffuf
   (plus your wordlist), whatweb, trivy (plus its offline DB), dalfox v3,
-  gau, dnsx, sqlmap — installed and provisioned by you.
+  gau, dnsx, sqlmap, naabu, wafw00f — installed and provisioned by you.
+  Constrained Wave E tools (interactsh-client, waymore, arjun,
+  nomore403, amass, puredns+massdns, s3scanner, trufflehog) are
+  likewise operator-installed; GPL/AGPL ones are external
+  subprocesses only, never bundled.
 
 ## Install
 

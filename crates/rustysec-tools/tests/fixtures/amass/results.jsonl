@@ -1,0 +1,3 @@
+{"name":"api.example.com","domain":"example.com","sources":["crtsh","wayback"]}
+{"name":"admin.example.com","domain":"example.com","sources":["crtsh"]}
+{"name":"evil.other.com","domain":"other.com","sources":["crtsh"]}

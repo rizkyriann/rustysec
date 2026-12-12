@@ -143,7 +143,10 @@ pub fn cache_kind_for(tool: &str) -> Option<CacheKind> {
         | "cert_mining"
         | "dns_resolve"
         | "js_analyze"
-        | "param_discover" => Some(CacheKind::ToolOutput),
+        | "param_discover"
+        | "naabu_ports"
+        | "wafw00f_fingerprint"
+        | "url_dedup" => Some(CacheKind::ToolOutput),
         _ => None,
     }
 }

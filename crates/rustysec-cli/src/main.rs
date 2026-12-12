@@ -103,7 +103,7 @@ skills (no catalog is shipped), enforced token budgets with soft warnings and ha
 budgeted context assembly with deterministic compression, a persistent tool-output cache \
 with age disclosure, evidence-slice retrieval, approval prompts, scope enforcement, a basic \
 guided audit command, configuration management, and token/cost usage reporting by phase/task \
-with cache and estimator statistics. Phase 6 adds session list/show/resume/delete/export/import, a durable findings store, explicit long-term memory, and data status/check/prune/backup/restore/audit-verify (offline). Phase 5 adds external adapters (gitleaks, semgrep, subfinder, httpx, nuclei; user-installed only), a guided scan command, and tools list|doctor. Phase 10 Wave A adds nmap/katana adapters and an auth-session vault (auth add|list|show|forget; scan/chat --auth <profile>, header values never model-visible). Wave B adds ffuf/whatweb/trivy adapters (operator wordlist + volume estimate, aggression-gated fingerprinting, offline-DB local SCA/misconfig). Wave C adds the dalfox_xss adapter (dalfox v3, reflected-only default, intrusive approve-each, no cache) and the findings validation engine (findings validate: safe deterministic re-probes, promotion only with probe evidence, zero LLM calls). Wave D adds the knowledge layer: skill reference indexing/slicing (skills show/explain, --reference <skill>:<file>#<section>), deterministic CWE/CVE mapping, engagement prioritization (findings prioritize), and coverage-gap disclosure (findings coverage, scan/report), plus recon-full/web-authenticated/validate-findings workflows. Phase 11 adds the engagement graph/coverage/intents, planner-worker hunt loop, Wave C recording proxy (loopback, scope-bound, operator CA never auto-installed) with proof binding (validated requires proof) and the replay-diff retester, and Wave D deep recon (archive_urls/gau, cert_mining/crt.sh native, dns_resolve/dnsx + takeover candidates, js_analyze + optional offline jsluice, param_discover typed probe, ffuf vhost mode), and Wave E active validation (ssrf_probe operator callback, ssti_probe canary, sqlmap_detect + nuclei sqli/ssti tags, idor_probe two-account, race/cache/smuggling safe probes; all intrusive approve-each, detection-only), and Wave F synthesis (deterministic chaining with proof-per-link, transparent intent prioritization, graph chains|prioritize, report --engagement coverage/proof/chain sections, TUI Engage screen + proof viewer; zero LLM tokens).\n\n\
+with cache and estimator statistics. Phase 6 adds session list/show/resume/delete/export/import, a durable findings store, explicit long-term memory, and data status/check/prune/backup/restore/audit-verify (offline). Phase 5 adds external adapters (gitleaks, semgrep, subfinder, httpx, nuclei; user-installed only), a guided scan command, and tools list|doctor. Phase 10 Wave A adds nmap/katana adapters and an auth-session vault (auth add|list|show|forget; scan/chat --auth <profile>, header values never model-visible). Wave B adds ffuf/whatweb/trivy adapters (operator wordlist + volume estimate, aggression-gated fingerprinting, offline-DB local SCA/misconfig). Wave C adds the dalfox_xss adapter (dalfox v3, reflected-only default, intrusive approve-each, no cache) and the findings validation engine (findings validate: safe deterministic re-probes, promotion only with probe evidence, zero LLM calls). Wave D adds the knowledge layer: skill reference indexing/slicing (skills show/explain, --reference <skill>:<file>#<section>), deterministic CWE/CVE mapping, engagement prioritization (findings prioritize), and coverage-gap disclosure (findings coverage, scan/report), plus recon-full/web-authenticated/validate-findings workflows. Phase 11 adds the engagement graph/coverage/intents, planner-worker hunt loop, Wave C recording proxy (loopback, scope-bound, operator CA never auto-installed) with proof binding (validated requires proof) and the replay-diff retester, and Wave D deep recon (archive_urls/gau, cert_mining/crt.sh native, dns_resolve/dnsx + takeover candidates, js_analyze + optional offline jsluice, param_discover typed probe, ffuf vhost mode), and Wave E active validation (ssrf_probe operator callback, ssti_probe canary, sqlmap_detect + nuclei sqli/ssti tags, idor_probe two-account, race/cache/smuggling safe probes; all intrusive approve-each, detection-only), and Wave F synthesis (deterministic chaining with proof-per-link, transparent intent prioritization, graph chains|prioritize, report --engagement coverage/proof/chain sections, TUI Engage screen + proof viewer; zero LLM tokens). bb-methodology Wave E adds tool routing (37 adapters): naabu CONNECT breadth + wafw00f context adopted, native reflection triage + URL dedup, and constrained approve-each interactsh (self-hosted preferred)/waymore/arjun/nomore403/amass/puredns/s3scanner/trufflehog adapters; ghauri/mantra/subzy/byp4xx/cewl/paramspider rejected with no adapter.\n\n\
 Exit codes: 0 success · 1 general error · 2 usage/config/not-found error · \
 3 policy/scope block · 4 budget/context hard stop · 5 provider error · \
 6 tool/no-progress/limit · 130 user interrupt · 141 broken pipe (SIGPIPE).\n\n\
@@ -273,7 +273,7 @@ enum Command {
     Scan {
         /// Target domain/host/URL (must be in the scope file)
         target: String,
-        /// Pin a scanner step (repeatable, executed deterministically by Rust before synthesis): subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl|ffuf_discover|whatweb_fingerprint|dalfox_xss|archive_urls|cert_mining|dns_resolve|js_analyze|param_discover|ssrf_probe|ssti_probe|sqlmap_detect|idor_probe|race_probe|cache_probe|smuggling_probe|timing_probe|bypass_probe
+        /// Pin a scanner step (repeatable, executed deterministically by Rust before synthesis): subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl|ffuf_discover|whatweb_fingerprint|dalfox_xss|archive_urls|cert_mining|dns_resolve|js_analyze|param_discover|ssrf_probe|ssti_probe|sqlmap_detect|idor_probe|race_probe|cache_probe|smuggling_probe|timing_probe|bypass_probe|naabu_ports|wafw00f_fingerprint|reflection_triage|url_dedup|interactsh_oob|waymore_archive|arjun_params|nomore403_bypass|amass_enum|puredns_resolve|s3scanner_buckets|trufflehog_scan
         #[arg(long = "tool")]
         tools: Vec<String>,
         /// Pre-approve a risk class for this run (repeatable)
@@ -1411,6 +1411,16 @@ pub(crate) fn external_settings_from_config(cfg: &rustysec_core::Config) -> Exte
         ("archive_urls", &cfg.tools.gau_path),
         ("dns_resolve", &cfg.tools.dnsx_path),
         ("sqlmap_detect", &cfg.tools.sqlmap_path),
+        ("naabu_ports", &cfg.tools.naabu_path),
+        ("wafw00f_fingerprint", &cfg.tools.wafw00f_path),
+        ("interactsh_oob", &cfg.tools.interactsh_path),
+        ("waymore_archive", &cfg.tools.waymore_path),
+        ("arjun_params", &cfg.tools.arjun_path),
+        ("nomore403_bypass", &cfg.tools.nomore403_path),
+        ("amass_enum", &cfg.tools.amass_path),
+        ("puredns_resolve", &cfg.tools.puredns_path),
+        ("s3scanner_buckets", &cfg.tools.s3scanner_path),
+        ("trufflehog_scan", &cfg.tools.trufflehog_path),
     ] {
         if let Some(path) = path {
             settings
@@ -1470,6 +1480,28 @@ pub(crate) fn external_settings_from_config(cfg: &rustysec_core::Config) -> Exte
         .as_ref()
         .map(|p| config_load::expand_home(p));
     settings.ssrf_callback_url = cfg.tools.ssrf_callback_url.clone();
+    settings.interactsh_server = cfg.tools.interactsh_server.clone();
+    settings.interactsh_token_env = cfg.tools.interactsh_token_env.clone();
+    settings.interactsh_session_file = cfg
+        .tools
+        .interactsh_session_file
+        .as_ref()
+        .map(|p| config_load::expand_home(p));
+    settings.puredns_wordlist = cfg
+        .tools
+        .puredns_wordlist
+        .as_ref()
+        .map(|p| config_load::expand_home(p));
+    settings.puredns_resolvers = cfg
+        .tools
+        .puredns_resolvers
+        .as_ref()
+        .map(|p| config_load::expand_home(p));
+    settings.puredns_resolvers_trusted = cfg
+        .tools
+        .puredns_resolvers_trusted
+        .as_ref()
+        .map(|p| config_load::expand_home(p));
     settings
 }
 
@@ -1753,11 +1785,23 @@ pub(crate) fn guided_scan_plan_auth(
                 | "smuggling_probe"
                 | "timing_probe"
                 | "bypass_probe"
+                | "naabu_ports"
+                | "wafw00f_fingerprint"
+                | "reflection_triage"
+                | "url_dedup"
+                | "interactsh_oob"
+                | "waymore_archive"
+                | "arjun_params"
+                | "nomore403_bypass"
+                | "amass_enum"
+                | "puredns_resolve"
+                | "s3scanner_buckets"
+                | "trufflehog_scan"
         ) {
             return Err(CliError::new(
                 2,
                 format!(
-                    "unknown scanner tool '{tool}' (subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl|ffuf_discover|whatweb_fingerprint|dalfox_xss|archive_urls|cert_mining|dns_resolve|js_analyze|param_discover|ssrf_probe|ssti_probe|sqlmap_detect|idor_probe|race_probe|cache_probe|smuggling_probe|timing_probe|bypass_probe)"
+                    "unknown scanner tool '{tool}' (subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl|ffuf_discover|whatweb_fingerprint|dalfox_xss|archive_urls|cert_mining|dns_resolve|js_analyze|param_discover|ssrf_probe|ssti_probe|sqlmap_detect|idor_probe|race_probe|cache_probe|smuggling_probe|timing_probe|bypass_probe|naabu_ports|wafw00f_fingerprint|reflection_triage|url_dedup|interactsh_oob|waymore_archive|arjun_params|nomore403_bypass|amass_enum|puredns_resolve|s3scanner_buckets|trufflehog_scan)"
                 ),
             ));
         }
@@ -1766,7 +1810,7 @@ pub(crate) fn guided_scan_plan_auth(
                 return Err(CliError::new(
                     2,
                     format!(
-                        "unknown scanner tool '{tool}' (subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl|ffuf_discover|whatweb_fingerprint|dalfox_xss|archive_urls|cert_mining|dns_resolve|js_analyze|param_discover|ssrf_probe|ssti_probe|sqlmap_detect|idor_probe|race_probe|cache_probe|smuggling_probe|timing_probe|bypass_probe)"
+                        "unknown scanner tool '{tool}' (subfinder_enum|httpx_probe|nuclei_scan|nmap_scan|katana_crawl|ffuf_discover|whatweb_fingerprint|dalfox_xss|archive_urls|cert_mining|dns_resolve|js_analyze|param_discover|ssrf_probe|ssti_probe|sqlmap_detect|idor_probe|race_probe|cache_probe|smuggling_probe|timing_probe|bypass_probe|naabu_ports|wafw00f_fingerprint|reflection_triage|url_dedup|interactsh_oob|waymore_archive|arjun_params|nomore403_bypass|amass_enum|puredns_resolve|s3scanner_buckets|trufflehog_scan)"
                     ),
                 ));
             }
@@ -1963,6 +2007,60 @@ pub(crate) fn guided_scan_plan_auth(
                         ));
                     }
                     serde_json::json!({"target": target, "method": "GET", "parallel": 5})
+                }
+                // bb-methodology Wave E pins (plan §7): adopted
+                // tools pin directly; constrained tools stay
+                // approve-each at the gate; typed-args-only tools
+                // refuse the pin instead of inventing inputs.
+                "naabu_ports" => {
+                    serde_json::json!({"targets": [target], "top_ports": 100})
+                }
+                "wafw00f_fingerprint" => {
+                    if !target.contains("://") {
+                        return Err(CliError::new(
+                            2,
+                            "wafw00f_fingerprint requires an http(s) URL target",
+                        ));
+                    }
+                    serde_json::json!({"target": target})
+                }
+                "reflection_triage" => {
+                    if !target.contains("://") || !target.contains('?') {
+                        return Err(CliError::new(
+                            2,
+                            "reflection_triage guided pin requires a parameterized http(s) URL target",
+                        ));
+                    }
+                    serde_json::json!({"target": target})
+                }
+                "waymore_archive" | "amass_enum" => {
+                    if !bare_domain {
+                        return Err(CliError::new(
+                            2,
+                            format!(
+                                "{tool} requires a bare domain target (not a URL, host:port, or IP)"
+                            ),
+                        ));
+                    }
+                    serde_json::json!({"domain": target})
+                }
+                "arjun_params" | "nomore403_bypass" => {
+                    if !target.contains("://") {
+                        return Err(CliError::new(
+                            2,
+                            format!("{tool} requires an http(s) URL target"),
+                        ));
+                    }
+                    serde_json::json!({"target": target})
+                }
+                "url_dedup" | "interactsh_oob" | "puredns_resolve" | "s3scanner_buckets"
+                | "trufflehog_scan" => {
+                    return Err(CliError::new(
+                        2,
+                        format!(
+                            "{tool} needs typed operator inputs (URL corpus / asset+class / justification+operator files / discovered buckets / local path); run it as a typed tool call, not a guided pin — inputs are never invented"
+                        ),
+                    ));
                 }
                 "timing_probe" => {
                     return Err(CliError::new(

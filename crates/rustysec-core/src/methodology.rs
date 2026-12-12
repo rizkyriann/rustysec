@@ -757,7 +757,9 @@ pub fn is_methodology_intent(kind: &str) -> bool {
 /// latest intent executed/proposed for that asset).
 pub fn phase_for_intent(kind: &str) -> HuntPhase {
     match kind {
-        "recon" | "enumerate" | "fingerprint" | "archive" | "certs" | "dns" => HuntPhase::Recon,
+        "recon" | "enumerate" | "fingerprint" | "archive" | "certs" | "dns" | "ports" | "waf" => {
+            HuntPhase::Recon
+        }
         "crawl" | "discover" | "js" | "params" | "map-auth" | "map-flows" | "map-js" => {
             HuntPhase::Map
         }
@@ -1133,7 +1135,9 @@ pub fn skill_candidates_for_intent(kind: &str, vuln_class: Option<&str>) -> Vec<
         "triage" => Some("triage-validation"),
         "evidence" => Some("evidence-collection"),
         "report-draft" | "report" => Some("report-writing"),
-        "enumerate" | "archive" | "certs" | "dns" | "fingerprint" | "recon" => Some("recon"),
+        "enumerate" | "archive" | "certs" | "dns" | "fingerprint" | "recon" | "ports" | "waf" => {
+            Some("recon")
+        }
         "crawl" | "discover" | "params" | "map" => Some("web2-recon"),
         _ => None,
     };
