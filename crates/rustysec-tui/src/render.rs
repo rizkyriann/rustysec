@@ -7,6 +7,7 @@ use crate::app::{App, ApprovalChoice, FINDING_STATUSES, FormKind, Screen, tab_la
 use crate::sanitize::{sanitize_line, sanitize_text};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use std::collections::BTreeMap;
@@ -105,7 +106,7 @@ fn footer_text(app: &App) -> String {
     if app.input_active() {
         return match app.screen {
             Screen::Agent => {
-                " Enter send · Esc navigation (s scan form, a audit form) · Tab switch screen · Ctrl-C quit"
+                " Enter send · Esc navigation (s scan, a audit) · Ctrl-O details · Tab switch · Ctrl-C quit"
                     .to_string()
             }
             Screen::Scope => " Enter test target · Esc back · Ctrl-C quit".to_string(),
@@ -130,7 +131,7 @@ fn footer_text(app: &App) -> String {
         Screen::Auth => " · D forget (add via CLI auth add)",
         Screen::Report => " · t type f format x export",
         Screen::Engagement => " · Enter proof/chains A approve intent S skip [ ] engagement",
-        Screen::Agent => " · i prompt s scan a audit",
+        Screen::Agent => " · i prompt s scan a audit Ctrl-O details",
         _ => "",
     };
     format!(
@@ -665,51 +666,80 @@ fn draw_auth(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-fn draw_agent(frame: &mut Frame, app: &App, area: Rect) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(3),
-            Constraint::Length(3),
-            Constraint::Length(1),
-        ])
-        .split(area);
-    let lines: Vec<Line> = app
-        .scrollback
-        .iter()
-        .map(|l| Line::from(sanitize_line(l)))
-        .collect();
-    draw_lines(
-        frame,
-        app,
-        chunks[0],
-        if app.agent_running {
-            "Agent (running — Esc/Ctrl-C cancels)"
-        } else {
-            "Agent"
-        },
-        lines,
-        app.scroll[Screen::Agent.index()],
-    );
-    let prompt_title = if app.input_active() {
-        "prompt (Enter send, Esc navigation)"
+fn wrap_conversation_line(text: &str, width: usize) -> Vec<String> {
+    if width == 0 {
+        return Vec::new();
+    }
+    if text.is_empty() {
+        return vec![String::new()];
+    }
+    // Continuation lines align under the message body for the
+    // common "you: " / "assistant: " prefixes.
+    let indent = if text.starts_with("assistant: ") {
+        11
+    } else if text.starts_with("you: ") {
+        5
     } else {
-        "prompt (Enter/i to type)"
-    };
-    frame.render_widget(
-        Paragraph::new(format!("> {}", sanitize_line(&app.agent_prompt)))
-            .style(app.theme.input)
-            .block(block(app, prompt_title)),
-        chunks[1],
-    );
-    if app.input_active() {
-        let x = chunks[1].x + 3 + app.agent_cursor.min(u16::MAX as usize) as u16;
-        let y = chunks[1].y + 1;
-        if x < chunks[1].x + chunks[1].width.saturating_sub(1) {
-            frame.set_cursor_position((x, y));
+        0
+    }
+    .min(width.saturating_sub(1));
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in text.split(' ') {
+        let mut rest = word;
+        loop {
+            let sep = usize::from(!current.is_empty() && !current.ends_with(' '));
+            let room = width.saturating_sub(current.chars().count() + sep);
+            if rest.chars().count() <= room {
+                if sep == 1 {
+                    current.push(' ');
+                }
+                current.push_str(rest);
+                break;
+            }
+            if room > 0 && current.trim().is_empty() {
+                // One over-long word: hard-wrap it.
+                let take: String = rest.chars().take(room).collect();
+                current.push_str(&take);
+                rest = &rest[take.len()..];
+                lines.push(std::mem::take(&mut current));
+                current = " ".repeat(indent);
+                continue;
+            }
+            lines.push(std::mem::take(&mut current));
+            current = " ".repeat(indent);
         }
     }
-    // Live gauges once a task has run; dashboard latest otherwise.
+    lines.push(current);
+    lines
+}
+
+fn draw_agent_stats(frame: &mut Frame, app: &App, area: Rect, compact: bool) {
+    if app.show_agent_details {
+        let inner_w = area.width.saturating_sub(2) as usize;
+        let mut lines: Vec<Line> = Vec::new();
+        if app.agent_details.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "no task details yet",
+                app.theme.dim,
+            )));
+        }
+        for detail in &app.agent_details {
+            for wrapped in wrap_conversation_line(&sanitize_line(detail), inner_w) {
+                lines.push(Line::from(Span::styled(wrapped, app.theme.dim)));
+            }
+        }
+        draw_lines(
+            frame,
+            app,
+            area,
+            "Details (Ctrl-O stats)",
+            lines,
+            usize::MAX / 2,
+        );
+        return;
+    }
+
     let (task_used, session_used) = if app.agent_task_used > 0 || app.agent_running {
         (app.agent_task_used, app.agent_session_used)
     } else {
@@ -718,21 +748,226 @@ fn draw_agent(frame: &mut Frame, app: &App, area: Rect) {
             app.dashboard.latest_session_used,
         )
     };
-    frame.render_widget(
-        Paragraph::new(format!(
-            " budget task {} · session {} · scrollback {}/{} lines{}",
-            gauge(task_used, app.header.budget_task, 16),
-            gauge(session_used, app.header.budget_session, 16),
-            app.scrollback.len(),
-            app.scrollback_cap,
-            app.classification_line
-                .as_ref()
-                .map(|c| format!(" · {c}"))
-                .unwrap_or_default()
-        ))
-        .style(app.theme.dim),
-        chunks[2],
+    let state = if app.agent_running {
+        if app.cancel_requested {
+            "cancelling"
+        } else {
+            "running"
+        }
+    } else {
+        "idle"
+    };
+    let last = if app.last_usage_phase.is_some() {
+        format!(
+            "last in {} · out {} · cached {}{}",
+            app.last_input_tokens,
+            app.last_output_tokens,
+            app.last_cached_tokens,
+            if app.last_usage_estimated {
+                " (est.)"
+            } else {
+                ""
+            }
+        )
+    } else {
+        "last in - · out - · cached -".to_string()
+    };
+    let lines = if compact {
+        vec![
+            Line::from(format!(
+                "{state} · task {task_used}/{} · session {session_used}/{}",
+                app.header.budget_task, app.header.budget_session
+            )),
+            Line::from(format!(
+                "{last} · est. cost ${:.6} · Ctrl-O details",
+                app.last_cost_usd
+            )),
+            Line::from(format!(
+                "session {} · {}",
+                sanitize_line(&app.header.session_label),
+                sanitize_line(&app.header.model_label)
+            )),
+        ]
+    } else {
+        let mut lines = vec![
+            Line::from(Span::styled(format!("state: {state}"), app.theme.title)),
+            Line::from(format!(
+                "session: {}",
+                sanitize_line(&app.header.session_label)
+            )),
+            Line::from(format!("model: {}", sanitize_line(&app.header.model_label))),
+            Line::from(format!(
+                "mode: {} · {}",
+                sanitize_line(&app.header.mode),
+                sanitize_line(&app.header.autonomy)
+            )),
+            Line::from(format!("scope: {}", sanitize_line(&app.header.scope_label))),
+            Line::from(""),
+            Line::from(Span::styled("tokens", app.theme.title)),
+            Line::from(format!(
+                "task    {}",
+                gauge(task_used, app.header.budget_task, 10)
+            )),
+            Line::from(format!(
+                "session {}",
+                gauge(session_used, app.header.budget_session, 10)
+            )),
+            Line::from(last),
+            Line::from(format!("est. cost ${:.6}", app.last_cost_usd)),
+        ];
+        if let (Some(segments), Some(est)) = (app.context_segments, app.context_est_tokens) {
+            lines.push(Line::from(format!("context {segments} seg · ~{est} tok")));
+        }
+        if let Some(class) = &app.classification_line {
+            lines.push(Line::from(format!("class: {}", sanitize_line(class))));
+        }
+        if let Some(routed) = &app.routing_line {
+            lines.push(Line::from(format!("routed: {}", sanitize_line(routed))));
+        }
+        if let Some(done) = &app.last_termination {
+            lines.push(Line::from(format!(
+                "last task: {} · tools {} · blocked {} · cache {}",
+                sanitize_line(done),
+                app.last_tool_calls,
+                app.last_blocked_calls,
+                app.last_cache_hits
+            )));
+        }
+        if let Some(budget) = &app.last_budget_line {
+            lines.push(Line::from(Span::styled(
+                format!("budget: {}", sanitize_line(budget)),
+                app.theme.warn,
+            )));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Ctrl-O task details",
+            app.theme.dim,
+        )));
+        lines
+    };
+    let inner_w = area.width.saturating_sub(2) as usize;
+    let lines: Vec<Line> = lines
+        .into_iter()
+        .flat_map(|line| {
+            let text: String = line.spans.iter().map(|sp| sp.content.as_ref()).collect();
+            if text.chars().count() <= inner_w {
+                return vec![line];
+            }
+            let style = line.spans.first().map(|sp| sp.style).unwrap_or_default();
+            wrap_conversation_line(&text, inner_w)
+                .into_iter()
+                .map(move |wrapped| Line::from(Span::styled(wrapped, style)))
+                .collect()
+        })
+        .collect();
+    draw_lines(frame, app, area, "Stats", lines, 0);
+}
+
+fn draw_agent(frame: &mut Frame, app: &App, area: Rect) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(3)])
+        .split(area);
+
+    // Two windows: conversation gets the space; token/session stats
+    // live beside it on wide terminals and as a compact strip above
+    // the input on narrow ones.
+    let (conversation_area, stats_area, compact_stats) = if rows[0].width >= 100 {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(40), Constraint::Length(34)])
+            .split(rows[0]);
+        (cols[0], cols[1], false)
+    } else {
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Min(3),
+                Constraint::Length(if app.show_agent_details { 7 } else { 5 }),
+            ])
+            .split(rows[0]);
+        (split[0], split[1], true)
+    };
+
+    let inner_w = conversation_area.width.saturating_sub(2) as usize;
+    let mut lines: Vec<Line> = Vec::new();
+    if app.scrollback.is_empty() {
+        lines.push(Line::from(Span::styled("No messages yet.", app.theme.dim)));
+        lines.push(Line::from(Span::styled(
+            "Type below and press Enter. Esc navigation · s scan · a audit · Ctrl-O details",
+            app.theme.dim,
+        )));
+    }
+    for raw in &app.scrollback {
+        let clean = sanitize_line(raw);
+        let style = if clean.starts_with("you:") {
+            app.theme.title
+        } else if clean.starts_with("[error:") {
+            app.theme.error
+        } else if clean.starts_with('▸') {
+            app.theme.ok
+        } else {
+            Style::default()
+        };
+        for wrapped in wrap_conversation_line(&clean, inner_w) {
+            lines.push(Line::from(Span::styled(wrapped, style)));
+        }
+    }
+    draw_lines(
+        frame,
+        app,
+        conversation_area,
+        if app.agent_running {
+            "Conversation (running — Esc/Ctrl-C cancels)"
+        } else {
+            "Conversation"
+        },
+        lines,
+        app.scroll[Screen::Agent.index()],
     );
+    draw_agent_stats(frame, app, stats_area, compact_stats);
+
+    // Always-visible chat input. Empty shows a placeholder; typed
+    // text scrolls horizontally so the cursor stays in view.
+    let prompt_title = if app.input_active() {
+        "Message (Enter send · Esc navigation · Ctrl-O details)"
+    } else {
+        "Message (Enter/i to type · Ctrl-O details)"
+    };
+    let input_area = rows[1];
+    let text_width = (input_area.width.saturating_sub(4) as usize).max(1);
+    let chars: Vec<char> = app.agent_prompt.chars().collect();
+    let cursor = app.agent_cursor.min(chars.len());
+    let start = cursor.saturating_sub(text_width.saturating_sub(1));
+    let visible: String = chars.iter().skip(start).take(text_width).collect();
+    let prompt_line = if chars.is_empty() {
+        Line::from(vec![
+            Span::styled("> ", app.theme.title),
+            Span::styled("Type a message…", app.theme.dim),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled("> ", app.theme.title),
+            Span::styled(sanitize_line(&visible), app.theme.input),
+        ])
+    };
+    let input_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(if app.input_active() {
+            app.theme.border_focused
+        } else {
+            app.theme.border
+        })
+        .title(Span::styled(format!(" {prompt_title} "), app.theme.title));
+    frame.render_widget(Paragraph::new(prompt_line).block(input_block), input_area);
+    if app.input_active() {
+        let x = input_area.x + 3 + (cursor - start).min(u16::MAX as usize) as u16;
+        let y = input_area.y + 1;
+        if x < input_area.x + input_area.width.saturating_sub(1) {
+            frame.set_cursor_position((x, y));
+        }
+    }
 }
 
 fn draw_sessions(frame: &mut Frame, app: &App, area: Rect) {
@@ -1243,7 +1478,9 @@ fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
         Line::from("Esc                     back one level"),
         Line::from("r                       refresh current screen (no polling)"),
         Line::from("t / f / x               report type / format / export (Report)"),
-        Line::from("Agent: Enter send · Esc nav · s guided scan · a guided audit"),
+        Line::from(
+            "Agent: Enter send · Esc nav · s guided scan · a guided audit · Ctrl-O details/stats",
+        ),
         Line::from("Sessions: R resume e rename A archive D delete x export"),
         Line::from("Findings: s status (Tab cycle) v validate (confirm) x export json"),
         Line::from("Auth: labels/expiry only; D forget (confirm); add via CLI `auth add`"),

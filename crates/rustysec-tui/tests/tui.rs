@@ -174,7 +174,7 @@ fn ch_at(app: &mut App, c: char, now_ms: u64) -> Vec<Effect> {
 fn snapshots_every_screen_80x24_and_200x60_mono() {
     let expect: [(Screen, &str); 7] = [
         (Screen::Dashboard, "latest session"),
-        (Screen::Agent, "zero tokens"),
+        (Screen::Agent, "Conversation"),
         (Screen::Sessions, "fixture audit"),
         (Screen::Findings, "HIGH"),
         (Screen::Tools, "gitleaks_scan"),

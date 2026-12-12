@@ -181,9 +181,39 @@ fn agent_events_fold_into_scrollback_and_gauges() {
     assert!(!text.contains('\u{1b}'), "hostile delta sanitized");
     assert!(text.contains("▸ gitleaks_scan ./repo — ok"), "{text}");
     assert!(text.contains("evidence ev_9"), "{text}");
-    assert!(text.contains("[completed exit=0"), "{text}");
-    let rendered = render_to_string(&app, 100, 30);
-    assert!(rendered.contains("budget task"), "{rendered}");
+    // Metadata must not pollute the conversation pane.
+    for metadata in [
+        "[session",
+        "[classification",
+        "[routed:",
+        "[tokens phase=",
+        "[completed exit=0",
+        "task completed",
+    ] {
+        assert!(!text.contains(metadata), "{metadata} leaked: {text}");
+    }
+    let details = app.agent_details.join("\n");
+    assert!(details.contains("[classification audit"), "{details}");
+    assert!(details.contains("[routed: hardcoded-secrets]"), "{details}");
+    assert!(details.contains("[tokens phase=analysis"), "{details}");
+    assert!(details.contains("[completed exit=0"), "{details}");
+    // Two windows: conversation + stats, plus visible input box.
+    let rendered = render_to_string(&app, 120, 30);
+    assert!(rendered.contains("Conversation"), "{rendered}");
+    assert!(rendered.contains("Stats"), "{rendered}");
+    assert!(rendered.contains("task    ["), "{rendered}");
+    assert!(rendered.contains("last in 100"), "{rendered}");
+    assert!(rendered.contains("Type a message"), "{rendered}");
+    assert!(!rendered.contains("[classification"), "{rendered}");
+    // Ctrl-O swaps the stats pane for the detail log.
+    app.update(UiEvent::Key(
+        KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+        20_000,
+    ));
+    assert!(app.show_agent_details);
+    let rendered = render_to_string(&app, 120, 30);
+    assert!(rendered.contains("Details (Ctrl-O stats)"), "{rendered}");
+    assert!(rendered.contains("classification"), "{rendered}");
 }
 
 #[test]
@@ -581,4 +611,25 @@ fn wave_d_findings_validate_and_auth_screen_keys() {
     assert_eq!(app.screen, rustysec_tui::Screen::Auth);
     assert!(ch(&mut app, 'D').is_empty());
     assert!(app.confirm.is_none());
+}
+
+#[test]
+fn agent_narrow_layout_keeps_stats_strip_and_visible_input() {
+    let mut app = app();
+    ch(&mut app, '2'); // Agent, prompt focus
+    type_text(&mut app, "bisa ngerjain project bug bounty?");
+    let rendered = render_to_string(&app, 80, 24);
+    assert!(rendered.contains("Conversation"), "{rendered}");
+    assert!(rendered.contains("No messages yet."), "{rendered}");
+    assert!(rendered.contains("Stats"), "{rendered}");
+    assert!(rendered.contains("Message (Enter send"), "{rendered}");
+    assert!(
+        rendered.contains("bisa ngerjain project bug bounty?"),
+        "{rendered}"
+    );
+    // Smallest supported layout still renders all three areas.
+    let rendered = render_to_string(&app, 60, 15);
+    assert!(rendered.contains("Conversation"), "{rendered}");
+    assert!(rendered.contains("Stats"), "{rendered}");
+    assert!(rendered.contains("Message"), "{rendered}");
 }

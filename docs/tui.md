@@ -26,7 +26,7 @@ cargo build --release --no-default-features    # TUI-free minimal build
 | # | Screen | CLI equivalent | Actions |
 |---|--------|----------------|---------|
 | 1 | Dashboard / Usage | `usage` / `findings coverage` / `findings prioritize` | Latest session/task vs caps, all-time separate, phase gauges, cache, recent sessions, findings counts, deterministic coverage gaps + top prioritized next steps |
-| 2 | Agent | `chat` / `scan --tool` / `audit --tool` | Live chat prompt; guided scan/audit launch forms; streaming deltas, classification/routing line, envelope cards, budget gauges, cancellation, termination summary |
+| 2 | Agent | `chat` / `scan --tool` / `audit --tool` | Live chat prompt; guided scan/audit launch forms; conversation pane (user/assistant + envelope cards only), separate stats pane, Ctrl-O task details, cancellation |
 | 3 | Sessions | `session list/show/resume/rename/archive/delete/export` | `R` resume into Agent, `e` rename, `A` archive/unarchive, `D` delete (confirm modal), `x` export bundle (0600) |
 | 4 | Findings | `findings list/show/status/validate/prioritize/coverage/export` | Knowledge CWE/CVE mapping + priority score/next step in detail; `s` status change (Tab cycles), `v` validate (intrusive confirm modal = approve-each), `x` export JSON (0600) |
 | 5 | Tools | `tools doctor` | Eleven adapters (detection + version probes, lazy on first entry) + built-in fs/git tools; `r` re-probes |
@@ -48,7 +48,7 @@ mouse can never confirm).
   `chat` (same context assembly, budgets, gate, accounting; a mock
   test asserts identical recorded usage vs the CLI for the same
   scripted task). Submitting without an API key is a clean error
-  in scrollback and spends zero tokens.
+  in the conversation and spends zero tokens.
 - From navigation mode (`Esc` first): `s` opens the guided scan
   form (in-scope target; Tab cycles tool toggles for
   subfinder/httpx/nuclei/nmap/katana/ffuf/whatweb/dalfox — none
@@ -60,13 +60,22 @@ mouse can never confirm).
   `audit --tool` (decision 0007): tools execute in Rust through the
   policy gate, then one synthesis call. Scope is enforcement, not
   legal permission — only scan targets you are authorized to test.
-- Streaming assistant text is coalesced before redraw; tool
-  proposals/results appear as compact envelope cards (tool, target,
-  status, summary/counts, evidence ID, cache age, approval
-  decision). Raw tool output never reaches the TUI.
-- Budget gauges (task/session) update from usage events; the
-  termination line reports reason, exit code, tokens, tool/blocked
-  counts, and cache hits.
+- Layout is two windows plus a chat input: the conversation pane
+  shows only user/assistant messages and compact tool-result
+  envelope cards (tool, target, status, summary/counts, evidence
+  ID, cache age, approval decision); a separate stats pane (side
+  on wide terminals, compact strip on narrow ones) shows state,
+  session/model/scope, task/session token gauges, last-call
+  in/out/cached tokens and estimated cost, context size,
+  classification/routing, and last-task tool/blocked/cache counts.
+  Session/classification/routing/context/usage/termination
+  metadata never enters the conversation; `Ctrl-O` swaps the
+  stats pane for the bounded task-detail log and back. The
+  message input is always visible at the bottom with a
+  placeholder when empty; typed text appears there (horizontally
+  scrolled to the cursor) before `Enter` sends it. Streaming
+  assistant text is coalesced before redraw and wraps to the
+  conversation width. Raw tool output never reaches the TUI.
 - Cancellation: first `Esc`/`Ctrl-C` cancels the running task
   (provider stream, guided pins, and tool subprocesses via the gate
   cancel flag), second exits. `q` does not quit mid-task.
@@ -98,6 +107,7 @@ mouse can never confirm).
 | `D` | Auth: forget profile (confirm) |
 | `A` / `S` / `[` `]` | Engage: approve intent / skip intent (confirm) / switch engagement; `Enter` proof viewer |
 | `a` | Agent (nav): guided audit form |
+| `Ctrl-O` | Agent: toggle stats pane / task details |
 | `?` | Help overlay |
 | `q` | Quit (idle, navigation mode) |
 | `Ctrl-C` | Quit when idle; cancel running task (again to exit); deny in modal |

@@ -367,6 +367,25 @@ pub struct App {
     pub agent_task_used: u64,
     pub agent_session_used: u64,
     pub classification_line: Option<String>,
+    /// Agent metadata kept out of the conversation pane. The stats
+    /// pane shows the compact latest values; Ctrl-O expands the
+    /// bounded detail log in place of that pane.
+    pub agent_details: Vec<String>,
+    pub show_agent_details: bool,
+    pub routing_line: Option<String>,
+    pub context_segments: Option<usize>,
+    pub context_est_tokens: Option<u64>,
+    pub last_usage_phase: Option<String>,
+    pub last_input_tokens: u64,
+    pub last_output_tokens: u64,
+    pub last_cached_tokens: u64,
+    pub last_usage_estimated: bool,
+    pub last_cost_usd: f64,
+    pub last_budget_line: Option<String>,
+    pub last_termination: Option<String>,
+    pub last_tool_calls: u64,
+    pub last_blocked_calls: u64,
+    pub last_cache_hits: u64,
     pub cancel_requested: bool,
     pub current_session: Option<String>,
     /// True while assistant deltas append to the last scrollback line.
@@ -418,13 +437,10 @@ impl App {
             input_mode: InputMode::Normal,
             agent_prompt: String::new(),
             agent_cursor: 0,
-            scrollback: vec![
-                "Agent screen: Enter sends through the same budgeted agent loop as `chat`."
-                    .to_string(),
-                "Esc to navigation, then s = guided scan form, a = guided audit form.".to_string(),
-                "Browsing spends zero tokens; the provider is constructed only on submit."
-                    .to_string(),
-            ],
+            // Conversation only: user/assistant messages and compact
+            // tool-result cards. Guidance lives in the placeholder,
+            // footer, stats pane, and help overlay.
+            scrollback: Vec::new(),
             scrollback_cap: scrollback_cap.max(1),
             agent_running: false,
             scope_input: String::new(),
@@ -437,6 +453,22 @@ impl App {
             agent_task_used: 0,
             agent_session_used: 0,
             classification_line: None,
+            agent_details: Vec::new(),
+            show_agent_details: false,
+            routing_line: None,
+            context_segments: None,
+            context_est_tokens: None,
+            last_usage_phase: None,
+            last_input_tokens: 0,
+            last_output_tokens: 0,
+            last_cached_tokens: 0,
+            last_usage_estimated: false,
+            last_cost_usd: 0.0,
+            last_budget_line: None,
+            last_termination: None,
+            last_tool_calls: 0,
+            last_blocked_calls: 0,
+            last_cache_hits: 0,
             cancel_requested: false,
             current_session: None,
             streaming: false,
@@ -571,6 +603,16 @@ impl App {
         }
     }
 
+    pub fn push_agent_detail(&mut self, text: &str) {
+        for line in sanitize_text(text).split('\n') {
+            self.agent_details.push(line.to_string());
+        }
+        if self.agent_details.len() > self.scrollback_cap {
+            let excess = self.agent_details.len() - self.scrollback_cap;
+            self.agent_details.drain(..excess);
+        }
+    }
+
     // ------------------------------------------------------------ update
 
     pub fn update(&mut self, event: UiEvent) -> Vec<Effect> {
@@ -672,21 +714,24 @@ impl App {
                 self.current_session = Some(session_id.clone());
                 self.header.session_label = session_id.chars().take(18).collect();
                 if !notice.is_empty() {
-                    self.push_scrollback(&notice);
+                    self.push_agent_detail(&notice);
                 }
             }
             AgentUiEvent::Classification(line) => {
                 self.classification_line = Some(sanitize_line(&line));
-                self.push_scrollback(&format!("[classification {line}]"));
+                self.push_agent_detail(&format!("[classification {line}]"));
             }
             AgentUiEvent::Routing(line) => {
-                self.push_scrollback(&format!("[routed: {line}]"));
+                self.routing_line = Some(sanitize_line(&line));
+                self.push_agent_detail(&format!("[routed: {line}]"));
             }
             AgentUiEvent::Context {
                 segments,
                 est_tokens,
             } => {
-                self.push_scrollback(&format!(
+                self.context_segments = Some(segments);
+                self.context_est_tokens = Some(est_tokens);
+                self.push_agent_detail(&format!(
                     "[context: {segments} segments, ~{est_tokens} est. tokens]"
                 ));
             }
@@ -717,7 +762,7 @@ impl App {
             }
             AgentUiEvent::ToolProposed { tool, target } => {
                 self.streaming = false;
-                self.push_scrollback(&format!(
+                self.push_agent_detail(&format!(
                     "[tool proposed: {tool}{}]",
                     target.map(|t| format!(" -> {t}")).unwrap_or_default()
                 ));
@@ -756,7 +801,13 @@ impl App {
             } => {
                 self.agent_task_used = task_used;
                 self.agent_session_used = session_used;
-                self.push_scrollback(&format!(
+                self.last_usage_phase = Some(sanitize_line(&phase));
+                self.last_input_tokens = input_tokens;
+                self.last_output_tokens = output_tokens;
+                self.last_cached_tokens = cached_tokens;
+                self.last_usage_estimated = estimated;
+                self.last_cost_usd = cost_usd;
+                self.push_agent_detail(&format!(
                     "[tokens phase={phase} in={input_tokens} out={output_tokens} cached={cached_tokens}{} · est. cost ${cost_usd:.6} · task {task_used}/{} session {session_used}/{}]",
                     if estimated { " estimated" } else { "" },
                     self.header.budget_task,
@@ -764,11 +815,14 @@ impl App {
                 ));
             }
             AgentUiEvent::Budget(line) => {
-                self.push_scrollback(&format!("[budget: {line}]"));
+                self.last_budget_line = Some(sanitize_line(&line));
+                self.status_msg = Some(format!("budget: {}", sanitize_line(&line)));
+                self.push_agent_detail(&format!("[budget: {line}]"));
             }
             AgentUiEvent::Notice(line) => {
                 self.streaming = false;
-                self.push_scrollback(&line);
+                self.status_msg = Some(sanitize_line(&line));
+                self.push_agent_detail(&line);
             }
             AgentUiEvent::Finished {
                 summary,
@@ -788,12 +842,16 @@ impl App {
                 self.agent_session_used = session_used;
                 self.current_session = Some(session_id.clone());
                 self.header.session_label = session_id.chars().take(18).collect();
-                self.push_scrollback(&format!(
+                self.last_termination = Some(sanitize_line(&termination));
+                self.last_tool_calls = tool_calls;
+                self.last_blocked_calls = blocked_calls;
+                self.last_cache_hits = cache_hits;
+                self.push_agent_detail(&format!(
                     "[{termination} exit={exit_code} · task {task_used}/{} session {session_used}/{} tokens · tools={tool_calls} blocked={blocked_calls} cache_hits={cache_hits}]",
                     self.header.budget_task, self.header.budget_session
                 ));
                 if !summary.is_empty() {
-                    self.push_scrollback(&summary);
+                    self.push_agent_detail(&summary);
                 }
                 self.status_msg = Some(format!("task {termination} (exit {exit_code})"));
             }
@@ -828,7 +886,7 @@ impl App {
         if self.agent_running && !self.cancel_requested {
             self.cancel_requested = true;
             self.status_msg = Some("cancelling… (again to exit)".to_string());
-            self.push_scrollback("[cancelling task…]");
+            self.push_agent_detail("[cancelling task…]");
             return vec![Effect::CancelTask];
         }
         self.should_quit = true;
@@ -1109,6 +1167,10 @@ impl App {
 
     fn on_prompt_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         match key.code {
+            KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.show_agent_details = !self.show_agent_details;
+                Vec::new()
+            }
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.cancel_or_quit()
             }
@@ -1275,6 +1337,13 @@ impl App {
 
     fn on_normal_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         match key.code {
+            KeyCode::Char('o')
+                if self.screen == Screen::Agent
+                    && key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.show_agent_details = !self.show_agent_details;
+                Vec::new()
+            }
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.cancel_or_quit()
             }
