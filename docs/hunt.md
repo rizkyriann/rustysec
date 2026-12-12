@@ -78,8 +78,13 @@ summary (`hunt-summary/v1` with `--json`) and a resumable state.
   secrets, dns_resolve→subdomain-takeover, Wave E probes→their
   class); a nuclei default-profile run never marks a class tested
   (sqli/ssti tag profiles mark via parser signals), and gap
-  classes without an adapter (csrf/rce/lfi/…) are disclosed,
-  never fake-tested.
+  classes without an adapter (csrf/cors/oauth/jwt/graphql/xxe/
+  business-logic/ato/deserialization/rce/lfi — honest
+  manual-only/gap status in `engagement coverage-vocab`) are
+  disclosed in the hunt summary, never fake-tested. Pushback
+  (`engagement pushback`) and deep coverage
+  (`engagement deep-coverage`) are the structured follow-ups;
+  see `docs/methodology.md` Wave F.
 - **Noise governor.** Shared token buckets (global + per-host) at
   the effective rate: ceiling 10 req/s, scope/config may only
   lower; adapter-internal rate flags are divided across workers.

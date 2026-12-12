@@ -521,23 +521,39 @@ pub fn attach_skill_slices(
 /// Wave E adds ssrf/ssti/sqli/idor/race/cache/smuggling probes;
 /// Wave C adds auth (bypass_probe).
 pub fn class_has_adapter(class: &str) -> bool {
-    matches!(
-        class,
-        "xss"
-            | "cve"
-            | "misconfig"
-            | "info-disclosure"
-            | "subdomain-takeover"
-            | "secrets"
-            | "ssrf"
-            | "ssti"
-            | "sqli"
-            | "idor"
-            | "race"
-            | "cache"
-            | "smuggling"
-            | "auth"
-    )
+    // Single source of truth: core coverage support table
+    // (Wave F honest adapter/manual/gap status).
+    rustysec_core::coverage::class_has_adapter(class)
+}
+
+/// Wave F disclosure: gap classes with no typed adapter are
+/// named with their honest status, never fake-tested by a
+/// scanner run that did not test them.
+pub fn gap_class_disclosure(gaps: &[rustysec_storage::CoverageGap]) -> Option<String> {
+    let mut by_class: std::collections::BTreeMap<&str, u64> = std::collections::BTreeMap::new();
+    for gap in gaps {
+        if !class_has_adapter(&gap.vuln_class) {
+            *by_class.entry(gap.vuln_class.as_str()).or_default() += 1;
+        }
+    }
+    if by_class.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = by_class
+        .iter()
+        .map(|(class, cells)| {
+            format!(
+                "{class} [{}, {cells} cell(s)]",
+                rustysec_core::coverage::class_support(class)
+                    .status
+                    .as_str()
+            )
+        })
+        .collect();
+    Some(format!(
+        "coverage gaps with no typed adapter (disclosed, never fake-tested; manual checklist / deep-coverage hypotheses): {}",
+        parts.join(", ")
+    ))
 }
 
 /// Wave E class -> typed probe tool (sqli prefers sqlmap tier 2,
@@ -729,6 +745,14 @@ pub fn plan_deterministic(input: &PlannerInput, limit: usize) -> Vec<PlannedInte
             "csrf",
             "open-redirect",
             "auth",
+            "oauth",
+            "jwt",
+            "graphql",
+            "xxe",
+            "business-logic",
+            "ato",
+            "deserialization",
+            "cors",
         ]
         .iter()
         .find(|c| finding.title.to_ascii_lowercase().contains(**c))
@@ -3391,6 +3415,17 @@ pub fn hunt_command(cli: &Cli, args: &HuntArgs) -> CliResult<u8> {
     settings.rate_per_second = (rate / options.workers as u64).max(1);
 
     let mut stats = HuntStats::default();
+    {
+        let store = store.lock().unwrap();
+        if let Ok(gaps) = store.coverage_gaps(
+            &engagement.id,
+            &["unauthenticated".to_string(), "authenticated".to_string()],
+            100_000,
+        ) && let Some(note) = gap_class_disclosure(&gaps)
+        {
+            stats.disclose(note);
+        }
+    }
     if !missing_tools.is_empty() {
         stats.disclose(format!(
             "tools unavailable (planner skips their intents): {}",

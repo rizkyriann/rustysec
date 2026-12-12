@@ -68,6 +68,22 @@ pub struct ChainHypothesis {
     /// Human-readable proof still needed, one entry per unproven link.
     pub missing_proof: Vec<String>,
     pub rationale: String,
+    /// bb-methodology Wave F (BM-24): methodology escalation path
+    /// for this chain, when one applies.
+    #[serde(default)]
+    pub methodology_path: Option<String>,
+    /// Minimum sufficient non-destructive proof for the path.
+    #[serde(default)]
+    pub minimum_proof: Option<String>,
+    /// Where escalation must stop (never maximum impact).
+    #[serde(default)]
+    pub stop_condition: Option<String>,
+    /// Victim interactions: 0, 1, or 2 (= more than one).
+    #[serde(default)]
+    pub clicks: Option<u8>,
+    /// How affected users are quantified (sampled basis).
+    #[serde(default)]
+    pub quantification: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -249,6 +265,13 @@ pub fn derive_vuln_class(title: &str, rule_id: Option<&str>) -> Option<String> {
         (&["lfi", "local file inclusion", "path traversal"], "lfi"),
         (&["rce", "remote code", "command injection"], "rce"),
         (&["cors"], "cors"),
+        (&["oauth", "openid", "oidc"], "oauth"),
+        (&["jwt", "json web token"], "jwt"),
+        (&["graphql"], "graphql"),
+        (&["xxe", "xml external entity"], "xxe"),
+        (&["business logic", "business-logic"], "business-logic"),
+        (&["account takeover", "ato"], "ato"),
+        (&["deserialization", "deserialisation"], "deserialization"),
         (
             &["exposed file", "exposed-file", ".git", ".env"],
             "exposed-file",
@@ -348,6 +371,18 @@ fn finish_chain(
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
     );
+    // Wave F: attach the methodology escalation path (minimum
+    // proof / stop / clicks / quantification) for known rules.
+    let path_id = match rule {
+        "ssrf-internal-service" => Some("ssrf-internal-proof"),
+        "idor-sensitive-endpoint" => Some("idor-pii-scale"),
+        "open-redirect-auth" => Some("redirect-oauth-code-theft"),
+        "xss-auth-ato" => Some("xss-session-ato"),
+        "redirect-oauth" => Some("redirect-oauth-code-theft"),
+        "secret-authenticated-surface" => Some("jwt-auth-bypass"),
+        _ => None,
+    };
+    let path = path_id.and_then(rustysec_core::wave_f::escalation_path);
     ChainHypothesis {
         schema_version: "chain/v1".into(),
         id,
@@ -359,6 +394,11 @@ fn finish_chain(
         links,
         missing_proof: missing,
         rationale,
+        methodology_path: path.map(|p| p.id.to_string()),
+        minimum_proof: path.map(|p| p.minimum_proof.to_string()),
+        stop_condition: path.map(|p| p.stop_condition.to_string()),
+        clicks: path.map(|p| p.clicks),
+        quantification: path.map(|p| p.quantification.to_string()),
     }
 }
 
@@ -531,6 +571,55 @@ pub fn correlate(
                 vec![
                     finding_link("weakness", f),
                     asset_link("impact", endpoint, "auth endpoint (graph observation)"),
+                ],
+                &by_id,
+            ));
+        }
+    }
+
+    // R7 (Wave F): XSS + authenticated surface -> ATO path.
+    for f in by_class("xss") {
+        let host = host_of(&f.asset);
+        let auth_endpoint = assets.iter().find(|a| {
+            a.kind == "endpoint"
+                && host_of(&a.canonical) == host
+                && ["auth", "login", "account", "session", "profile"]
+                    .iter()
+                    .any(|m| a.canonical.to_ascii_lowercase().contains(m))
+        });
+        if let Some(endpoint) = auth_endpoint {
+            chains.push(finish_chain(
+                "xss-auth-ato",
+                "XSS beside an authenticated surface (ATO path)".into(),
+                "deterministic",
+                "XSS finding plus authenticated surface on one host; ATO proof is own-second-account only, minimum sufficient proof (BM-24)".into(),
+                vec![
+                    finding_link("weakness", f),
+                    asset_link("impact", endpoint, "authenticated surface (graph observation)"),
+                ],
+                &by_id,
+            ));
+        }
+    }
+
+    // R8 (Wave F): open redirect + OAuth authorize surface ->
+    // code-theft path (more specific than R5's auth adjacency).
+    for f in by_class("open-redirect") {
+        let host = host_of(&f.asset);
+        let oauth_endpoint = assets.iter().find(|a| {
+            a.kind == "endpoint"
+                && host_of(&a.canonical) == host
+                && rustysec_core::coverage::is_oauth_surface(&a.canonical)
+        });
+        if let Some(endpoint) = oauth_endpoint {
+            chains.push(finish_chain(
+                "redirect-oauth",
+                "Open redirect beside an OAuth authorize surface".into(),
+                "deterministic",
+                "open-redirect finding plus OAuth surface; proof is own-account code delivery/exchange only".into(),
+                vec![
+                    finding_link("weakness", f),
+                    asset_link("impact", endpoint, "OAuth surface (graph observation)"),
                 ],
                 &by_id,
             ));

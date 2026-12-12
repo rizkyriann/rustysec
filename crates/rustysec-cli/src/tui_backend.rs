@@ -421,6 +421,52 @@ impl CliBackend {
                     session_id: None,
                 })
             }
+            ActionRequest::PushbackPlan { engagement } => {
+                let (_l, store) = phase6_cli::open_store(cli).map_err(err)?;
+                let outcome =
+                    crate::wave_f_cli::run_pushback(&store, &engagement, "find more", &[], None)
+                        .map_err(err)?;
+                Ok(ActionOutcome {
+                    notice: format!(
+                        "pushback plan: skills [{}], {} re-attack intent(s) proposed{}; report via `engagement pushback {engagement} --report` after negatives",
+                        outcome.plan.skills.join(", "),
+                        outcome.intents_proposed.len(),
+                        if outcome.intent_refusals.is_empty() {
+                            String::new()
+                        } else {
+                            format!("; refusals: {}", outcome.intent_refusals.join("; "))
+                        }
+                    ),
+                    refresh: Some(Screen::Engagement),
+                    session_id: None,
+                })
+            }
+            ActionRequest::DeepCoverage {
+                engagement,
+                decision,
+            } => {
+                let (_l, store) = phase6_cli::open_store(cli).map_err(err)?;
+                let action = match decision.as_str() {
+                    "offer" => crate::wave_f_cli::DeepAction::Offer {
+                        material_change: false,
+                    },
+                    "accept" => crate::wave_f_cli::DeepAction::Accept,
+                    "decline" => crate::wave_f_cli::DeepAction::Decline,
+                    other => {
+                        return Err(err(crate::CliError::new(
+                            2,
+                            format!("unknown deep-coverage decision '{other}'"),
+                        )));
+                    }
+                };
+                let notice = crate::wave_f_cli::run_deep(&store, &engagement, &action, false)
+                    .map_err(err)?;
+                Ok(ActionOutcome {
+                    notice,
+                    refresh: Some(Screen::Engagement),
+                    session_id: None,
+                })
+            }
             ActionRequest::ReportExport {
                 report_type,
                 format,

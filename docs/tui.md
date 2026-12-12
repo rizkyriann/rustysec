@@ -29,11 +29,11 @@ cargo build --release --no-default-features    # TUI-free minimal build
 | 2 | Agent | `chat` / `scan --tool` / `audit --tool` | Live chat prompt; guided scan/audit launch forms; conversation pane (user/assistant + envelope cards only), separate stats pane, Ctrl-O task details, cancellation |
 | 3 | Sessions | `session list/show/resume/rename/archive/delete/export` | `R` resume into Agent, `e` rename, `A` archive/unarchive, `D` delete (confirm modal), `x` export bundle (0600) |
 | 4 | Findings | `findings list/show/status/validate/prioritize/coverage/export` | Knowledge CWE/CVE mapping + priority score/next step in detail; `s` status change (Tab cycles), `v` validate (intrusive confirm modal = approve-each), `x` export JSON (0600) |
-| 5 | Tools | `tools doctor` | Eleven adapters (detection + version probes, lazy on first entry) + built-in fs/git tools; `r` re-probes |
+| 5 | Tools | `tools doctor` | 37 adapters (detection + version probes, lazy on first entry) + built-in fs/git tools; `r` re-probes |
 | 8 | Auth | `auth list/show/forget` | Profiles label/kind/expiry/hosts only (values never rendered); `D` forget (destructive confirm); add via CLI `auth add` (material never typed into the TUI) |
 | 6 | Scope | scope matcher via `scan` validation | Read-only viewer + test-target input using the gate's matcher; editing stays in your editor |
 | 7 | Report | `report` | Deterministic preview via rustysec-report; `t` type, `f` format, `x` export (Phase 8 path: atomic 0600, audit event, redaction gate blocks) |
-| 9 | Engage | `graph chains\|prioritize`, `intent approve\|skip`, `proof list` | Wave F: coverage matrix summary, budget gauge, proof/chain counts, prioritized intent queue with transparent scores; `Enter` proof viewer (chains per-link proof state + bound proof quotes/retests), `A` approve / `S` skip intent (confirm modal; intrusive still approve-each), `[`/`]` switch engagement |
+| 9 | Engage | `graph chains\|prioritize`, `intent approve\|skip`, `engagement pushback\|deep-coverage` | Coverage matrix summary, budget gauge, proof/chain counts, prioritized intent queue with transparent scores; bb-methodology header (engagement_type, define/select/route, phase + asset phases, effort guidance, interest pause, rotation prompts, negatives), Wave F pushback/deep-coverage state, triage gate verdicts, honest manual/gap coverage line; `Enter` proof viewer, `A` approve / `S` skip intent, `c`/`s`/`l` interest-pause decision, `p` pushback plan, `D` deep-coverage offer/accept, `X` decline (all confirm modal; intrusive still approve-each), `[`/`]` switch engagement |
 
 Data loads on entry and on `r` refresh only. There is no polling
 timer; an idle TUI consumes ~0 CPU and stays quiet over SSH.
@@ -106,6 +106,7 @@ mouse can never confirm).
 | `s` / `v` / `x` | Findings: status / validate (confirm) / export · Agent (nav): scan form / — / — |
 | `D` | Auth: forget profile (confirm) |
 | `A` / `S` / `[` `]` | Engage: approve intent / skip intent (confirm) / switch engagement; `Enter` proof viewer |
+| `c` / `s` / `l`, `p`, `D` / `X` | Engage: interest-pause continue/skip/later, pushback plan (BM-22), deep-coverage offer/accept / decline (BM-23) — confirm modal |
 | `a` | Agent (nav): guided audit form |
 | `Ctrl-O` | Agent: toggle stats pane / task details |
 | `?` | Help overlay |

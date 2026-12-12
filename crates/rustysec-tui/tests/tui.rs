@@ -914,6 +914,10 @@ fn engagement_screen_proof_viewer_and_intent_confirm() {
         )),
         rotation_prompts_due: vec!["rotation [endpoint] https://app.example.com/item: 25m elapsed".into()],
         negative_results: 3,
+        pushback_line: Some("pushback planned: 3 additional hunt skill(s)".into()),
+        deep_line: Some("deep-coverage: offered (D offer/accept, X decline)".into()),
+        triage_lines: vec!["triage seven-question=pass all 7 questions pass".into()],
+        gap_support_line: Some("manual/gap coverage (never fake-tested): oauth [gap, 2 gap]".into()),
         synthesis: Some(EngagementSynthesis {
             engagement_name: "example".into(),
             assets_total: 3,
@@ -953,6 +957,11 @@ fn engagement_screen_proof_viewer_and_intent_confirm() {
                 }],
                 missing_proof: vec![],
                 rationale: "fixture".into(),
+                methodology_path: Some("ssrf-internal-proof".into()),
+                minimum_proof: Some("callback + bounded internal proof".into()),
+                stop_condition: Some("stop at bounded proof".into()),
+                clicks: Some(0),
+                quantification: Some("internal services by evidence".into()),
             }],
             chains_validated: 1,
             prioritized_intents: vec![ScoredIntent {
@@ -1008,6 +1017,11 @@ fn engagement_screen_proof_viewer_and_intent_confirm() {
     assert!(text.contains("INTEREST PAUSE [42]"), "{text}");
     assert!(text.contains("rotation due:"), "{text}");
     assert!(text.contains("negatives=3"), "{text}");
+    // Wave F Engage parity: pushback/deep/triage/gap honesty.
+    assert!(text.contains("pushback planned:"), "{text}");
+    assert!(text.contains("deep-coverage: offered"), "{text}");
+    assert!(text.contains("triage seven-question=pass"), "{text}");
+    assert!(text.contains("oauth [gap"), "{text}");
     // Enter opens proof viewer with chain links + bound proof quote.
     key(&mut app, KeyCode::Enter);
     assert!(app.detail_open);
@@ -1029,6 +1043,35 @@ fn engagement_screen_proof_viewer_and_intent_confirm() {
         effects,
         vec![Effect::Action(ActionRequest::IntentApprove {
             id: "intent_1".into()
+        })]
+    );
+    // Wave F keys: p pushback, D accept (offered), X decline —
+    // each behind the confirm modal.
+    ch_at(&mut app, 'p', 30_000);
+    assert!(app.confirm.is_some());
+    let effects = ch_at(&mut app, 'y', 31_000);
+    assert_eq!(
+        effects,
+        vec![Effect::Action(ActionRequest::PushbackPlan {
+            engagement: "example".into()
+        })]
+    );
+    ch_at(&mut app, 'D', 40_000);
+    let effects = ch_at(&mut app, 'y', 41_000);
+    assert_eq!(
+        effects,
+        vec![Effect::Action(ActionRequest::DeepCoverage {
+            engagement: "example".into(),
+            decision: "accept".into()
+        })]
+    );
+    ch_at(&mut app, 'X', 50_000);
+    let effects = ch_at(&mut app, 'y', 51_000);
+    assert_eq!(
+        effects,
+        vec![Effect::Action(ActionRequest::DeepCoverage {
+            engagement: "example".into(),
+            decision: "decline".into()
         })]
     );
 }

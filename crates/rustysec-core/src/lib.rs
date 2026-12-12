@@ -7,6 +7,7 @@ pub mod discipline;
 pub mod methodology;
 pub mod redact;
 pub mod triage;
+pub mod wave_f;
 
 use std::fmt;
 use std::str::FromStr;

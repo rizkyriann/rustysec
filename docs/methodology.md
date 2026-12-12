@@ -1,11 +1,11 @@
-# bb-methodology alignment — Waves A+B+C+D+E (mode/program/session; 5-phase planner, timers, interest pause; discipline gates; triage/evidence/platform reporting; tool routing)
+# bb-methodology alignment — Waves A+B+C+D+E+F (mode/program/session; 5-phase planner, timers, interest pause; discipline gates; triage/evidence/platform reporting; tool routing; pushback, deep coverage, escalation)
 
-Plan: `docs/bb-methodology-alignment-plan.md` §3–§7 (BM-1…BM-21, approved).
+Plan: `docs/bb-methodology-alignment-plan.md` §3–§8 (BM-1…BM-24, approved).
 Methodology source is the operator's own `bb-methodology` skill; skill
 files are read-only inputs and are never modified. Safety precedence
 (plan §2): written program scope/RoE first, then RustySec invariants;
 minimum sufficient non-destructive proof overrides maximum-impact
-escalation. Wave F is not built yet.
+escalation. All waves A–F are built.
 
 ## Engagement type gate (BM-1/BM-2)
 
@@ -531,14 +531,91 @@ rather than inventing inputs. Hunt intent kinds `ports`/`waf`/
 `reflect` map to naabu/wafw00f/reflection; constrained tools are
 never planner-routed.
 
+## Pushback, deep coverage, escalation (Wave F, BM-22…BM-24, migration 0011)
+
+Deterministic Rust (`rustysec-core::wave_f`), storage-enforced
+state machines (`wave_f_records`), CLI first, TUI Engage mirrors.
+
+```sh
+rustysec engagement pushback <eng> --note "find more" [--loaded hunt-xss] [--skills-compat <dir>]
+rustysec engagement pushback <eng> --report
+rustysec engagement deep-coverage <eng> [--offer --stopping-point|--accept|--decline|--complete]
+rustysec engagement escalate <eng> --class xss [--clicks 1 --affected-sampled 2 --affected-total 5000 --basis "…"]
+rustysec engagement siblings <eng> --class idor --finding <id> [--propose]
+rustysec engagement coverage-vocab <eng>
+```
+
+- **Pushback protocol (BM-22).** "Find more / look harder"
+  (EN + ID phrases detected deterministically) triggers structured
+  expansion, never an immediate defensive summary: 3 additional
+  surface-matched `hunt-*` skills (ranked by gap breadth, selected
+  classes weighted; already-loaded and competing orchestrators
+  excluded; shortfall disclosed, never padded), re-attack
+  checklists per class on the same surface, and queued typed
+  hypothesis intents (budgeted, read-only records; class outside
+  the session selection is refused with the BM-4 widening reason,
+  disclosed). `--report` is gate-blocked until re-attack intents
+  close, negatives are documented since the plan, and the concrete
+  tested list (coverage cells + negatives, by class) is carried.
+  Storage enforces the same gate for every caller.
+- **Deep coverage opt-in (BM-23).** Offered only after the standard
+  stopping point (`--stopping-point` or validate-report phase) or
+  with documented material gap cells; the offer explains the deeper
+  pass and its bounds. Acceptance is explicit and acknowledges
+  that scope/accounts/techniques/rate/RoE never broaden — any
+  broadening flag is refused in core and storage. The gap map
+  groups cells by trust boundary (auth-flow/admin/payment/
+  file-transfer/api/authenticated-user/unauthenticated-public) ×
+  class with honest support status; ranked hypotheses put
+  passive/existing evidence first, then disclosed impact/boundary/
+  breadth scores. The high-impact stop gate fires on validated
+  Critical/High or a confirmed high-impact primitive: validate/
+  report before pressing deeper. Declining records a limitations
+  statement; re-offering requires a recorded material change
+  (`--material-change`), never repetition.
+- **Escalation/chaining (BM-24).** Fourteen methodology paths
+  (XSS→ATO session + CSRF-token variants, IDOR→PII scale,
+  IDOR→ATO, SSRF→internal proof, redirect→OAuth code theft,
+  CSRF→ATO, CORS→credentialed PII, JWT→auth bypass,
+  GraphQL→IDOR/authz, XXE→bounded SSRF, business-logic→financial,
+  deserialization→sink detection, OAuth flow→ATO), each with
+  prerequisites, minimum sufficient non-destructive proof, stop
+  condition, explicitly prohibited escalation, click count, and
+  quantification basis. Deterministic chains carry the path fields
+  (`graph chains`); proof-per-link still decides chain validation,
+  and new rules cover XSS+auth surface and redirect+OAuth surface.
+  Quantification requires sampled evidence: `--affected-sampled`
+  ≥1, extrapolation beyond the sample requires `--basis`; invented
+  totals are refused in core, CLI, and storage.
+- **A→B sibling clusters.** Anchor finding/asset → template
+  (numeric/UUID segments fold to `{id}`, query names kept) →
+  bounded sibling list (truncation disclosed) with the
+  confirm-A → map → test (20-min timer) → chain → quantify steps;
+  `--propose` queues sibling-hunt intents through the same gates.
+- **Coverage vocabulary.** csrf/cors/oauth/jwt/graphql/xxe/
+  business-logic/ato/deserialization join the ledger with narrow
+  relevance detectors (OAuth authorize surface, token/JWT surface,
+  `/graphql`, XML-consuming import/soap, transactional flow,
+  login/reset/OTP surface, serialized-input sink; CORS on
+  parameterized/auth responses) and honest status per class:
+  `adapter` / `manual-only` / `gap` with the reason
+  (`engagement coverage-vocab`). Manual/gap cells are disclosed in
+  hunt summaries and the Engage screen; no scanner run marks them
+  tested. Business-logic counts authenticated cells only;
+  ato/oauth/jwt/graphql count both auth states.
+
 ## TUI
 
 The Engage screen header shows `engagement_type`, the latest
 Define/Select/route line, and platform; Wave B adds phase +
 asset-phase counts, effort guidance, pending interest pause
 (`c`/`s`/`l` decide via confirm modal), due rotation prompts, and
-negative count. The dashboard engagement panel shows type +
-definition. Browsing stays zero-token.
+negative count. Wave F adds pushback state (`p` queues the
+3-skill re-attack plan), deep-coverage state (`D` offer/accept,
+`X` decline — storage state machine decides), the honest
+manual/gap coverage line, and the latest triage gate verdicts for
+the engagement's findings. The dashboard engagement panel shows
+type + definition. Browsing stays zero-token.
 
 ## Limits (honest)
 
@@ -548,7 +625,14 @@ definition. Browsing stays zero-token.
 - Hygiene detection is a deterministic title/rule/class classifier,
   not impact analysis; a hygiene-looking observation with demonstrated
   impact should be recorded as a new impact finding.
-- Wave F (pushback/deep coverage) is not implemented yet.
+- Wave F limits: pushback skill availability is verified only
+  with `--skills-compat` (otherwise routing candidates are
+  disclosed as unverified); re-attack intents are typed hypothesis
+  records — the checklist walk itself is operator/hunt work, and
+  the report gate counts documented negatives, not effort claims.
+  Deep-coverage hypotheses are deterministic rankings over the gap
+  ledger, not impact predictions. Escalation paths are methodology
+  bounds, not exploit automation: no path executes anything.
 - Wave E limits: constrained adapters whose binaries are not
   installed are registered-but-unavailable (fixture-tested parsers
   only); interactsh payloads are not reusable after the bounded

@@ -215,6 +215,86 @@ pub enum EngagementAction {
         #[arg(long, default_value_t = 100)]
         limit: u64,
     },
+    /// Wave F pushback protocol (BM-22): load 3 additional
+    /// surface-matched hunt skills, re-attack the same surface,
+    /// document negatives; --report enforces the gate and prints
+    /// the concrete tested list (never a defensive summary)
+    Pushback {
+        engagement: String,
+        /// Operator pushback phrase, e.g. "find more" / "cari lagi"
+        #[arg(long)]
+        note: Option<String>,
+        /// Already-loaded skill name (repeatable; excluded)
+        #[arg(long = "loaded")]
+        loaded: Vec<String>,
+        /// Compat skills dir to verify skill availability (repeatable)
+        #[arg(long = "skills-compat")]
+        skills_compat: Vec<PathBuf>,
+        /// Report gate: tested list only after re-attack + negatives
+        #[arg(long)]
+        report: bool,
+    },
+    /// Wave F deep coverage (BM-23): opt-in last-stage only;
+    /// --offer / --accept / --decline / --complete, else show
+    /// state + gap map + ranked hypotheses
+    DeepCoverage {
+        engagement: String,
+        #[arg(long)]
+        offer: bool,
+        /// Explicit acceptance (never inferred; nothing broadens)
+        #[arg(long)]
+        accept: bool,
+        #[arg(long)]
+        decline: bool,
+        #[arg(long)]
+        complete: bool,
+        /// Standard workflow reached its stopping point
+        #[arg(long = "stopping-point")]
+        stopping_point: bool,
+        /// Material change since a prior decline (re-offer gate)
+        #[arg(long = "material-change")]
+        material_change: bool,
+    },
+    /// Wave F escalation/chaining paths (BM-24 minimum proof)
+    /// with optional 0-1-click / affected-user quantification
+    Escalate {
+        engagement: String,
+        #[arg(long = "class")]
+        vuln_class: String,
+        #[arg(long)]
+        finding: Option<String>,
+        /// Victim interactions: 0, 1, or 2 (= more than one)
+        #[arg(long)]
+        clicks: Option<u8>,
+        #[arg(long = "affected-sampled")]
+        affected_sampled: Option<u64>,
+        #[arg(long = "affected-total")]
+        affected_total: Option<u64>,
+        /// Extrapolation basis (required beyond the sample)
+        #[arg(long)]
+        basis: Option<String>,
+    },
+    /// Wave F A->B sibling cluster (confirm A, map siblings,
+    /// test, chain, quantify); --propose queues sibling-hunt intents
+    Siblings {
+        engagement: String,
+        #[arg(long = "class")]
+        vuln_class: String,
+        /// Anchor asset canonical (the confirmed A)
+        #[arg(long)]
+        asset: Option<String>,
+        /// Anchor finding id (uses its asset)
+        #[arg(long)]
+        finding: Option<String>,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        #[arg(long)]
+        propose: bool,
+    },
+    /// Wave F coverage vocabulary with honest adapter/manual/gap
+    /// status per class (csrf/cors/oauth/jwt/graphql/xxe/
+    /// business-logic/ato/deserialization disclosed, never fake-tested)
+    CoverageVocab { engagement: String },
     /// List engagements
     List {
         #[arg(long)]
@@ -883,6 +963,81 @@ pub fn engagement_command(cli: &Cli, action: &EngagementAction) -> CliResult<u8>
             }
             Ok(0)
         }
+        EngagementAction::Pushback {
+            engagement,
+            note,
+            loaded,
+            skills_compat,
+            report,
+        } => crate::wave_f_cli::pushback_command(
+            cli,
+            engagement,
+            note.as_deref(),
+            loaded,
+            skills_compat,
+            *report,
+        ),
+        EngagementAction::DeepCoverage {
+            engagement,
+            offer,
+            accept,
+            decline,
+            complete,
+            stopping_point,
+            material_change,
+        } => {
+            let action = if *offer {
+                crate::wave_f_cli::DeepAction::Offer {
+                    material_change: *material_change,
+                }
+            } else if *accept {
+                crate::wave_f_cli::DeepAction::Accept
+            } else if *decline {
+                crate::wave_f_cli::DeepAction::Decline
+            } else if *complete {
+                crate::wave_f_cli::DeepAction::Complete
+            } else {
+                crate::wave_f_cli::DeepAction::Show
+            };
+            crate::wave_f_cli::deep_coverage_command(cli, engagement, action, *stopping_point)
+        }
+        EngagementAction::Escalate {
+            engagement,
+            vuln_class,
+            finding,
+            clicks,
+            affected_sampled,
+            affected_total,
+            basis,
+        } => crate::wave_f_cli::escalate_command(
+            cli,
+            engagement,
+            vuln_class,
+            finding.as_deref(),
+            *clicks,
+            *affected_sampled,
+            *affected_total,
+            basis.as_deref(),
+        ),
+        EngagementAction::Siblings {
+            engagement,
+            vuln_class,
+            asset,
+            finding,
+            limit,
+            propose,
+        } => crate::wave_f_cli::siblings_command(
+            cli,
+            engagement,
+            vuln_class,
+            asset.as_deref(),
+            finding.as_deref(),
+            *limit,
+            *propose,
+        ),
+        EngagementAction::CoverageVocab { engagement } => {
+            crate::wave_f_cli::coverage_vocab_command(cli, engagement)
+        }
         EngagementAction::Archive { engagement } => {
             let eng = store.archive_engagement(engagement).map_err(storage_err)?;
             if cli.json {
@@ -1097,6 +1252,15 @@ pub fn graph_command(cli: &Cli, action: &GraphAction) -> CliResult<u8> {
                     }
                     for missing in &chain.missing_proof {
                         println!("  - missing proof: {missing}");
+                    }
+                    if let Some(path) = &chain.methodology_path {
+                        println!(
+                            "  - methodology path {path} ({}-click): minimum proof: {}; stop: {}; quantification: {}",
+                            chain.clicks.unwrap_or(0),
+                            chain.minimum_proof.as_deref().unwrap_or("-"),
+                            chain.stop_condition.as_deref().unwrap_or("-"),
+                            chain.quantification.as_deref().unwrap_or("-")
+                        );
                     }
                 }
             }

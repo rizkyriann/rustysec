@@ -100,6 +100,15 @@ pub struct EngagementData {
     pub pending_pause: Option<(String, String, i64, String)>,
     pub rotation_prompts_due: Vec<String>,
     pub negative_results: u64,
+    /// bb-methodology Wave F Engage state (BM-22/BM-23): latest
+    /// pushback plan/report + deep-coverage state lines.
+    pub pushback_line: Option<String>,
+    pub deep_line: Option<String>,
+    /// Wave D triage gate view: latest gate verdicts for this
+    /// engagement's findings (kind=verdict lines).
+    pub triage_lines: Vec<String>,
+    /// Honest manual/gap coverage classes with open cells.
+    pub gap_support_line: Option<String>,
 }
 
 /// Findings + Wave D knowledge bundle (prioritization/coverage).
@@ -609,6 +618,7 @@ impl Loader {
             None => (None, Vec::new()),
         };
         let mut wave_b = (None, None, None, Vec::new(), None, Vec::new(), 0u64);
+        let mut wave_f: (Option<String>, Option<String>, Vec<String>) = (None, None, Vec::new());
         let (engagement_type, platform, definition_line) = match &chosen {
             Some(name) => match store.get_engagement(name) {
                 Ok(eng) => {
@@ -650,6 +660,43 @@ impl Loader {
                         .engagement_counts(&eng.id)
                         .map(|c| c.negative_results)
                         .unwrap_or(0);
+                    wave_f = {
+                        let pushback = store
+                            .latest_wave_f_record(&eng.id, "pushback-report")
+                            .ok()
+                            .flatten()
+                            .map(|r| format!("pushback reported: {}", r.summary))
+                            .or_else(|| {
+                                store
+                                    .latest_wave_f_record(&eng.id, "pushback-plan")
+                                    .ok()
+                                    .flatten()
+                                    .map(|r| format!("pushback planned: {}", r.summary))
+                            });
+                        let deep = store.deep_coverage_state(&eng.id).ok().map(|state| {
+                            format!("deep-coverage: {state} (D offer/accept, X decline)")
+                        });
+                        let finding_ids: std::collections::BTreeSet<String> = store
+                            .list_engagement_findings(&eng.id, None, 500)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|f| f.id)
+                            .collect();
+                        let triage = store
+                            .list_triage_records(None, None, None)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|r| {
+                                r.finding_id
+                                    .as_ref()
+                                    .is_some_and(|id| finding_ids.contains(id))
+                            })
+                            .rev()
+                            .take(4)
+                            .map(|r| format!("triage {}={} {}", r.kind, r.verdict, r.summary))
+                            .collect();
+                        (pushback, deep, triage)
+                    };
                     wave_b = (
                         Some(eng.phase.clone()),
                         Some(eng.phase_reason.clone()),
@@ -674,6 +721,34 @@ impl Loader {
             rotation_prompts_due,
             negative_results,
         ) = wave_b;
+        let gap_support_line = synthesis.as_ref().and_then(|syn| {
+            let parts: Vec<String> = syn
+                .coverage
+                .by_class
+                .iter()
+                .filter(|(class, (tested, applicable))| {
+                    applicable > tested && !rustysec_core::coverage::class_has_adapter(class)
+                })
+                .map(|(class, (tested, applicable))| {
+                    format!(
+                        "{class} [{}, {} gap]",
+                        rustysec_core::coverage::class_support(class)
+                            .status
+                            .as_str(),
+                        applicable - tested
+                    )
+                })
+                .collect();
+            if parts.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "manual/gap coverage (never fake-tested): {}",
+                    parts.join(", ")
+                ))
+            }
+        });
+        let (pushback_line, deep_line, triage_lines) = wave_f;
         Ok(EngagementData {
             engagements,
             selected: chosen,
@@ -689,6 +764,10 @@ impl Loader {
             pending_pause,
             rotation_prompts_due,
             negative_results,
+            pushback_line,
+            deep_line,
+            triage_lines,
+            gap_support_line,
         })
     }
 

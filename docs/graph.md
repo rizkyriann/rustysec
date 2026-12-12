@@ -29,7 +29,7 @@ rustysec graph prioritize --engagement example   # transparent scores
 Rules that matter:
 
 - Graph writes are deterministic Rust from **pre-cap parser
-  observations** of all 11 adapters, after scope/approval/rate
+  observations** of all 37 adapters, after scope/approval/rate
   gates and evidence storage, before any LLM sees the envelope.
   Blocked and cache-hit executions never write.
 - `--engagement` verifies the run's scope hash against the

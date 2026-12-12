@@ -3388,7 +3388,7 @@ mod tests {
         let verify = store.audit_verify().unwrap();
         assert!(verify.ok, "{verify:?}");
         assert_eq!(verify.pre_chain, 2);
-        assert_eq!(verify.chained, 7); // 0004 genesis + 0005 + 0006 + 0007 + 0008 + 0009 + 0010 migration events
+        assert_eq!(verify.chained, 8); // 0004 genesis + 0005 + 0006 + 0007 + 0008 + 0009 + 0010 + 0011 migration events
         // Idempotent reopen.
         drop(store);
         let store = Store::open(&path).unwrap();

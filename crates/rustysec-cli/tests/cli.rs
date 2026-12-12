@@ -4901,3 +4901,188 @@ fn wave_d_triage_gates_and_platform_report_cli() {
     assert_eq!(out.status.code(), Some(1));
     assert!(stdout(&out).contains("theoretical"), "{}", stdout(&out));
 }
+
+#[test]
+fn wave_f_pushback_deep_escalation_siblings_vocab_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let scope = home.join("scope.toml");
+    std::fs::write(
+        &scope,
+        "name=\"lab\"\nallowlist=[\"example.com\",\"*.example.com\"]\n",
+    )
+    .unwrap();
+    let scope_arg = scope.to_str().unwrap().to_string();
+    let out = run(
+        home,
+        &[
+            "engagement",
+            "new",
+            "--name",
+            "wavef",
+            "--scope-file",
+            &scope_arg,
+            "--type",
+            "bug-bounty",
+            "--platform",
+            "hackerone",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    // Pushback (BM-22): 3 additional hunt skills + re-attack plan;
+    // report is blocked until re-attack + negatives + tested list.
+    let out = run(
+        home,
+        &[
+            "--json",
+            "engagement",
+            "pushback",
+            "wavef",
+            "--note",
+            "find more, look harder",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["pushback_plan"]["skills"].as_array().unwrap().len(), 3);
+    let out = run(home, &["engagement", "pushback", "wavef", "--report"], &[]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "report gate blocks: {}",
+        stdout(&out)
+    );
+    assert!(stdout(&out).contains("BLOCKED"), "{}", stdout(&out));
+
+    // Deep coverage (BM-23): last-stage only, explicit acceptance,
+    // decline after accept is a state-machine error.
+    let out = run(
+        home,
+        &["engagement", "deep-coverage", "wavef", "--offer"],
+        &[],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "not last-stage yet: {}",
+        stderr(&out)
+    );
+    let out = run(
+        home,
+        &[
+            "engagement",
+            "deep-coverage",
+            "wavef",
+            "--offer",
+            "--stopping-point",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("never broadens"), "{}", stdout(&out));
+    let out = run(
+        home,
+        &["engagement", "deep-coverage", "wavef", "--accept"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("accepted"), "{}", stdout(&out));
+    let out = run(
+        home,
+        &["engagement", "deep-coverage", "wavef", "--decline"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "decline needs undecided offer");
+    let out = run(
+        home,
+        &["engagement", "deep-coverage", "wavef", "--complete"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    // Escalation paths + quantification (BM-24): invented numbers
+    // refused, sampled basis recorded.
+    let out = run(
+        home,
+        &[
+            "engagement",
+            "escalate",
+            "wavef",
+            "--class",
+            "idor",
+            "--clicks",
+            "0",
+            "--affected-sampled",
+            "0",
+            "--affected-total",
+            "100000",
+        ],
+        &[],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "invented quantification refused"
+    );
+    let out = run(
+        home,
+        &[
+            "--json",
+            "engagement",
+            "escalate",
+            "wavef",
+            "--class",
+            "xss",
+            "--clicks",
+            "1",
+            "--affected-sampled",
+            "2",
+            "--affected-total",
+            "5000",
+            "--basis",
+            "stored payload visible to all members; 2 own accounts sampled",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["paths"].as_array().unwrap().len(), 2, "XSS->ATO variants");
+    assert_eq!(v["quantification"]["clicks"], 1);
+
+    // Siblings + coverage vocabulary honesty.
+    let out = run(
+        home,
+        &[
+            "engagement",
+            "siblings",
+            "wavef",
+            "--class",
+            "idor",
+            "--asset",
+            "https://example.com/api/orders/42",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("{id}"), "{}", stdout(&out));
+    let out = run(home, &["engagement", "coverage-vocab", "wavef"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    for class in [
+        "csrf",
+        "cors",
+        "oauth",
+        "jwt",
+        "graphql",
+        "xxe",
+        "business-logic",
+        "ato",
+        "deserialization",
+    ] {
+        assert!(text.contains(class), "{class} in vocab: {text}");
+    }
+    assert!(text.contains("never fake-tested"), "{text}");
+}

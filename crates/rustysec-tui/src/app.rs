@@ -206,6 +206,17 @@ pub enum ActionRequest {
         asset_id: String,
         decision: String,
     },
+    /// Wave F pushback protocol (BM-22 parity): queue the
+    /// 3-skill re-attack plan; report gate stays in CLI/storage.
+    PushbackPlan {
+        engagement: String,
+    },
+    /// Wave F deep coverage (BM-23 parity): offer/accept/decline
+    /// through the storage state machine; nothing broadens.
+    DeepCoverage {
+        engagement: String,
+        decision: String,
+    },
 }
 
 /// Destructive-action confirm (§7.4): same discipline as the
@@ -1734,6 +1745,47 @@ impl App {
                                 ActionRequest::InterestPauseDecision {
                                     engagement: selected,
                                     asset_id,
+                                    decision: decision.to_string(),
+                                },
+                                self.last_now_ms,
+                            );
+                        }
+                    }
+                    (Screen::Engagement, 'p') => {
+                        if let Some(selected) = self.engagement.selected.clone() {
+                            return self.open_confirm(
+                                "Pushback protocol".to_string(),
+                                format!(
+                                    "Run pushback for {selected}? Loads 3 additional surface-matched hunt skills and queues re-attack intents on the same surface (scope/accounts/rate unchanged). y confirm · n/Esc keep"
+                                ),
+                                ActionRequest::PushbackPlan {
+                                    engagement: selected,
+                                },
+                                self.last_now_ms,
+                            );
+                        }
+                    }
+                    (Screen::Engagement, 'D') | (Screen::Engagement, 'X') => {
+                        if let Some(selected) = self.engagement.selected.clone() {
+                            // D offers when none/declined/completed,
+                            // accepts when offered; X declines an
+                            // undecided offer. Storage enforces the
+                            // state machine either way (BM-23).
+                            let deep = self.engagement.deep_line.clone().unwrap_or_default();
+                            let decision = if c == 'X' {
+                                "decline"
+                            } else if deep.contains("deep-coverage: offered") {
+                                "accept"
+                            } else {
+                                "offer"
+                            };
+                            return self.open_confirm(
+                                "Deep coverage".to_string(),
+                                format!(
+                                    "Deep coverage '{decision}' for {selected}? Opt-in last-stage only; acceptance never broadens scope/accounts/techniques/rate/RoE. y confirm · n/Esc keep"
+                                ),
+                                ActionRequest::DeepCoverage {
+                                    engagement: selected,
                                     decision: decision.to_string(),
                                 },
                                 self.last_now_ms,

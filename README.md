@@ -310,11 +310,31 @@ rustysec auth forget dvwa-lab
   (HackerOne/Bugcrowd/Intigriti/Immunefi, impact-first, <600
   words, theoretical phrasing blocked), and the finding
   lifecycle extension (duplicate/needs-info/triaged/accepted/
-  paid/disclosed/retracted; migration 0010). See
+  paid/disclosed/retracted; migration 0010). Wave F adds the
+  pushback protocol (`engagement pushback [--report]`: 3 additional
+  surface-matched hunt skills, re-attack intents, documented
+  negatives, concrete tested list — no defensive summary), deep
+  coverage opt-in (`engagement deep-coverage --offer|--accept|
+  --decline`: last-stage only, explicit acceptance that never
+  broadens scope/accounts/techniques/rate/RoE, gap map by trust
+  boundary, ranked passive-first hypotheses, high-impact stop
+  gate, declined = limitations without pressure), escalation/
+  chaining methodology paths (`engagement escalate --class …`:
+  XSS→ATO, IDOR→PII-scale/ATO, SSRF→internal proof,
+  redirect→OAuth, CSRF/CORS/JWT/GraphQL/XXE/business-logic/
+  deserialization — each with minimum sufficient proof, stop
+  condition, prohibited escalation, 0–1-click and sampled-basis
+  affected-user quantification), A→B sibling clusters
+  (`engagement siblings`), and the extended coverage vocabulary
+  (csrf/cors/oauth/jwt/graphql/xxe/business-logic/ato/
+  deserialization with honest adapter/manual-only/gap status,
+  `engagement coverage-vocab`; migration 0011). TUI Engage mirrors
+  mode/define/select/phase/timers/interest pause/pushback/deep/
+  triage. See
   [docs/methodology.md](docs/methodology.md). Bind runs with
   `scan|chat|audit --engagement <name>` (scope-hash mismatch exits 3
   before any provider/tool call).
-- All 11 adapters emit **pre-cap parser observations**; Rust writes
+- All 37 adapters emit **pre-cap parser observations**; Rust writes
   the asset graph (domain/subdomain/host/service/endpoint/parameter/
   technology/file/package), exploration log, and coverage ledger
   deterministically after the policy gate and evidence storage,

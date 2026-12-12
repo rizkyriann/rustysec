@@ -496,6 +496,25 @@ fn draw_engagement(frame: &mut Frame, app: &App, area: Rect) {
         "chains: {} validated / {} unverified (Enter = proof viewer)",
         syn.chains_validated, syn.chains_unverified
     )));
+    // Wave F Engage parity (BM-22/BM-23) + triage gate view.
+    summary.push(Line::from(
+        data.pushback_line
+            .as_deref()
+            .map(sanitize_line)
+            .unwrap_or_else(|| "pushback: none (p = 3-skill re-attack plan)".into()),
+    ));
+    summary.push(Line::from(
+        data.deep_line
+            .as_deref()
+            .map(sanitize_line)
+            .unwrap_or_else(|| "deep-coverage: none".into()),
+    ));
+    if let Some(line) = &data.gap_support_line {
+        summary.push(Line::from(sanitize_line(line)));
+    }
+    for line in data.triage_lines.iter().take(4) {
+        summary.push(Line::from(sanitize_line(line)));
+    }
     if data.engagements.len() > 1 {
         summary.push(Line::from(format!(
             "engagements: {} ([ ] switch)",
@@ -2000,6 +2019,9 @@ fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
         Line::from("Engage: coverage/budget/intent queue/chains; Enter proof viewer;"),
         Line::from(
             "        A approve intent S skip (confirm; intrusive still approve-each); [ ] switch engagement",
+        ),
+        Line::from(
+            "        c/s/l interest pause; p pushback plan; D deep-coverage offer/accept; X decline (confirm)",
         ),
         Line::from("Guided scan form: Tab tools -> auth label; dalfox intrusive approve-each"),
         Line::from("Esc/Ctrl-C              cancel running task; again to exit"),

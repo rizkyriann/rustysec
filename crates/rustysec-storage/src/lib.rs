@@ -17,7 +17,9 @@
 //! first-class rejected/retracted history, discipline gate records;
 //! `discipline` module) + bb-methodology Wave D migration 0010
 //! (triage gate records; finding lifecycle platform states;
-//! `triage` module).
+//! `triage` module) + bb-methodology Wave F migration 0011
+//! (pushback/deep-coverage/escalation/sibling/quantification
+//! records; `wave_f` module).
 //! Cache payloads are redacted envelopes only
 //! (Phase 4 plan §9.3); Phase 6 text writes are redacted before
 //! persist (Phase 6 plan §4.2/§8.2).
@@ -27,11 +29,13 @@ pub mod discipline;
 pub mod graph;
 pub mod phase6;
 pub mod triage;
+pub mod wave_f;
 pub use capture::*;
 pub use discipline::*;
 pub use graph::*;
 pub use phase6::*;
 pub use triage::*;
+pub use wave_f::*;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -39,7 +43,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 10;
+pub const CURRENT_SCHEMA_VERSION: i64 = 11;
 
 /// `prev_hash` of the first hash-chained audit event (Phase 6 plan
 /// §7.1/§8.3): pre-0004 events are unchained and reported honestly as
@@ -1824,6 +1828,42 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), StorageError> {
                     task_id: None,
                     event_type: "schema_migrated".to_string(),
                     detail_redacted_json: "{\"migration\":10}".to_string(),
+                    created_at: rustysec_core::now_rfc3339(),
+                },
+            )?;
+        }
+        tx.commit()?;
+    }
+    if from < 11 {
+        // bb-methodology Wave F (alignment plan §8, BM-22..BM-24):
+        // pushback plans/reports, deep-coverage offer/accept/
+        // decline/complete state, escalation plans, sibling
+        // clusters, quantification records. State machines are
+        // enforced in `wave_f` storage code. Additive only.
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS wave_f_records(
+                 id TEXT PRIMARY KEY,
+                 engagement_id TEXT NOT NULL REFERENCES engagements(id),
+                 kind TEXT NOT NULL, state TEXT NOT NULL,
+                 summary TEXT NOT NULL, detail_json TEXT NOT NULL,
+                 created_at TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS idx_wave_f_records_engagement
+                 ON wave_f_records(engagement_id, kind, created_at);",
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (11, ?1)",
+            params![rustysec_core::now_rfc3339()],
+        )?;
+        if from > 0 {
+            insert_audit_conn(
+                &tx,
+                &AuditEventRow {
+                    id: rustysec_core::new_id("audit"),
+                    session_id: None,
+                    task_id: None,
+                    event_type: "schema_migrated".to_string(),
+                    detail_redacted_json: "{\"migration\":11}".to_string(),
                     created_at: rustysec_core::now_rfc3339(),
                 },
             )?;
