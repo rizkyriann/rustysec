@@ -2128,6 +2128,14 @@ impl HuntStats {
     }
 }
 
+/// Cap a tool timeout at the hunt wall-clock deadline so a long
+/// external tool (e.g. nuclei) cannot run past --max-seconds.
+/// Minimum 1s so the gate still reports a typed timeout.
+fn capped_timeout(configured: Duration, deadline: Instant, now: Instant) -> Duration {
+    let remaining = deadline.saturating_duration_since(now);
+    configured.min(remaining).max(Duration::from_secs(1))
+}
+
 pub struct WorkerContext {
     pub store: Arc<Mutex<Store>>,
     pub engagement_id: String,
@@ -2402,8 +2410,8 @@ pub fn execute_intent(ctx: &WorkerContext, worker: &str, intent: &IntentRow) {
             roots: ctx.roots.clone(),
             scope: Some(ctx.scope.clone()),
             require_scope_for_network_active: true,
-            default_timeout: ctx.default_timeout,
-            max_timeout: ctx.max_timeout,
+            default_timeout: capped_timeout(ctx.default_timeout, ctx.deadline, Instant::now()),
+            max_timeout: capped_timeout(ctx.max_timeout, ctx.deadline, Instant::now()),
             capture_cap_bytes: ctx.capture_cap_bytes,
             rate_limit_per_target_per_minute: ctx.rate_per_second * 60,
             rate_limit_global_per_minute: ctx.rate_per_second * 60,
@@ -5441,5 +5449,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(event, PhaseEvent::CriticalFound);
+    }
+
+    #[test]
+    fn tool_timeout_capped_at_hunt_deadline() {
+        let now = Instant::now();
+        // Long tool timeout is cut to remaining wall-clock.
+        assert_eq!(
+            capped_timeout(Duration::from_secs(900), now + Duration::from_secs(30), now),
+            Duration::from_secs(30)
+        );
+        // Short configured timeout is preserved.
+        assert_eq!(
+            capped_timeout(Duration::from_secs(10), now + Duration::from_secs(30), now),
+            Duration::from_secs(10)
+        );
+        // Past deadline still yields a typed 1s timeout.
+        assert_eq!(
+            capped_timeout(Duration::from_secs(900), now, now),
+            Duration::from_secs(1)
+        );
     }
 }

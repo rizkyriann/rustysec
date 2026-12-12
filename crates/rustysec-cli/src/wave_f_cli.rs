@@ -9,10 +9,11 @@ use crate::phase6_cli::{open_store, storage_err};
 use crate::{Cli, CliError, CliResult};
 use rustysec_core::coverage::{KNOWN_VULN_CLASSES, class_support};
 use rustysec_core::wave_f::{
-    DeepAcceptance, GapCell, Quantification, TestedEntry, deep_coverage_eligibility,
-    deep_coverage_offer, deep_declined_limitations, escalation_paths_for, gap_map,
-    high_impact_stop, is_pushback, pushback_plan, pushback_report_gate, ranked_hypotheses,
-    sibling_cluster, validate_deep_acceptance, validate_quantification,
+    DeepAcceptance, ESCALATION_PATHS, GapCell, Quantification, TestedEntry,
+    deep_coverage_eligibility, deep_coverage_offer, deep_declined_limitations,
+    escalation_paths_for, gap_map, high_impact_stop, is_pushback, pushback_plan,
+    pushback_report_gate, ranked_hypotheses, sibling_cluster, validate_deep_acceptance,
+    validate_quantification,
 };
 use rustysec_storage::{IntentProposal, Store};
 use std::collections::{BTreeMap, BTreeSet};
@@ -540,11 +541,14 @@ pub fn escalate_command(
     let eng = store.get_engagement(engagement).map_err(storage_err)?;
     let paths = escalation_paths_for(class);
     if paths.is_empty() {
+        let mut known: Vec<&str> = ESCALATION_PATHS.iter().map(|p| p.from_class).collect();
+        known.sort_unstable();
+        known.dedup();
         return Err(CliError::new(
             2,
             format!(
-                "no methodology escalation path for class '{class}' (known: {})",
-                KNOWN_VULN_CLASSES.join(", ")
+                "no methodology escalation path for class '{class}' (classes with paths: {})",
+                known.join(", ")
             ),
         ));
     }
