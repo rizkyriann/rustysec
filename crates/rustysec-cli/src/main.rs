@@ -13,6 +13,7 @@ mod phase11_cli;
 mod phase6_cli;
 mod phase8_cli;
 mod proxy_cli;
+mod skills_install;
 #[cfg(feature = "tui")]
 mod tui_backend;
 
@@ -471,6 +472,40 @@ enum SkillsAction {
         /// Trust project .rustysec/skills for this listing
         #[arg(long = "trust-project-skills")]
         trust_project_skills: bool,
+    },
+    /// Install a skill collection from a git URL or local path and
+    /// register it in the user config (no manual config editing).
+    /// Git collections are cloned under ~/.config/rustysec/skills/;
+    /// reinstalling updates with git pull --ff-only. Installing is an
+    /// explicit operator action and registers the collection as
+    /// trusted — review the source first.
+    Install {
+        /// Git URL (https://, ssh://, git@host:…) or existing local path
+        source: String,
+        /// Collection name (default: derived from the source)
+        #[arg(long)]
+        name: Option<String>,
+        /// Force Claude-style compat loading (default: auto-detect)
+        #[arg(long, conflicts_with = "native")]
+        compat: bool,
+        /// Force native strict loading (default: auto-detect)
+        #[arg(long)]
+        native: bool,
+        /// Replace an existing collection with the same name
+        #[arg(long)]
+        force: bool,
+    },
+    /// Unregister an installed collection; a managed clone's files
+    /// are deleted only with confirmation or --yes. Local paths are
+    /// never deleted.
+    Remove {
+        name: String,
+        /// Delete the managed clone without prompting
+        #[arg(long)]
+        yes: bool,
+        /// Only unregister; keep managed clone files
+        #[arg(long, conflicts_with = "yes")]
+        keep_files: bool,
     },
     /// Show one skill's metadata and issues
     Show {
@@ -2155,7 +2190,29 @@ fn resolve_instructions(cli: &Cli, loaded: &Loaded) -> CliResult<rustysec_skills
     ))
 }
 
+fn skills_install_context(cli: &Cli, loaded: &Loaded) -> skills_install::InstallContext {
+    let config_path = cli
+        .config
+        .clone()
+        .unwrap_or_else(|| loaded.paths.user_config.clone());
+    skills_install::InstallContext::new(config_path, available_tool_names(&loaded.config))
+}
+
 fn skills_command(cli: &Cli, action: &SkillsAction) -> CliResult<u8> {
+    // `skills install --config <new>` creates the config it registers
+    // into; other commands keep failing on a missing explicit config.
+    if matches!(action, SkillsAction::Install { .. })
+        && let Some(config) = &cli.config
+        && !config.exists()
+    {
+        if let Some(parent) = config.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                CliError::new(2, format!("cannot create {}: {e}", parent.display()))
+            })?;
+        }
+        std::fs::write(config, "")
+            .map_err(|e| CliError::new(2, format!("cannot create {}: {e}", config.display())))?;
+    }
     let loaded = load_config(cli)?;
     require_valid(&loaded)?;
     match action {
@@ -2166,6 +2223,13 @@ fn skills_command(cli: &Cli, action: &SkillsAction) -> CliResult<u8> {
             trust_project_skills,
         } => {
             let index = scan_skills(&loaded, skills_dirs, skills_compat, *trust_project_skills)?;
+            let install_ctx = skills_install_context(cli, &loaded);
+            let installed = skills_install::installed_collections(
+                &install_ctx,
+                &loaded.config.skills.dirs,
+                &loaded.config.skills.compat_dirs,
+            )
+            .map_err(|e| CliError::new(2, e))?;
             if cli.json {
                 let skills: Vec<serde_json::Value> = index
                     .entries
@@ -2189,6 +2253,7 @@ fn skills_command(cli: &Cli, action: &SkillsAction) -> CliResult<u8> {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
+                        "installed_collections": installed,
                         "skills": skills,
                         "dirs": index.roots_scanned.iter().map(|(p, s, t, compat)| serde_json::json!({
                             "path": p.display().to_string(), "source": s.as_str(), "trust": t.as_str(), "compat": compat
@@ -2197,6 +2262,24 @@ fn skills_command(cli: &Cli, action: &SkillsAction) -> CliResult<u8> {
                     .unwrap()
                 );
                 return Ok(0);
+            }
+            if !installed.is_empty() {
+                println!("installed collections:");
+                for collection in &installed {
+                    println!(
+                        "  {:<28} {:<7} {:<8} {} ({})",
+                        collection.name,
+                        collection.mode.as_str(),
+                        if collection.managed {
+                            "managed"
+                        } else {
+                            "local"
+                        },
+                        collection.path.display(),
+                        collection.source
+                    );
+                }
+                println!();
             }
             if index.entries.is_empty() {
                 println!("no skills found");
@@ -2210,7 +2293,7 @@ fn skills_command(cli: &Cli, action: &SkillsAction) -> CliResult<u8> {
                     );
                 }
                 println!(
-                    "Add your SKILL.md skills to ~/.config/rustysec/skills/<category>/<name>/ or pass --skills-dir <path>. See skills/README.md for the contract."
+                    "Install a collection with `rustysec skills install <git-url|local-path>`, or add SKILL.md skills under ~/.config/rustysec/skills/<category>/<name>/."
                 );
                 return Ok(0);
             }
@@ -2251,6 +2334,112 @@ fn skills_command(cli: &Cli, action: &SkillsAction) -> CliResult<u8> {
                 "\n{} skill(s): {valid} valid, {compat} compat, {unavailable} unavailable, {invalid} invalid, {untrusted} untrusted, {shadowed} shadowed",
                 index.entries.len()
             );
+            Ok(0)
+        }
+        SkillsAction::Install {
+            source,
+            name,
+            compat,
+            native,
+            force,
+        } => {
+            let ctx = skills_install_context(cli, &loaded);
+            let mode = if *compat {
+                Some(skills_install::CollectionMode::Compat)
+            } else if *native {
+                Some(skills_install::CollectionMode::Native)
+            } else {
+                None
+            };
+            let outcome = skills_install::install(
+                &ctx,
+                &skills_install::InstallRequest {
+                    source: source.clone(),
+                    name: name.clone(),
+                    mode,
+                    force: *force,
+                },
+            )
+            .map_err(|e| CliError::new(2, e))?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "action": outcome.action,
+                        "collection": outcome.collection,
+                        "counts": outcome.counts,
+                        "config": ctx.config_path.display().to_string(),
+                        "config_backup": outcome.config_backup.map(|p| p.display().to_string()),
+                        "trusted": true,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                println!(
+                    "{} {} ({}, {}) -> {}",
+                    outcome.action,
+                    outcome.collection.name,
+                    outcome.collection.mode.as_str(),
+                    if outcome.collection.managed {
+                        "managed clone"
+                    } else {
+                        "local path"
+                    },
+                    outcome.collection.path.display()
+                );
+                println!(
+                    "skills: {} valid, {} compat, {} unavailable, {} invalid",
+                    outcome.counts.valid,
+                    outcome.counts.compat,
+                    outcome.counts.unavailable,
+                    outcome.counts.invalid
+                );
+                println!(
+                    "registered as trusted in {} (explicit install; review the source — skill text shapes model behavior but cannot widen scope/approvals)",
+                    ctx.config_path.display()
+                );
+                if let Some(backup) = &outcome.config_backup {
+                    println!("previous config backed up to {}", backup.display());
+                }
+                println!("verify anytime with: rustysec skills list");
+            }
+            Ok(0)
+        }
+        SkillsAction::Remove {
+            name,
+            yes,
+            keep_files,
+        } => {
+            let ctx = skills_install_context(cli, &loaded);
+            let outcome = skills_install::remove(&ctx, name, *yes, *keep_files)
+                .map_err(|e| CliError::new(2, e))?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "removed": outcome.collection,
+                        "files_deleted": outcome.files_deleted,
+                        "config_backup": outcome.config_backup.map(|p| p.display().to_string()),
+                    }))
+                    .unwrap()
+                );
+            } else {
+                println!(
+                    "unregistered {} ({})",
+                    outcome.collection.name,
+                    outcome.collection.path.display()
+                );
+                if outcome.files_deleted {
+                    println!("managed clone files deleted");
+                } else if outcome.collection.managed {
+                    println!("managed clone files kept");
+                } else {
+                    println!("local collection files untouched");
+                }
+                if let Some(backup) = &outcome.config_backup {
+                    println!("previous config backed up to {}", backup.display());
+                }
+            }
             Ok(0)
         }
         SkillsAction::Show {

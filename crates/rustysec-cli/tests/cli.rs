@@ -3693,3 +3693,64 @@ fn phase11_wave_f_chains_prioritize_report_synthesis() {
     );
     assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
 }
+
+#[test]
+fn skills_install_local_path_registers_without_config_editing() {
+    let dir = tempfile::tempdir().unwrap();
+    let collection = dir.path().join("bug-bounty-skill");
+    let skill = collection.join("playbooks/hunt-ssrf");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: hunt-ssrf\ndescription: Hunt SSRF in in-scope targets.\n---\n\n# Hunt SSRF\n",
+    )
+    .unwrap();
+    let source = collection.display().to_string();
+
+    // No config exists yet; install creates and registers into it.
+    let out = run(dir.path(), &["skills", "install", &source], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("installed bug-bounty-skill (compat"),
+        "{text}"
+    );
+    assert!(text.contains("1 compat"), "{text}");
+    let config = std::fs::read_to_string(dir.path().join(".config/rustysec/config.toml")).unwrap();
+    assert!(config.contains("compat_dirs"), "{config}");
+    assert!(config.contains("bug-bounty-skill"), "{config}");
+
+    // Idempotent reinstall + list shows the installed collection.
+    let out = run(dir.path(), &["skills", "install", &source], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("already-registered"),
+        "{}",
+        stdout(&out)
+    );
+    let out = run(dir.path(), &["skills", "list"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("installed collections:"), "{text}");
+    assert!(text.contains("hunt-ssrf"), "{text}");
+
+    // Remove unregisters; local files stay.
+    let out = run(dir.path(), &["skills", "remove", "bug-bounty-skill"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(skill.join("SKILL.md").exists());
+    let config = std::fs::read_to_string(dir.path().join(".config/rustysec/config.toml")).unwrap();
+    assert!(!config.contains("bug-bounty-skill"), "{config}");
+
+    // Bad git URLs are rejected before any clone attempt.
+    let out = run(
+        dir.path(),
+        &["skills", "install", "https://user:pass@example.com/a/b.git"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        stderr(&out).contains("embedded credentials"),
+        "{}",
+        stderr(&out)
+    );
+}

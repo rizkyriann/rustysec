@@ -102,6 +102,11 @@ stable absolute cost per task. See
 
 - Discovers, validates, and routes your existing `SKILL.md` skills by
   metadata; only routed skill bodies (or section slices) enter context.
+- **One-command install**: `skills install <git-url|local-path>` clones
+  (argv-only git, validated URL) or registers in place, auto-detects
+  compat vs native, validates, and updates the user config
+  idempotently with a `.bak` backup; `skills remove` unregisters and
+  deletes only managed clones with confirmation/`--yes`.
 - **Compatibility adapter** for Claude-style collections (`name` +
   `description` frontmatter): opt-in per directory via `--skills-compat`,
   metadata derived deterministically and disclosed, files never modified.
@@ -455,11 +460,18 @@ rustysec --scope lab-scope.toml findings validate <id> \
 rustysec --scope lab-scope.toml findings validate <id> \
   --auth dvwa-lab --yes       # approve this single probe run
 
-# Your skills, native or Claude-style compat
-rustysec skills validate --skills-dir ~/my-skills
+# Your skills, native or Claude-style compat — install registers the
+# collection in your user config, no manual config editing. Git URLs
+# are cloned to ~/.config/rustysec/skills/<name> (reinstall = pull
+# --ff-only); local paths are registered in place and never deleted.
+# Compat vs native is auto-detected from frontmatter. Installing is an
+# explicit operator action and registers the collection as trusted.
+rustysec skills install https://github.com/rizkyriann/bug-bounty-skill.git
+rustysec skills install ~/my-skills --name mine
+rustysec skills list            # installed collections + discovered skills
+rustysec skills remove bug-bounty-skill --yes   # managed clone: also delete files
 rustysec skills validate --skills-compat ~/bug-bounty-skill
-rustysec --mode bug-bounty --scope scope.toml \
-  chat --skills-compat ~/bug-bounty-skill "hunt SSRF"
+rustysec --mode bug-bounty --scope scope.toml chat "hunt SSRF"
 
 # Phase 10 Wave D: knowledge layer (offline, deterministic)
 rustysec skills show hunt-ssrf --skills-compat ~/bug-bounty-skill  # reference index
