@@ -15,6 +15,7 @@ mod phase6_cli;
 mod phase8_cli;
 mod proxy_cli;
 mod skills_install;
+mod triage_cli;
 #[cfg(feature = "tui")]
 mod tui_backend;
 
@@ -420,6 +421,14 @@ enum Command {
     Discipline {
         #[command(subcommand)]
         action: discipline_cli::DisciplineAction,
+    },
+    /// Triage gates (bb-methodology Wave D, BM-15..BM-18):
+    /// 7-Question Gate, pre-submission gates, Pre-Severity,
+    /// never-submit classification, evidence hygiene, platform
+    /// reports, submittable aggregate (offline)
+    Triage {
+        #[command(subcommand)]
+        action: triage_cli::TriageAction,
     },
     /// Explicit long-term memory: list/show/add/forget (offline)
     Memory {
@@ -842,6 +851,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
         Some(Command::Findings { action }) => phase6_cli::findings_command(cli, action),
         Some(Command::Candidate { action }) => discipline_cli::candidate_command(cli, action),
         Some(Command::Discipline { action }) => discipline_cli::discipline_command(cli, action),
+        Some(Command::Triage { action }) => triage_cli::triage_command(cli, action),
         Some(Command::Memory { action }) => phase6_cli::memory_command(cli, action),
         Some(Command::Data { action }) => phase6_cli::data_command(cli, action),
         Some(Command::Report { args, action }) => match action {

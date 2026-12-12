@@ -10,6 +10,7 @@ pub mod cvss;
 pub mod knowledge;
 pub mod model;
 pub mod narrative;
+pub mod platform;
 pub mod remediation;
 pub mod render;
 pub mod synthesis;

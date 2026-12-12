@@ -280,7 +280,20 @@ rustysec auth forget dvwa-lab
   well-formed `{}` retest (`bypass_probe`), typed iteration
   accounting (expected vs actual, shortfall disclosed), and the
   candidate state machine (`rustysec candidate new|advance|reject|retract`;
-  rejected/retracted first-class, migration 0009). See
+  rejected/retracted first-class, migration 0009). Wave D adds the
+  Phase 5 triage gates that block submittable status
+  (`rustysec triage seven-question|gates|pre-severity|classify|hygiene|har|report|submittable`):
+  ordered structured 7-Question Gate (Q6 downgrades), four
+  pre-submission gates, Pre-Severity with ≥2 reproductions on
+  ≥2 stacks for Critical/High (paste-ready commands, Python
+  alternative for fragile curl), mode/program-aware
+  never-submit/chain-required table, evidence hygiene gate with
+  HAR sanitization verified by search + numbered filenames +
+  five-step pattern, platform-shaped reports
+  (HackerOne/Bugcrowd/Intigriti/Immunefi, impact-first, <600
+  words, theoretical phrasing blocked), and the finding
+  lifecycle extension (duplicate/needs-info/triaged/accepted/
+  paid/disclosed/retracted; migration 0010). See
   [docs/methodology.md](docs/methodology.md). Bind runs with
   `scan|chat|audit --engagement <name>` (scope-hash mismatch exits 3
   before any provider/tool call).

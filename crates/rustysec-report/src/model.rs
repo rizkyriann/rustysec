@@ -538,8 +538,17 @@ fn to_report_finding(
             row.id
         ));
     }
-    if matches!(row.status.as_str(), "validated" | "reported" | "resolved")
-        && row.evidence_ids.is_empty()
+    if matches!(
+        row.status.as_str(),
+        "validated"
+            | "reported"
+            | "needs-info"
+            | "triaged"
+            | "accepted"
+            | "paid"
+            | "disclosed"
+            | "resolved"
+    ) && row.evidence_ids.is_empty()
     {
         completeness.errors.push(format!(
             "{}: status '{}' without evidence_ids cannot be presented as confirmed (FR-SEC-5)",
@@ -695,7 +704,12 @@ pub fn assemble(data: ReportData, opts: &ReportOptions) -> Report {
     let mut fp_rows: Vec<&FindingRow> = Vec::new();
     for row in &data.findings {
         match row.status.as_str() {
-            "rejected-false-positive" if !opts.include_false_positives && !opts.status_override => {
+            // Wave D: duplicate/retracted are summarized with
+            // their notes (retraction appendix), not detailed as
+            // live findings, unless explicitly included.
+            "rejected-false-positive" | "duplicate" | "retracted"
+                if !opts.include_false_positives && !opts.status_override =>
+            {
                 fp_rows.push(row)
             }
             "candidate" | "unverified" if !opts.status_override => appendix_rows.push(row),
@@ -741,6 +755,8 @@ pub fn assemble(data: ReportData, opts: &ReportOptions) -> Report {
                 asset: redact(&r.asset),
                 notes: detail
                     .get("false_positive_notes")
+                    .or_else(|| detail.get("duplicate_notes"))
+                    .or_else(|| detail.get("retracted_notes"))
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string()),
             }

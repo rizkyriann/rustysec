@@ -4623,3 +4623,281 @@ fn wave_c_candidate_and_discipline_cli() {
     );
     assert_eq!(v["discipline_records"].as_array().unwrap().len(), 2);
 }
+
+#[test]
+fn wave_d_triage_gates_and_platform_report_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let write = |name: &str, content: &str| {
+        let path = home.join(name);
+        std::fs::write(&path, content).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+
+    // Candidate walked to chain-proven; 7q-passed is blocked
+    // until a passing 7-Question record exists (BM-15).
+    let out = run(
+        home,
+        &[
+            "--json",
+            "candidate",
+            "new",
+            "--title",
+            "IDOR on /orders",
+            "--class",
+            "idor",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let id = v["id"].as_str().unwrap().to_string();
+    for state in ["signal", "reproduced", "chain-proven"] {
+        let out = run(
+            home,
+            &["candidate", "advance", &id, state, "--evidence", "ev_1"],
+            &[],
+        );
+        assert_eq!(out.status.code(), Some(0), "{state}: {}", stderr(&out));
+    }
+    let out = run(
+        home,
+        &[
+            "candidate",
+            "advance",
+            &id,
+            "7q-passed",
+            "--evidence",
+            "ev_1",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "7Q record required");
+    assert!(stderr(&out).contains("7-Question"), "{}", stderr(&out));
+
+    // Classify: open redirect held as context in BB mode.
+    let out = run(
+        home,
+        &[
+            "--json",
+            "triage",
+            "classify",
+            "--class",
+            "open-redirect",
+            "--title",
+            "Open redirect on /login",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["disposition"], "chain-required");
+
+    // Submittable bundle: all gates pass at High with two stacks.
+    let bundle = write(
+        "bundle.json",
+        r#"{
+          "seven_question": {
+            "claimed_severity": "high",
+            "q1": {"setup": "own free account", "request": "GET /api/users/456/orders HTTP/1.1",
+                   "result": "read victim orders", "impact": "mass PII read",
+                   "cost_minutes": 5, "cost_capital": "$0", "preconditions": ["free account"]},
+            "q2_impact_accepted": true, "q3_in_scope_asset": true,
+            "q4_access": "realistic", "q5_searched": ["hacktivity"],
+            "q6_proof_beyond_theoretical": true, "q6_proof_ref": "ev_1"
+          },
+          "pre_submission": {
+            "reality": {"real_http_confirmed": true, "in_scope_checked": true,
+                        "reproducible_fresh_session": true, "evidence_ready": true},
+            "impact": {"attacker_gain_answered": true, "more_than_nonsensitive_data": true,
+                       "real_victim": true, "not_unlikely_victim_action": true},
+            "deduplication": {"searched_disclosed_reports": true, "searched_github_issues": true,
+                              "read_recent_disclosed": true, "checked_known_issue_docs": true,
+                              "searched_web": true},
+            "report_quality": {"title_formula": true, "paste_ready_steps": true,
+                               "evidence_of_impact": true, "severity_matches": true,
+                               "remediation_1_2_sentences": true, "no_theoretical_phrasing": true}
+          },
+          "pre_severity": {
+            "claimed_severity": "high", "full_chain_validated": true,
+            "attacker_gain": "attacker reads any customer order history",
+            "reproductions": [
+              {"stack": "curl", "command": "curl -s 'https://example.com/api/users/456/orders'", "succeeded": true},
+              {"stack": "python-requests", "command": "python3 repro.py", "succeeded": true}
+            ],
+            "remaining_gates_checked": true
+          },
+          "classify": {"vuln_class": "idor", "title": "IDOR on /orders",
+                       "engagement_type": "bug-bounty"},
+          "evidence_text": "GET /api/users/456/orders\nAuthorization: Bearer <redacted>\nx-request-id: req-1",
+          "platform": "hackerone",
+          "platform_report": {
+            "vuln_class": "IDOR", "endpoint": "/api/users/{id}/orders",
+            "attacker_role": "authenticated user",
+            "impact": "read any customer order history",
+            "victim_scope": "for all registered users",
+            "impact_sentence": "An authenticated attacker can read any customer order history by changing the user_id parameter.",
+            "request": "GET /api/users/456/orders HTTP/1.1\nHost: example.com",
+            "response": "{\"orders\":[{\"id\":789}]}",
+            "quantified_impact": "All 100000 registered users are exposed to any free account.",
+            "severity": "high",
+            "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N",
+            "remediation": "Add server-side ownership verification. Return 403 on mismatch.",
+            "evidence_filenames": ["04-step2-idor-orders.png"]
+          }
+        }"#,
+    );
+    let out = run(
+        home,
+        &[
+            "--json",
+            "triage",
+            "submittable",
+            "--file",
+            &bundle,
+            "--candidate",
+            &id,
+        ],
+        &[],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{} {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["submittable"], true, "{v}");
+    assert_eq!(v["effective_severity"], "high");
+
+    // Now 7q-passed and report-ready advance on the records.
+    for state in ["7q-passed", "report-ready"] {
+        let out = run(
+            home,
+            &["candidate", "advance", &id, state, "--evidence", "ev_1"],
+            &[],
+        );
+        assert_eq!(out.status.code(), Some(0), "{state}: {}", stderr(&out));
+    }
+    let out = run(
+        home,
+        &["--json", "triage", "records", "--candidate", &id],
+        &[],
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert!(v.as_array().unwrap().len() >= 2, "{v}");
+
+    // Hygiene + HAR + filename + steps.
+    let evidence = write(
+        "evidence.txt",
+        "Cookie: PHPSESSID=synthetic-session-1\nx-request-id: req-9\n",
+    );
+    let redacted = home.join("redacted.txt");
+    let out = run(
+        home,
+        &[
+            "triage",
+            "hygiene",
+            "--file",
+            &evidence,
+            "--out",
+            redacted.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = std::fs::read_to_string(&redacted).unwrap();
+    assert!(!text.contains("synthetic-session-1"), "{text}");
+    assert!(text.contains("req-9"), "{text}");
+    let out = run(
+        home,
+        &["triage", "hygiene", "--file", &evidence, "--check-only"],
+        &[],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "check-only fails on raw secrets"
+    );
+
+    let har = write(
+        "capture.har",
+        r#"{"log":{"entries":[{"request":{"method":"GET","url":"https://example.com/x",
+          "headers":[{"name":"Authorization","value":"Bearer abcdef1234567890"}],
+          "cookies":[{"name":"sid","value":"synthetic-session-9"}]},
+          "response":{"status":200,"headers":[],"cookies":[],"content":{"text":"ok"}}}]}}"#,
+    );
+    let har_out = home.join("capture.sanitized.har");
+    let out = run(
+        home,
+        &[
+            "triage",
+            "har",
+            "--file",
+            &har,
+            "--out",
+            har_out.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = std::fs::read_to_string(&har_out).unwrap();
+    assert!(!text.contains("synthetic-session-9"), "{text}");
+    assert!(!text.contains("abcdef1234567890"), "{text}");
+
+    let out = run(
+        home,
+        &[
+            "triage",
+            "filename",
+            "--finding",
+            "4",
+            "--step",
+            "2",
+            "--description",
+            "IDOR orders response",
+        ],
+        &[],
+    );
+    assert!(stdout(&out).contains("04-step2-idor-orders-response.png"));
+    let out = run(
+        home,
+        &[
+            "triage",
+            "steps",
+            "--present",
+            "pre,bug,post-negative,post-positive,out-of-band",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let out = run(home, &["triage", "steps", "--present", "pre,bug"], &[]);
+    assert_eq!(out.status.code(), Some(1));
+
+    // Platform report: theoretical phrasing blocked.
+    let report = write(
+        "report.json",
+        r#"{"vuln_class":"IDOR","endpoint":"/api/users/{id}/orders",
+            "attacker_role":"authenticated user","impact":"read orders",
+            "victim_scope":"for all users",
+            "impact_sentence":"An attacker can read orders.",
+            "request":"GET /api/users/456/orders HTTP/1.1","response":"{}",
+            "quantified_impact":"This could potentially allow access to 1000 records.",
+            "severity":"medium","remediation":"Add ownership checks."}"#,
+    );
+    let out = run(
+        home,
+        &[
+            "triage",
+            "report",
+            "--platform",
+            "hackerone",
+            "--file",
+            &report,
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stdout(&out).contains("theoretical"), "{}", stdout(&out));
+}

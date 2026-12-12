@@ -242,6 +242,27 @@ impl Store {
             input.original_signal = candidate.original_signal.clone();
         }
         validate_candidate_transition(from, to, &input).map_err(validation)?;
+        // Wave D (BM-15): 7q-passed requires a passing recorded
+        // 7-Question Gate for this candidate; report-ready
+        // requires a passing submittable aggregate. An evidence
+        // reference alone no longer advances either step.
+        match to {
+            CandidateState::SevenQPassed
+                if !self.latest_triage_passes(&candidate.id, "seven-question")? =>
+            {
+                return Err(validation(
+                    "7q-passed requires a passing 7-Question Gate record for this candidate                      (run `rustysec triage seven-question --file <answers.json> --candidate <id>`);                      opinion never advances a candidate (BM-15)",
+                ));
+            }
+            CandidateState::ReportReady
+                if !self.latest_triage_passes(&candidate.id, "submittable")? =>
+            {
+                return Err(validation(
+                    "report-ready requires a passing submittable aggregate for this candidate                      (run `rustysec triage submittable --file <bundle.json> --candidate <id>`:                      7Q + four gates + Pre-Severity + class + hygiene + platform shape, BM-15)",
+                ));
+            }
+            _ => {}
+        }
         let now = rustysec_core::now_rfc3339();
         let transition = CandidateTransitionRow {
             id: rustysec_core::new_id("ctrans"),

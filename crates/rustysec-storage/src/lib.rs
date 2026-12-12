@@ -15,7 +15,9 @@
 //! pauses, intent phase/note/skill-slice columns; `graph` module) +
 //! bb-methodology Wave C migration 0009 (candidate state machine with
 //! first-class rejected/retracted history, discipline gate records;
-//! `discipline` module).
+//! `discipline` module) + bb-methodology Wave D migration 0010
+//! (triage gate records; finding lifecycle platform states;
+//! `triage` module).
 //! Cache payloads are redacted envelopes only
 //! (Phase 4 plan §9.3); Phase 6 text writes are redacted before
 //! persist (Phase 6 plan §4.2/§8.2).
@@ -24,10 +26,12 @@ pub mod capture;
 pub mod discipline;
 pub mod graph;
 pub mod phase6;
+pub mod triage;
 pub use capture::*;
 pub use discipline::*;
 pub use graph::*;
 pub use phase6::*;
+pub use triage::*;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -35,7 +39,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 9;
+pub const CURRENT_SCHEMA_VERSION: i64 = 10;
 
 /// `prev_hash` of the first hash-chained audit event (Phase 6 plan
 /// §7.1/§8.3): pre-0004 events are unchained and reported honestly as
@@ -1780,6 +1784,46 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), StorageError> {
                     task_id: None,
                     event_type: "schema_migrated".to_string(),
                     detail_redacted_json: "{\"migration\":9}".to_string(),
+                    created_at: rustysec_core::now_rfc3339(),
+                },
+            )?;
+        }
+        tx.commit()?;
+    }
+    if from < 10 {
+        // bb-methodology Wave D (alignment plan §6, BM-15..BM-18):
+        // triage gate records. The finding lifecycle platform
+        // states (duplicate/needs-info/triaged/accepted/paid/
+        // disclosed/retracted) are status values validated in
+        // Rust (phase6), so no findings-table change is needed.
+        // Additive only.
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS triage_records(
+                 id TEXT PRIMARY KEY,
+                 candidate_id TEXT REFERENCES candidates(id),
+                 finding_id TEXT REFERENCES findings(id),
+                 kind TEXT NOT NULL, verdict TEXT NOT NULL,
+                 summary TEXT NOT NULL, detail_json TEXT NOT NULL,
+                 created_at TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS idx_triage_records_candidate
+                 ON triage_records(candidate_id, kind, created_at);
+             CREATE INDEX IF NOT EXISTS idx_triage_records_finding
+                 ON triage_records(finding_id, kind, created_at);",
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (10, ?1)",
+            params![rustysec_core::now_rfc3339()],
+        )?;
+        if from > 0 {
+            insert_audit_conn(
+                &tx,
+                &AuditEventRow {
+                    id: rustysec_core::new_id("audit"),
+                    session_id: None,
+                    task_id: None,
+                    event_type: "schema_migrated".to_string(),
+                    detail_redacted_json: "{\"migration\":10}".to_string(),
                     created_at: rustysec_core::now_rfc3339(),
                 },
             )?;

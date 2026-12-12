@@ -1,11 +1,11 @@
-# bb-methodology alignment — Waves A+B+C (mode/program/session; 5-phase planner, timers, interest pause; discipline gates)
+# bb-methodology alignment — Waves A+B+C+D (mode/program/session; 5-phase planner, timers, interest pause; discipline gates; triage/evidence/platform reporting)
 
-Plan: `docs/bb-methodology-alignment-plan.md` §3–§5 (BM-1…BM-14, approved).
+Plan: `docs/bb-methodology-alignment-plan.md` §3–§6 (BM-1…BM-18, approved).
 Methodology source is the operator's own `bb-methodology` skill; skill
 files are read-only inputs and are never modified. Safety precedence
 (plan §2): written program scope/RoE first, then RustySec invariants;
 minimum sufficient non-destructive proof overrides maximum-impact
-escalation. Waves D–F are not built yet.
+escalation. Waves E–F are not built yet.
 
 ## Engagement type gate (BM-1/BM-2)
 
@@ -327,10 +327,109 @@ required per forward step (storage enforces; no caller can skip).
 date) — there is no delete, and terminal states never resurrect
 (a revived idea is a new candidate). Gate verdicts persisted with
 `--candidate/--finding` land in `discipline_records`
-(`rustysec discipline records`). The candidate lifecycle is
-separate from finding status until Wave D maps them; `7q-passed`
-currently records the operator's gate evidence reference (the 7Q
-gate itself is Wave D).
+(`rustysec discipline records`). Wave D maps candidate states to
+finding statuses and enforces `7q-passed`/`report-ready` against
+recorded triage gate verdicts (below).
+
+
+## Triage, evidence hygiene, platform reporting (Wave D, BM-15…BM-18, migration 0010)
+
+Phase 5 gates block submittable status until validation passes.
+Failures kill or downgrade the finding, never the engagement;
+coverage continues. All checks are deterministic Rust, offline,
+zero LLM calls (`rustysec-core::triage`, `rustysec-report::platform`).
+
+```sh
+rustysec triage seven-question --file answers.json --candidate <id>
+rustysec triage gates --file gates.json --candidate <id>
+rustysec triage pre-severity --file presev.json --candidate <id>
+rustysec triage classify --class open-redirect --title "Open redirect on /login"
+rustysec triage hygiene --file evidence.txt --out evidence.redacted.txt --keep attacker@example.com
+rustysec triage har --file capture.har --out capture.sanitized.har
+rustysec triage filename --finding 4 --step 2 --description "idor orders response"
+rustysec triage steps --present pre,bug,post-negative,post-positive,out-of-band
+rustysec triage report --platform hackerone --file report.json --out report.md
+rustysec triage submittable --file bundle.json --candidate <id>
+rustysec triage records --candidate <id>
+```
+
+- **7-Question Gate** as structured fields, asked in order with
+  short-circuit (a Q1 kill never evaluates Q2–Q7; the verdict
+  lists evaluated questions). Q1 is the attacker template
+  (setup / exact HTTP request / result / impact / cost; 5-minute
+  time-box prompt, >2 simultaneous preconditions kill). Q6
+  failure downgrades one band where lesser proven impact
+  remains, kills otherwise (30-minute PoC rabbit-hole signal).
+  Q7 consults the never-submit classification.
+- **Four pre-submission gates** in sequence, all must pass:
+  Reality (30 s), Impact (2 min), Deduplication (5 min), Report
+  Quality (10 min), each a typed checklist with named missing
+  items.
+- **Pre-Severity Gate + multi-tool reproduction** for
+  Critical/High: full chain validated, one concrete
+  attacker-gain sentence (theoretical phrasing refused), chain
+  reproduced ≥2 times on ≥2 independent stacks (two curl runs
+  are one stack), paste-ready commands (placeholders refused;
+  Python alternative required when curl is fragile, generated
+  with the session read from the triager's environment),
+  remaining gates checked, program severity caps applied.
+  Failure downgrades the claim below High (capped at Medium) —
+  it never invites more impact to earn the label back.
+- **Never-submit / chain-required table**, mode/program aware:
+  program ineligible classes always win; chain-required classes
+  (open redirect, clickjacking, CORS, CSRF, DNS-only SSRF,
+  self-XSS, host-header, GraphQL introspection, …) are held as
+  context until the required chain is proven end-to-end with a
+  recorded description; standalone hygiene is never-submit in
+  bug-bounty, a finding per SoW in red-team/pentest, blocked
+  pending control mapping in internal-audit, context in
+  lab/learn.
+- **Evidence hygiene gate** before export, extending the
+  existing redaction gate: session cookies, CSRF tokens,
+  Authorization/Bearer/JWT, session-bearing Set-Cookie, and
+  other users' PII (email local part, phone, SSN shape) are
+  redacted; trace IDs, timestamps, endpoint/method, field
+  shapes, and kept test-account IDs/emails survive. The result
+  is verified by search before anything is written. HAR
+  sanitization strips Cookie/Set-Cookie/Authorization/CSRF
+  headers, cookie arrays, and secret query/post params, redacts
+  bodies, and verifies no original secret value remains.
+  Numbered filenames (`04-step2-idor-orders.png`) and the
+  five-step state-change pattern (pre, bug, post-negative,
+  post-positive, out-of-band) are checked in order.
+- **Platform-shaped reports**: HackerOne narrative, Bugcrowd
+  VRT + severity-request section, Intigriti severity/video note,
+  Immunefi PoC-first. Title
+  `[Class] in [Endpoint] allows [role] to [impact] [victim scope]`,
+  impact-first first sentence, exact request/response,
+  quantified impact (a number is required), CVSS recomputed and
+  band-matched to the claimed severity, remediation 1–2
+  sentences, <600 words, banned theoretical phrasing
+  ("could potentially", "may allow", …) blocked
+  deterministically. Independent chains are separate reports;
+  a genuine chain is one report listing its links (shared-link
+  report sets are refused).
+- **Submittable aggregate** (`triage submittable`): 7Q + four
+  gates + Pre-Severity + class + hygiene + platform shape.
+  Verdicts persist in `triage_records` (migration 0010) when
+  linked; candidate `7q-passed` requires a passing recorded
+  7-Question verdict and `report-ready` a passing submittable
+  aggregate — a later failing record supersedes an earlier pass.
+- **Finding lifecycle extension**: `duplicate`, `needs-info`,
+  `triaged`, `accepted`, `paid`, `disclosed`, `retracted` join
+  `candidate → unverified → validated → reported → resolved`
+  (`findings status <id> <status> --notes …`; duplicate/
+  needs-info/retracted require notes, post-report states
+  require linked evidence, duplicate/retracted are terminal).
+  Candidate↔finding map: hypothesis/signal→candidate,
+  reproduced/chain-proven→unverified, 7q-passed/report-ready→
+  validated, rejected→rejected-false-positive,
+  retracted→retracted; post-report platform states map back to
+  report-ready and duplicate to rejected. The map is
+  correspondence, not promotion: `validated` still requires
+  bound proof (DH-10). Reports summarize duplicate/retracted
+  with their notes (retraction appendix) instead of detailing
+  them as live findings.
 
 
 ## TUI
@@ -350,15 +449,23 @@ definition. Browsing stays zero-token.
 - Hygiene detection is a deterministic title/rule/class classifier,
   not impact analysis; a hygiene-looking observation with demonstrated
   impact should be recorded as a new impact finding.
-- Waves D–F (triage/reporting gates, tool routing,
-  pushback/deep coverage) are not implemented yet.
+- Waves E–F (tool routing, pushback/deep coverage) are not
+  implemented yet.
+- Wave D limits: gate answers are operator-supplied structured
+  fields — Rust enforces order, completeness, consistency, and
+  blocking, but cannot verify that a claimed search or
+  reproduction actually happened beyond its recorded evidence
+  reference; hygiene/PII detection is a disclosed pattern set
+  (headers, JWT shape, email/phone/SSN shapes), not semantic
+  PII analysis, so screenshots still need the black-bar
+  discipline; platform shapes are templates, not platform API
+  submission (nothing is submitted automatically).
 - Wave C limits: body-diff normalization is a disclosed heuristic
   rule set (volatile keys/UUID/datetime/epoch/long-hex), not
   semantic equivalence; layer classification is signature-based;
   timing σ is the control group's sample σ; `timing_probe` is
   operator-invoked only (planner never invents control/suspect
-  values); candidate `7q-passed` records an evidence reference
-  until the Wave D 7-Question Gate exists.
+  values).
 - Wave B phase derivation is deterministic heuristics over
   before/after batch snapshots (new assets/findings, storm blocks,
   mapping completion), one transition per batch; it does not infer

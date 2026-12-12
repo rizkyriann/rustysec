@@ -1,4 +1,4 @@
-# Reporting (Phase 8 + Wave D knowledge + Phase 11 Wave F synthesis)
+# Reporting (Phase 8 + knowledge + Phase 11 Wave F synthesis + bb-methodology Wave D platform reports)
 
 Deterministic-first reports from the findings store (FR-SEC-4/5/6).
 The default path is **offline with zero LLM calls** (D8-2). Phase 7
@@ -158,3 +158,21 @@ narrative_tier = "standard"
 Example reports from fixture data: `docs/examples/`.
 Live verification procedure: `docs/live-smoke-phase-8.md`
 (fresh key via env only for the narrative part).
+
+## Platform reports + triage gates (bb-methodology Wave D)
+
+`rustysec triage report --platform hackerone|bugcrowd|intigriti|immunefi
+--file report.json` renders one platform-shaped submission report
+(HackerOne narrative, Bugcrowd VRT/severity-request, Intigriti
+severity/video note, Immunefi PoC-first) only when the
+deterministic shape checks pass: title formula, impact-first
+first sentence, exact request/response, quantified impact, CVSS
+band matching the claimed severity, remediation 1–2 sentences,
+<600 words, banned theoretical phrasing blocked. A report is
+submittable only through the full aggregate
+(`rustysec triage submittable`): 7-Question Gate + four
+pre-submission gates + Pre-Severity/multi-tool reproduction +
+never-submit classification + evidence hygiene (text/HAR,
+verified by search) + platform shape. Finding lifecycle gains
+`duplicate|needs-info|triaged|accepted|paid|disclosed|retracted`.
+See `docs/methodology.md` (Wave D).

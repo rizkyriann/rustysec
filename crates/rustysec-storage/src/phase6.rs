@@ -625,26 +625,27 @@ fn confidence_rank(s: &str) -> Option<i64> {
     }
 }
 
-const FINDING_STATUSES: &[&str] = &[
-    "candidate",
-    "unverified",
-    "validated",
-    "reported",
-    "resolved",
-    "rejected-false-positive",
-];
+/// Wave D lifecycle (plan §6): existing statuses plus platform
+/// states duplicate/needs-info/triaged/accepted/paid/disclosed/
+/// retracted. Canonical table lives in rustysec-core::triage.
+const FINDING_STATUSES: &[&str] = rustysec_core::triage::FINDING_STATUSES;
 
 fn legal_transition(from: &str, to: &str) -> bool {
-    matches!(
-        (from, to),
-        (
-            "candidate",
-            "unverified" | "validated" | "rejected-false-positive"
-        ) | ("unverified", "validated" | "rejected-false-positive")
-            | ("validated", "reported" | "rejected-false-positive")
-            | ("reported", "resolved")
-    )
+    rustysec_core::triage::legal_finding_transition(from, to)
 }
+
+/// Statuses that present the finding as confirmed/reported and
+/// therefore require linked evidence (FR-SEC-5).
+const EVIDENCE_REQUIRED_STATUSES: &[&str] = &[
+    "validated",
+    "reported",
+    "needs-info",
+    "triaged",
+    "accepted",
+    "paid",
+    "disclosed",
+    "resolved",
+];
 
 // ------------------------------------------------- secret rejection
 
@@ -1951,7 +1952,7 @@ impl Store {
             .ok_or_else(|| StorageError::NotFound(format!("finding {id}")))?;
         // BM-3: context observations are never promoted to findings;
         // internal-audit findings need a control mapping first.
-        if matches!(status, "validated" | "reported" | "resolved") {
+        if EVIDENCE_REQUIRED_STATUSES.contains(&status) {
             let (classification, control_mapping): (String, Option<String>) = tx.query_row(
                 "SELECT classification, control_mapping FROM findings WHERE id = ?1",
                 params![id],
@@ -2003,7 +2004,7 @@ impl Store {
                 ));
             }
         }
-        if matches!(status, "validated" | "reported" | "resolved") && evidence_ids.is_empty() {
+        if EVIDENCE_REQUIRED_STATUSES.contains(&status) && evidence_ids.is_empty() {
             return Err(validation(format!(
                 "status {status} requires at least one linked evidence id"
             )));
@@ -2019,6 +2020,25 @@ impl Store {
                 .ok_or_else(|| validation("rejected-false-positive requires notes"))?;
             detail.insert(
                 "false_positive_notes".into(),
+                serde_json::Value::String(rustysec_core::redact::redact(notes)),
+            );
+        }
+        // Wave D platform lifecycle notes: duplicate of what,
+        // what info is needed, why retracted (first-class, the
+        // original signal/disproving evidence/why stay recorded).
+        if matches!(status, "duplicate" | "needs-info" | "retracted") {
+            let notes = notes.filter(|n| !n.trim().is_empty()).ok_or_else(|| {
+                validation(format!(
+                    "{status} requires notes ({})",
+                    match status {
+                        "duplicate" => "the original report/finding it duplicates",
+                        "needs-info" => "what information the triager requested",
+                        _ => "original signal, disproving evidence, and why it looked like a bug",
+                    }
+                ))
+            })?;
+            detail.insert(
+                format!("{}_notes", status.replace('-', "_")),
                 serde_json::Value::String(rustysec_core::redact::redact(notes)),
             );
         }
@@ -3368,7 +3388,7 @@ mod tests {
         let verify = store.audit_verify().unwrap();
         assert!(verify.ok, "{verify:?}");
         assert_eq!(verify.pre_chain, 2);
-        assert_eq!(verify.chained, 6); // 0004 genesis + 0005 + 0006 + 0007 + 0008 + 0009 migration events
+        assert_eq!(verify.chained, 7); // 0004 genesis + 0005 + 0006 + 0007 + 0008 + 0009 + 0010 migration events
         // Idempotent reopen.
         drop(store);
         let store = Store::open(&path).unwrap();
@@ -4202,5 +4222,72 @@ mod tests {
             Err(StorageError::NotFound(_))
         ));
         assert!(store.resolve_id("usage_records", "x").is_err());
+    }
+
+    #[test]
+    fn finding_lifecycle_platform_states_wave_d() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let mut input = finding_input();
+        input.evidence_id = Some("ev_1".into());
+        let (f, _) = store.upsert_finding(&input).unwrap();
+        store
+            .add_proof(&f.id, None, None, None, None, None, "adapter")
+            .unwrap();
+        let walk = |status: &str, notes: Option<&str>| {
+            store.set_finding_status(&f.id, status, None, notes, false, None)
+        };
+        // Platform states are unreachable before reported.
+        assert!(walk("paid", None).is_err());
+        walk("validated", None).unwrap();
+        walk("reported", None).unwrap();
+        // needs-info / duplicate / retracted require notes.
+        assert!(walk("needs-info", None).is_err());
+        walk("needs-info", Some("triager asked for video")).unwrap();
+        walk("reported", None).unwrap();
+        walk("triaged", None).unwrap();
+        walk("accepted", None).unwrap();
+        walk("paid", None).unwrap();
+        let f2 = walk("disclosed", None).unwrap();
+        assert_eq!(f2.status, "disclosed");
+        walk("resolved", None).unwrap();
+        // Duplicate is terminal without force.
+        let mut input2 = finding_input();
+        input2.title = "Second issue".into();
+        input2.asset = "example.com/y".into();
+        input2.evidence_id = Some("ev_2".into());
+        let (g, _) = store.upsert_finding(&input2).unwrap();
+        store
+            .add_proof(&g.id, None, None, None, None, None, "adapter")
+            .unwrap();
+        store
+            .set_finding_status(&g.id, "validated", None, None, false, None)
+            .unwrap();
+        store
+            .set_finding_status(&g.id, "reported", None, None, false, None)
+            .unwrap();
+        assert!(
+            store
+                .set_finding_status(&g.id, "duplicate", None, None, false, None)
+                .is_err()
+        );
+        let g = store
+            .set_finding_status(
+                &g.id,
+                "duplicate",
+                None,
+                Some("duplicate of report #123"),
+                false,
+                None,
+            )
+            .unwrap();
+        let detail: serde_json::Value = serde_json::from_str(&g.detail_json).unwrap();
+        assert_eq!(detail["duplicate_notes"], "duplicate of report #123");
+        assert!(
+            store
+                .set_finding_status(&g.id, "reported", None, None, false, None)
+                .is_err(),
+            "duplicate is terminal"
+        );
     }
 }

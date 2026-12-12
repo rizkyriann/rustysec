@@ -6,6 +6,7 @@ pub mod coverage;
 pub mod discipline;
 pub mod methodology;
 pub mod redact;
+pub mod triage;
 
 use std::fmt;
 use std::str::FromStr;
