@@ -212,6 +212,160 @@ fn dashboard_labels_latest_vs_all_time() {
 }
 
 #[test]
+fn dashboard_wide_grid_shows_all_segments_once_without_clutter() {
+    let app = fixture_app();
+    let text = render_to_string(&app, 160, 40);
+    for title in [
+        "Overview / Usage",
+        "Findings (2 loaded, cap 500)",
+        "Engagement / Coverage",
+        "Recent Sessions",
+        " Tools ─",
+        " Budget ─",
+    ] {
+        assert_eq!(
+            text.matches(title).count(),
+            1,
+            "segment {title:?} must appear exactly once:\n{text}"
+        );
+    }
+    // Segment content, each fact in exactly one panel.
+    for needle in [
+        "latest session sess_1 · task task_1",
+        "all-time (not vs caps): calls=10",
+        "severity: high=1 low=1",
+        "status: unverified=2",
+        "no engagement yet",
+        "sess_1 audit completed",
+        "missing: gitleaks_scan",
+        "task    38800 left of 40000",
+        "analysis    [",
+    ] {
+        assert!(text.contains(needle), "missing {needle:?}:\n{text}");
+    }
+    assert_eq!(text.matches("latest session").count(), 1, "{text}");
+    assert_eq!(text.matches("all-time").count(), 1, "{text}");
+    // Old single-list metadata clutter is gone.
+    for clutter in [
+        "Wave D",
+        "never mixed",
+        "misses are per-run",
+        "deterministic",
+        "Dashboard / Usage",
+        "Coverage + prioritized",
+    ] {
+        assert!(!text.contains(clutter), "clutter {clutter:?}:\n{text}");
+    }
+    // No duplicated content lines anywhere on the dashboard.
+    let mut seen = std::collections::BTreeSet::new();
+    for raw in text.lines() {
+        let content = raw
+            .trim_matches(|c| "│─┌┐└┘ ".contains(c))
+            .trim()
+            .to_string();
+        if content.chars().any(|c| c.is_alphanumeric()) {
+            assert!(
+                seen.insert(content.clone()),
+                "duplicated line {content:?}:\n{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn dashboard_medium_grid_shows_all_segments_at_80x24() {
+    let app = fixture_app();
+    let text = render_to_string(&app, 80, 24);
+    for title in [
+        "Overview / Usage",
+        "Findings (2 loaded, cap 500)",
+        "Engagement / Coverage",
+        "Recent Sessions",
+        " Tools ─",
+        " Budget ─",
+    ] {
+        assert!(text.contains(title), "missing segment {title:?}:\n{text}");
+    }
+    assert!(text.contains("1200/40000"), "{text}");
+    assert!(text.contains("severity: high=1 low=1"), "{text}");
+}
+
+#[test]
+fn dashboard_small_terminal_stacked_panels_scroll() {
+    let mut app = fixture_app();
+    // Minimum supported size: stacked whole panels, no overflow.
+    let text = render_to_string(&app, 60, 15);
+    assert_eq!(text.lines().count(), 15, "{text}");
+    assert!(
+        text.lines().all(|l| l.chars().count() == 60),
+        "line widths:\n{text}"
+    );
+    assert!(text.contains("Overview / Usage"), "{text}");
+    assert!(text.contains("j/k scroll"), "{text}");
+    assert!(text.contains("Findings (2 loaded, cap 500)"), "{text}");
+    assert!(
+        !text.contains(" Budget ─"),
+        "budget starts off-screen:\n{text}"
+    );
+    // Existing j/k navigation scrolls the stack by panel.
+    for _ in 0..4 {
+        ch(&mut app, 'j');
+    }
+    let text = render_to_string(&app, 60, 15);
+    assert!(text.contains("┌ Tools"), "{text}");
+    assert!(text.contains(" Budget ─"), "{text}");
+    assert!(text.contains("missing: gitleaks_scan"), "{text}");
+    assert!(!text.contains("Overview / Usage"), "{text}");
+    // Scrolling past the end clamps instead of panicking/blanking.
+    for _ in 0..10 {
+        ch(&mut app, 'j');
+    }
+    let text = render_to_string(&app, 60, 15);
+    assert!(text.contains(" Budget ─"), "{text}");
+}
+
+#[test]
+fn dashboard_engagement_synthesis_and_unprobed_tools() {
+    let mut app = fixture_app();
+    app.tools = None;
+    app.engagement.engagements = vec![("lab-eng".to_string(), "active".to_string())];
+    app.engagement.synthesis = Some(Default::default());
+    let syn = app.engagement.synthesis.as_mut().unwrap();
+    syn.engagement_name = "lab-eng".to_string();
+    syn.assets_total = 12;
+    syn.coverage.tested_percent = 42.5;
+    syn.coverage.tested_cells = 17;
+    syn.coverage.applicable_cells = 40;
+    syn.coverage.gap_cells = 23;
+    syn.open_intents = 3;
+    syn.awaiting_approval = 1;
+    syn.chains_validated = 1;
+    syn.chains_unverified = 2;
+    let text = render_to_string(&app, 160, 40);
+    assert!(text.contains("lab-eng [active] · assets 12"), "{text}");
+    assert!(
+        text.contains("coverage 42.5% tested (17/40 cells, 23 gaps)"),
+        "{text}"
+    );
+    assert!(text.contains("open intents 3 (1 awaiting)"), "{text}");
+    // Tools stay lazy: the dashboard never probes versions itself.
+    assert!(text.contains("not probed yet"), "{text}");
+    assert!(!text.contains("missing:"), "{text}");
+}
+
+#[test]
+fn dashboard_without_database_is_compact() {
+    let mut app = fixture_app();
+    app.dashboard.db_present = false;
+    app.dashboard.latest_session_id = None;
+    app.dashboard.latest_task_id = None;
+    let text = render_to_string(&app, 80, 24);
+    assert!(text.contains("no database yet"), "{text}");
+    assert!(text.contains("spends zero tokens"), "{text}");
+    assert!(!text.contains("all-time"), "{text}");
+}
+
+#[test]
 fn hostile_text_is_sanitized_in_render() {
     let mut app = fixture_app();
     app.findings[0].title =

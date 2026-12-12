@@ -499,128 +499,579 @@ fn draw_engagement(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
-fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
-    let d = &app.dashboard;
-    let mut lines: Vec<Line> = Vec::new();
-    if !d.db_present {
-        lines.push(Line::from("No database yet — run `rustysec chat` first. Browsing is offline and spends zero tokens."));
+/// Dashboard segments. One tab, six bordered panels over data the
+/// snapshot already loaded (dashboard/findings/coverage/engagement/
+/// tools); rendering adds no queries and browsing stays zero-token.
+/// Wide terminals get a 3x2 grid, medium 2x3, and narrow/short
+/// terminals a stacked column scrolled with the existing j/k keys
+/// (scroll offset = first visible panel). Panel content is ordered
+/// most-important-first and capped to the panel height, with
+/// "+n more" disclosure where a list is truncated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DashPanel {
+    Overview,
+    Findings,
+    Engagement,
+    Sessions,
+    Tools,
+    Budget,
+}
+
+const DASH_PANELS: [DashPanel; 6] = [
+    DashPanel::Overview,
+    DashPanel::Findings,
+    DashPanel::Engagement,
+    DashPanel::Sessions,
+    DashPanel::Tools,
+    DashPanel::Budget,
+];
+
+/// Truncate to `width` columns with an ellipsis. The ellipsis is
+/// East-Asian ambiguous width, so reserve two columns for it: a
+/// truncated line never overflows its panel border.
+fn fit(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_string();
     }
-    lines.push(Line::from(Span::styled(
-        "Usage (latest vs all-time, never mixed)",
-        app.theme.title,
-    )));
-    lines.push(Line::from(format!(
-        "latest session {} {}",
-        sanitize_line(d.latest_session_id.as_deref().unwrap_or("-")),
-        gauge(d.latest_session_used, app.header.budget_session, 20)
-    )));
-    lines.push(Line::from(format!(
-        "latest task    {} {}",
-        sanitize_line(d.latest_task_id.as_deref().unwrap_or("-")),
-        gauge(d.latest_task_used, app.header.budget_task, 20)
-    )));
-    for (phase, limit) in &app.header.budget_phases {
-        let used = d
-            .by_phase
-            .iter()
-            .find(|(p, _, _)| p == phase)
-            .map(|(_, u, _)| *u)
-            .unwrap_or(0);
-        lines.push(Line::from(format!(
-            "  phase {phase:<11} {}",
-            gauge(used, *limit, 20)
-        )));
+    if width < 3 {
+        return ".".repeat(width);
     }
-    lines.push(Line::from(format!(
-        "all-time (not vs caps): calls={} in={} out={} cached={} est. cost ${:.4}",
-        d.all_time_calls,
-        d.all_time_input,
-        d.all_time_output,
-        d.all_time_cached,
-        d.all_time_cost_usd
-    )));
-    lines.push(Line::from(format!(
-        "cache: entries={} hits={} bytes={} (misses are per-run only)",
-        d.cache_entries, d.cache_hits, d.cache_bytes
-    )));
-    lines.push(Line::from(""));
-    // Findings counts from the loaded snapshot (cap disclosed).
-    let mut by_sev: BTreeMap<&str, u64> = BTreeMap::new();
-    let mut by_status: BTreeMap<&str, u64> = BTreeMap::new();
-    for f in &app.findings {
-        *by_sev.entry(f.severity.as_str()).or_default() += 1;
-        *by_status.entry(f.status.as_str()).or_default() += 1;
-    }
-    let fmt_counts = |m: &BTreeMap<&str, u64>| {
-        if m.is_empty() {
-            "none".to_string()
+    let mut out: String = text.chars().take(width - 2).collect();
+    out.push('…');
+    out
+}
+
+/// Join items within `width`, disclosing how many were left out.
+fn join_fit(items: &[String], width: usize) -> String {
+    let mut out = String::new();
+    for (i, item) in items.iter().enumerate() {
+        let sep = if out.is_empty() { "" } else { ", " };
+        let remaining = items.len() - i - 1;
+        let suffix = if remaining > 0 {
+            format!(" (+{remaining} more)")
         } else {
-            m.iter()
-                .map(|(k, v)| format!("{}={v}", sanitize_line(k)))
-                .collect::<Vec<_>>()
-                .join(" ")
+            String::new()
+        };
+        if out.chars().count() + sep.len() + item.chars().count() + suffix.chars().count() > width {
+            let left = items.len() - i;
+            let note = format!("(+{left} more)");
+            if out.is_empty() {
+                return fit(&format!("{item} {note}"), width);
+            }
+            return fit(&format!("{out} {note}"), width);
         }
+        out.push_str(sep);
+        out.push_str(item);
+    }
+    out
+}
+
+/// `label [gauge] used/limit` with the gauge sized to the panel so
+/// the numbers are never the part that gets clipped.
+fn gauge_line(label: &str, used: u64, limit: u64, inner_w: usize) -> String {
+    let numbers = if limit == 0 {
+        format!("{used}/-")
+    } else {
+        format!("{used}/{limit}")
     };
-    lines.push(Line::from(Span::styled(
-        format!(
-            "Findings (loaded {}, cap {})",
-            app.findings.len(),
-            crate::data::FINDING_CAP
-        ),
-        app.theme.title,
-    )));
-    lines.push(Line::from(format!("  severity: {}", fmt_counts(&by_sev))));
-    lines.push(Line::from(format!(
-        "  status:   {}",
-        fmt_counts(&by_status)
-    )));
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "Coverage + prioritized next steps (deterministic, Wave D)",
-        app.theme.title,
-    )));
-    lines.push(Line::from(format!(
-        "  {}",
-        sanitize_line(&rustysec_report::knowledge::coverage_context_line(
-            &app.coverage
-        ))
-    )));
-    for gap in app.coverage.gaps.iter().take(4) {
-        lines.push(Line::from(format!("  gap: {}", sanitize_line(gap))));
+    // label + space + [gauge] + space + numbers
+    let fixed = label.chars().count() + 4 + numbers.chars().count();
+    let gauge_w = inner_w.saturating_sub(fixed).clamp(4, 24);
+    fit(&format!("{label} {}", gauge(used, limit, gauge_w)), inner_w)
+}
+
+fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<Line<'static>>) {
+    let d = &app.dashboard;
+    let inner_w = area.width.saturating_sub(2) as usize;
+    let inner_h = area.height.saturating_sub(2) as usize;
+    let line = |text: String| Line::from(fit(&text, inner_w));
+    match panel {
+        DashPanel::Overview => {
+            let mut lines = Vec::new();
+            if d.db_present {
+                let session_id = sanitize_line(d.latest_session_id.as_deref().unwrap_or("-"));
+                let task_id = sanitize_line(d.latest_task_id.as_deref().unwrap_or("-"));
+                if inner_w >= 50 {
+                    lines.push(line(format!(
+                        "latest session {session_id} · task {task_id}"
+                    )));
+                } else {
+                    // Narrow panel: one id per line so neither is
+                    // clipped mid-identifier.
+                    lines.push(line(format!(
+                        "latest session {}",
+                        fit(&session_id, inner_w.saturating_sub(15))
+                    )));
+                    lines.push(line(format!(
+                        "latest task {}",
+                        fit(&task_id, inner_w.saturating_sub(12))
+                    )));
+                }
+            } else {
+                lines.push(line(
+                    "no database yet — run `rustysec chat` first".to_string(),
+                ));
+                lines.push(line(
+                    "browsing is offline and spends zero tokens".to_string(),
+                ));
+            }
+            lines.push(line(gauge_line(
+                "session",
+                d.latest_session_used,
+                app.header.budget_session,
+                inner_w,
+            )));
+            lines.push(line(gauge_line(
+                "task   ",
+                d.latest_task_used,
+                app.header.budget_task,
+                inner_w,
+            )));
+            if d.db_present {
+                // Cost rides the all-time line when it fits, so
+                // compact panels still show it exactly once.
+                let all_time_with_cost = format!(
+                    "all-time (not vs caps): calls={} · est. cost ${:.4}",
+                    d.all_time_calls, d.all_time_cost_usd
+                );
+                let cost_on_all_time = all_time_with_cost.chars().count() <= inner_w;
+                lines.push(line(if cost_on_all_time {
+                    all_time_with_cost
+                } else {
+                    format!("all-time (not vs caps): calls={}", d.all_time_calls)
+                }));
+                let io_line = if cost_on_all_time {
+                    format!(
+                        "in={} out={} cached={}",
+                        d.all_time_input, d.all_time_output, d.all_time_cached
+                    )
+                } else {
+                    format!(
+                        "in={} out={} cached={} est ${:.4}",
+                        d.all_time_input, d.all_time_output, d.all_time_cached, d.all_time_cost_usd
+                    )
+                };
+                // Very large totals: drop cached before the cost
+                // figure gets clipped.
+                lines.push(line(if io_line.chars().count() <= inner_w {
+                    io_line
+                } else {
+                    format!(
+                        "in={} out={} est ${:.4}",
+                        d.all_time_input, d.all_time_output, d.all_time_cost_usd
+                    )
+                }));
+                if inner_h > lines.len() {
+                    lines.push(line(format!(
+                        "cache entries={} hits={} bytes={}",
+                        d.cache_entries, d.cache_hits, d.cache_bytes
+                    )));
+                }
+            }
+            ("Overview / Usage".to_string(), lines)
+        }
+        DashPanel::Budget => {
+            let remaining = |used: u64, cap: u64| {
+                if cap == 0 {
+                    format!("{used} used · no cap")
+                } else {
+                    format!(
+                        "{} left of {cap} ({}%)",
+                        cap.saturating_sub(used),
+                        used.saturating_mul(100) / cap
+                    )
+                }
+            };
+            let mut lines = vec![
+                line(format!(
+                    "task    {}",
+                    remaining(d.latest_task_used, app.header.budget_task)
+                )),
+                line(format!(
+                    "session {}",
+                    remaining(d.latest_session_used, app.header.budget_session)
+                )),
+            ];
+            if app.header.budget_phases.is_empty() {
+                lines.push(line("no per-phase caps configured".to_string()));
+            } else {
+                let mut phases: Vec<(String, u64, u64)> = app
+                    .header
+                    .budget_phases
+                    .iter()
+                    .map(|(phase, limit)| {
+                        let used = d
+                            .by_phase
+                            .iter()
+                            .find(|(p, _, _)| p == phase)
+                            .map(|(_, u, _)| *u)
+                            .unwrap_or(0);
+                        (phase.clone(), used, *limit)
+                    })
+                    .collect();
+                let slots = inner_h.saturating_sub(lines.len());
+                if phases.len() > slots && slots > 0 {
+                    // Compact panels: phases that actually spent
+                    // tokens first, the rest disclosed, not hidden.
+                    phases.sort_by_key(|(_, used, _)| std::cmp::Reverse(*used));
+                    let shown = slots.saturating_sub(1);
+                    let hidden = phases.len() - shown;
+                    phases.truncate(shown);
+                    for (phase, used, limit) in &phases {
+                        lines.push(line(gauge_line(
+                            &format!("{phase:<11}"),
+                            *used,
+                            *limit,
+                            inner_w,
+                        )));
+                    }
+                    lines.push(line(format!("+{hidden} more phases")));
+                } else {
+                    for (phase, used, limit) in &phases {
+                        lines.push(line(gauge_line(
+                            &format!("{phase:<11}"),
+                            *used,
+                            *limit,
+                            inner_w,
+                        )));
+                    }
+                }
+            }
+            ("Budget".to_string(), lines)
+        }
+        DashPanel::Findings => {
+            let title = format!(
+                "Findings ({} loaded, cap {})",
+                app.findings.len(),
+                crate::data::FINDING_CAP
+            );
+            if app.findings.is_empty() {
+                return (title, vec![line("none loaded yet".to_string())]);
+            }
+            let mut by_sev: BTreeMap<String, u64> = BTreeMap::new();
+            let mut by_status: BTreeMap<String, u64> = BTreeMap::new();
+            for f in &app.findings {
+                *by_sev.entry(f.severity.clone()).or_default() += 1;
+                *by_status.entry(f.status.clone()).or_default() += 1;
+            }
+            // Canonical severity order first, unknown labels after.
+            let mut severities: Vec<String> = ["critical", "high", "medium", "low", "info"]
+                .iter()
+                .filter(|s| by_sev.contains_key(**s))
+                .map(|s| s.to_string())
+                .collect();
+            let extra: Vec<String> = by_sev
+                .keys()
+                .filter(|s| !severities.contains(s))
+                .cloned()
+                .collect();
+            severities.extend(extra);
+            let mut sev_spans = vec![Span::raw("severity: ")];
+            for (i, sev) in severities.iter().enumerate() {
+                if i > 0 {
+                    sev_spans.push(Span::raw(" "));
+                }
+                sev_spans.push(Span::styled(
+                    format!("{}={}", sanitize_line(sev), by_sev[sev]),
+                    app.theme.severity(sev),
+                ));
+            }
+            let mut lines = vec![
+                Line::from(sev_spans),
+                line(format!(
+                    "status: {}",
+                    by_status
+                        .iter()
+                        .map(|(k, v)| format!("{}={v}", sanitize_line(k)))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                )),
+            ];
+            let slots = inner_h.saturating_sub(lines.len()).min(5);
+            if slots > 0 && !app.prioritized.is_empty() {
+                let truncated = app.prioritized.len() > slots;
+                let shown = if truncated && slots > 1 {
+                    slots - 1
+                } else {
+                    slots
+                };
+                for item in app.prioritized.iter().take(shown) {
+                    lines.push(line(format!(
+                        "[{}] {} score={} {}",
+                        sanitize_line(&item.severity).to_ascii_uppercase(),
+                        sanitize_line(&item.finding_id),
+                        item.score,
+                        sanitize_line(&item.next_step)
+                    )));
+                }
+                if truncated && slots > 1 {
+                    lines.push(line(format!(
+                        "+{} more prioritized (Findings tab)",
+                        app.prioritized.len() - shown
+                    )));
+                }
+            }
+            (title, lines)
+        }
+        DashPanel::Engagement => {
+            let mut lines = Vec::new();
+            match &app.engagement.synthesis {
+                Some(syn) => {
+                    let status = app
+                        .engagement
+                        .engagements
+                        .iter()
+                        .find(|(name, _)| name == &syn.engagement_name)
+                        .map(|(_, status)| sanitize_line(status))
+                        .unwrap_or_default();
+                    lines.push(line(format!(
+                        "{} [{}] · assets {}",
+                        sanitize_line(&syn.engagement_name),
+                        status,
+                        syn.assets_total
+                    )));
+                    lines.push(line(format!(
+                        "coverage {:.1}% tested ({}/{} cells, {} gaps)",
+                        syn.coverage.tested_percent,
+                        syn.coverage.tested_cells,
+                        syn.coverage.applicable_cells,
+                        syn.coverage.gap_cells
+                    )));
+                    lines.push(line(format!(
+                        "open intents {} ({} awaiting) · chains {}/{} validated",
+                        syn.open_intents,
+                        syn.awaiting_approval,
+                        syn.chains_validated,
+                        syn.chains_validated + syn.chains_unverified
+                    )));
+                    if let Some(item) = syn.prioritized_intents.first() {
+                        lines.push(line(format!(
+                            "next intent score={} class={} {}",
+                            item.score,
+                            sanitize_line(item.vuln_class.as_deref().unwrap_or("-")),
+                            sanitize_line(item.asset.as_deref().unwrap_or("-"))
+                        )));
+                    }
+                    for asset in syn.interesting_assets.iter().take(2) {
+                        lines.push(line(format!(
+                            "interesting score={} {}",
+                            asset.score,
+                            sanitize_line(&asset.asset)
+                        )));
+                    }
+                }
+                None => {
+                    lines.push(line("no engagement yet (Engage tab)".to_string()));
+                    if app.coverage.phases.is_empty() {
+                        lines.push(line("coverage: no phase data yet".to_string()));
+                    } else {
+                        let names = |covered: bool| {
+                            app.coverage
+                                .phases
+                                .iter()
+                                .filter(|p| p.covered == covered)
+                                .map(|p| sanitize_line(&p.phase))
+                                .collect::<Vec<_>>()
+                        };
+                        let covered = names(true);
+                        let uncovered = names(false);
+                        lines.push(line(format!(
+                            "covered: {}",
+                            if covered.is_empty() {
+                                "none".to_string()
+                            } else {
+                                join_fit(&covered, inner_w.saturating_sub(9))
+                            }
+                        )));
+                        lines.push(line(format!(
+                            "not covered: {}",
+                            if uncovered.is_empty() {
+                                "none".to_string()
+                            } else {
+                                join_fit(&uncovered, inner_w.saturating_sub(13))
+                            }
+                        )));
+                    }
+                    for gap in app.coverage.gaps.iter().take(3) {
+                        lines.push(line(format!("gap: {}", sanitize_line(gap))));
+                    }
+                    if !app.coverage.missing_adapters.is_empty() {
+                        lines.push(line(format!(
+                            "missing adapters: {} (Tools panel)",
+                            app.coverage.missing_adapters.len()
+                        )));
+                    }
+                }
+            }
+            ("Engagement / Coverage".to_string(), lines)
+        }
+        DashPanel::Sessions => {
+            if d.recent_sessions.is_empty() {
+                return (
+                    "Recent Sessions".to_string(),
+                    vec![line("none yet".to_string())],
+                );
+            }
+            let truncated = d.recent_sessions.len() > inner_h && inner_h > 1;
+            let shown = if truncated { inner_h - 1 } else { inner_h };
+            let mut lines: Vec<Line> = d
+                .recent_sessions
+                .iter()
+                .take(shown)
+                .map(|s| {
+                    // Id gets whatever width the counts leave, so
+                    // the numbers are never clipped.
+                    let suffix = format!(
+                        "{} {} t={} f={} tok={}",
+                        sanitize_line(&s.mode),
+                        sanitize_line(&s.status),
+                        s.task_count,
+                        s.findings_count,
+                        s.input_tokens + s.output_tokens
+                    );
+                    let id_w = inner_w
+                        .saturating_sub(suffix.chars().count() + 1)
+                        .clamp(6, 16);
+                    line(format!("{} {suffix}", fit(&sanitize_line(&s.id), id_w)))
+                })
+                .collect();
+            if truncated {
+                lines.push(line(format!(
+                    "+{} more (Sessions tab)",
+                    d.recent_sessions.len() - shown
+                )));
+            }
+            ("Recent Sessions".to_string(), lines)
+        }
+        DashPanel::Tools => match &app.tools {
+            // Never probe versions from the dashboard: that stays
+            // lazy on first Tools-tab entry, as before.
+            None => (
+                "Tools".to_string(),
+                vec![
+                    line("not probed yet".to_string()),
+                    line("open the Tools tab (5) to probe versions".to_string()),
+                ],
+            ),
+            Some(tools) => {
+                let external: Vec<_> = tools.iter().filter(|t| t.binary != "built-in").collect();
+                let built_in = tools.len() - external.len();
+                let ready: Vec<String> = external
+                    .iter()
+                    .filter(|t| t.available)
+                    .map(|t| sanitize_line(&t.tool))
+                    .collect();
+                let missing: Vec<String> = external
+                    .iter()
+                    .filter(|t| !t.available)
+                    .map(|t| sanitize_line(&t.tool))
+                    .collect();
+                let mut lines = vec![
+                    line(format!(
+                        "external ready {}/{} · built-in {built_in}",
+                        ready.len(),
+                        external.len()
+                    )),
+                    line(format!(
+                        "missing: {}",
+                        if missing.is_empty() {
+                            "none".to_string()
+                        } else {
+                            join_fit(&missing, inner_w.saturating_sub(9))
+                        }
+                    )),
+                ];
+                if inner_h > 2 && !ready.is_empty() {
+                    lines.push(line(format!(
+                        "ready: {}",
+                        join_fit(&ready, inner_w.saturating_sub(7))
+                    )));
+                }
+                ("Tools".to_string(), lines)
+            }
+        },
     }
-    for item in app.prioritized.iter().take(3) {
-        lines.push(Line::from(format!(
-            "  [{}] {} score={} {}",
-            sanitize_line(&item.severity),
-            sanitize_line(&item.finding_id),
-            item.score,
-            sanitize_line(&item.next_step)
-        )));
-    }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled("Recent sessions", app.theme.title)));
-    if d.recent_sessions.is_empty() {
-        lines.push(Line::from("  none"));
-    }
-    for s in &d.recent_sessions {
-        lines.push(Line::from(format!(
-            "  {} {} {} tasks={} findings={} tokens={}",
-            sanitize_line(&s.id),
-            sanitize_line(&s.mode),
-            sanitize_line(&s.status),
-            s.task_count,
-            s.findings_count,
-            s.input_tokens + s.output_tokens
-        )));
-    }
+}
+
+fn draw_dash_panel(frame: &mut Frame, app: &App, area: Rect, panel: DashPanel, title_suffix: &str) {
+    let (title, lines) = dash_panel_content(app, panel, area);
     draw_lines(
         frame,
         app,
         area,
-        "Dashboard / Usage — r refresh",
+        &format!("{title}{title_suffix}"),
         lines,
-        app.scroll[Screen::Dashboard.index()],
+        0,
     );
+}
+
+fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
+    use DashPanel::*;
+    if area.width >= 110 && area.height >= 14 {
+        // Wide: 3x2 grid. Overview/Engagement get the wider column
+        // (gauges, coverage names); the rest share the remainder.
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(area);
+        let grid = [[Overview, Findings, Budget], [Engagement, Sessions, Tools]];
+        for (row, panels) in rows.iter().zip(grid) {
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([
+                    Constraint::Percentage(40),
+                    Constraint::Percentage(30),
+                    Constraint::Percentage(30),
+                ])
+                .split(*row);
+            for (col, panel) in cols.iter().zip(panels) {
+                draw_dash_panel(frame, app, *col, panel, "");
+            }
+        }
+    } else if area.width >= 80 && area.height >= 18 {
+        // Medium (incl. 80x24): 2x3 grid, taller first row so the
+        // usage gauges and phase caps fit without truncation.
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Percentage(38),
+                Constraint::Percentage(33),
+                Constraint::Percentage(29),
+            ])
+            .split(area);
+        let grid = [
+            [Overview, Budget],
+            [Findings, Engagement],
+            [Sessions, Tools],
+        ];
+        for (row, panels) in rows.iter().zip(grid) {
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+                .split(*row);
+            for (col, panel) in cols.iter().zip(panels) {
+                draw_dash_panel(frame, app, *col, panel, "");
+            }
+        }
+    } else {
+        // Narrow/short (down to the 60x15 minimum): stacked panels,
+        // as many whole panels as fit, j/k scrolls by panel. Whole
+        // panels only — no clipped borders or half-titles.
+        let visible = ((area.height / 5) as usize).clamp(2, DASH_PANELS.len());
+        let start = app.scroll[Screen::Dashboard.index()].min(DASH_PANELS.len() - visible);
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints(vec![Constraint::Ratio(1, visible as u32); visible])
+            .split(area);
+        for (i, row) in rows.iter().enumerate() {
+            let suffix = if i == 0 && visible < DASH_PANELS.len() {
+                " · j/k scroll"
+            } else {
+                ""
+            };
+            draw_dash_panel(frame, app, *row, DASH_PANELS[start + i], suffix);
+        }
+    }
 }
 
 fn draw_auth(frame: &mut Frame, app: &App, area: Rect) {
