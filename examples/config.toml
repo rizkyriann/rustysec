@@ -10,8 +10,11 @@
 # secrets masked; `rustysec config validate` reports unknown keys as
 # warnings and invalid values as errors.
 #
-# SECRETS: never put API keys in this file. Keys are read from the
-# environment (or OS secret store) via the variable named below.
+# SECRETS: never put API keys in this file. Use `rustysec tui`
+# Dashboard Provider Setup (press p): endpoint/models are written
+# here for you, the key goes to the separate
+# ~/.config/rustysec/credentials.toml (0600). The environment
+# variable named below overrides that file.
 # Model names, base URL, and prices are placeholders — verify current
 # values against your provider's official documentation.
 
@@ -26,7 +29,7 @@
 [provider]
 kind = "openai-compatible" # openai-compatible | anthropic | openrouter | ollama (future)
 base_url = "https://api.example.com/v1"
-api_key_env = "RUSTYSEC_API_KEY" # name of the env var holding the key; never the key itself
+api_key_env = "RUSTYSEC_API_KEY" # env var that overrides credentials.toml; never the key itself
 connect_timeout_seconds = 10
 first_token_timeout_seconds = 60
 request_timeout_seconds = 300

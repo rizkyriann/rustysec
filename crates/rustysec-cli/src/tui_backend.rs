@@ -279,6 +279,7 @@ impl CliBackend {
                     ),
                     refresh: Some(Screen::Sessions),
                     session_id: Some(session.id),
+                    provider: None,
                 })
             }
             ActionRequest::SessionRename { id, title } => {
@@ -287,6 +288,7 @@ impl CliBackend {
                     notice: phase6_cli::session_rename(&store, &id, &title).map_err(err)?,
                     refresh: Some(Screen::Sessions),
                     session_id: None,
+                    provider: None,
                 })
             }
             ActionRequest::SessionArchive { id, archived } => {
@@ -295,6 +297,7 @@ impl CliBackend {
                     notice: phase6_cli::session_archive(&store, &id, archived).map_err(err)?,
                     refresh: Some(Screen::Sessions),
                     session_id: None,
+                    provider: None,
                 })
             }
             ActionRequest::SessionDelete { id, with_findings } => {
@@ -316,6 +319,7 @@ impl CliBackend {
                     notice,
                     refresh: Some(Screen::Sessions),
                     session_id: None,
+                    provider: None,
                 })
             }
             ActionRequest::SessionExport { id, out } => {
@@ -324,6 +328,7 @@ impl CliBackend {
                     notice: phase6_cli::session_export(&store, &id, &out, false).map_err(err)?,
                     refresh: None,
                     session_id: None,
+                    provider: None,
                 })
             }
             ActionRequest::FindingStatus {
@@ -344,6 +349,7 @@ impl CliBackend {
                     .map_err(err)?,
                     refresh: Some(Screen::Findings),
                     session_id: None,
+                    provider: None,
                 })
             }
             ActionRequest::FindingExport { format, out } => {
@@ -352,6 +358,7 @@ impl CliBackend {
                     notice: phase6_cli::findings_export(&store, &format, &out).map_err(err)?,
                     refresh: None,
                     session_id: None,
+                    provider: None,
                 })
             }
             ActionRequest::FindingValidate { id } => {
@@ -363,6 +370,7 @@ impl CliBackend {
                     .map_err(err)?,
                     refresh: Some(Screen::Findings),
                     session_id: None,
+                    provider: None,
                 })
             }
             ActionRequest::AuthForget { label } => {
@@ -373,6 +381,7 @@ impl CliBackend {
                     notice: format!("auth profile '{label}' forgotten (material deleted)"),
                     refresh: Some(Screen::Auth),
                     session_id: None,
+                    provider: None,
                 })
             }
             ActionRequest::IntentApprove { id } => {
@@ -387,6 +396,7 @@ impl CliBackend {
                     ),
                     refresh: Some(Screen::Engagement),
                     session_id: None,
+                    provider: None,
                 })
             }
             ActionRequest::IntentSkip { id } => {
@@ -398,6 +408,7 @@ impl CliBackend {
                     notice: format!("intent {} skipped", row.id),
                     refresh: Some(Screen::Engagement),
                     session_id: None,
+                    provider: None,
                 })
             }
             ActionRequest::InterestPauseDecision {
@@ -419,6 +430,7 @@ impl CliBackend {
                     ),
                     refresh: Some(Screen::Engagement),
                     session_id: None,
+                    provider: None,
                 })
             }
             ActionRequest::PushbackPlan { engagement } => {
@@ -439,6 +451,7 @@ impl CliBackend {
                     ),
                     refresh: Some(Screen::Engagement),
                     session_id: None,
+                    provider: None,
                 })
             }
             ActionRequest::DeepCoverage {
@@ -465,6 +478,99 @@ impl CliBackend {
                     notice,
                     refresh: Some(Screen::Engagement),
                     session_id: None,
+                    provider: None,
+                })
+            }
+            ActionRequest::ProviderSave {
+                base_url,
+                cheap,
+                standard,
+                strong,
+                api_key,
+            } => {
+                let loaded = crate::load_config(cli).map_err(err)?;
+                let config_path =
+                    crate::provider_setup::setup_config_path(cli.config.as_deref(), &loaded);
+                let outcome = crate::provider_setup::save_setup(
+                    &config_path,
+                    &base_url,
+                    &cheap,
+                    &standard,
+                    &strong,
+                    api_key.as_deref(),
+                )?;
+                // Reload so the panel shows effective values
+                // (env/project overrides disclosed via status).
+                let reloaded = crate::load_config(cli).map_err(err)?;
+                let status = crate::provider_setup::status(&reloaded, cli.config.as_deref());
+                Ok(ActionOutcome {
+                    notice: format!(
+                        "provider saved: {} · api key {} (source: {}){}{}",
+                        status.base_url,
+                        if status.key_set() {
+                            crate::provider_setup::MASKED
+                        } else {
+                            "not set"
+                        },
+                        status.key_source.as_str(),
+                        if outcome.key_saved {
+                            " · key written to credential file (0600)"
+                        } else {
+                            ""
+                        },
+                        outcome
+                            .backup
+                            .as_ref()
+                            .map(|b| format!(" · config backup {}", b.display()))
+                            .unwrap_or_default()
+                    ),
+                    refresh: None,
+                    session_id: None,
+                    provider: Some(crate::provider_setup_data(&status, &reloaded)),
+                })
+            }
+            ActionRequest::ProviderTest { base_url, api_key } => {
+                let loaded = crate::load_config(cli).map_err(err)?;
+                let config_path =
+                    crate::provider_setup::setup_config_path(cli.config.as_deref(), &loaded);
+                match crate::provider_setup::test_setup(
+                    &loaded,
+                    &config_path,
+                    &base_url,
+                    api_key.as_deref(),
+                ) {
+                    Ok(count) => {
+                        let status = crate::provider_setup::status(&loaded, cli.config.as_deref());
+                        Ok(ActionOutcome {
+                            notice: format!("provider test ok: {base_url} listed {count} model(s)"),
+                            refresh: None,
+                            session_id: None,
+                            provider: Some(crate::provider_setup_data(&status, &loaded)),
+                        })
+                    }
+                    Err(e) => Err(format!("provider test failed: {e}")),
+                }
+            }
+            ActionRequest::ProviderRemoveKey => {
+                let loaded = crate::load_config(cli).map_err(err)?;
+                let config_path =
+                    crate::provider_setup::setup_config_path(cli.config.as_deref(), &loaded);
+                let credential_path = crate::provider_setup::credential_path_for(&config_path);
+                let removed = crate::provider_setup::remove_credential(&credential_path)?;
+                let status = crate::provider_setup::status(&loaded, cli.config.as_deref());
+                Ok(ActionOutcome {
+                    notice: format!(
+                        "{} · api key source now: {}",
+                        if removed {
+                            format!("saved API key removed ({})", credential_path.display())
+                        } else {
+                            "no saved API key file to remove".to_string()
+                        },
+                        status.key_source.as_str()
+                    ),
+                    refresh: None,
+                    session_id: None,
+                    provider: Some(crate::provider_setup_data(&status, &loaded)),
                 })
             }
             ActionRequest::ReportExport {
@@ -476,6 +582,7 @@ impl CliBackend {
                     .map_err(err)?,
                 refresh: Some(Screen::Report),
                 session_id: None,
+                provider: None,
             }),
         }
     }

@@ -639,14 +639,59 @@ impl Default for Tui {
 }
 
 fn is_loopback(url: &str) -> bool {
-    let host = url
+    let authority = url
         .split("://")
         .nth(1)
         .unwrap_or("")
-        .split(['/', ':', '?', '#'])
+        .split(['/', '?', '#'])
         .next()
         .unwrap_or("");
-    matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]")
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// Validate a provider base URL (Dashboard Provider Setup + config
+/// validation share this). Returns a warning for loopback HTTP.
+/// Embedded credentials, query strings, and fragments are refused:
+/// the API key travels in the Authorization header only.
+pub fn validate_provider_base_url(url: &str) -> Result<Option<String>, String> {
+    let url = url.trim();
+    if url.is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("provider.base_url must be a non-empty URL without whitespace".into());
+    }
+    if url.contains('?') || url.contains('#') {
+        return Err("provider.base_url must not contain a query string or fragment".into());
+    }
+    let authority = url
+        .split("://")
+        .nth(1)
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or("");
+    if authority.is_empty() {
+        return Err("provider.base_url must include a host".into());
+    }
+    if authority.contains('@') {
+        return Err(
+            "provider.base_url must not embed credentials; use the API key field instead".into(),
+        );
+    }
+    if url.starts_with("https://") {
+        Ok(None)
+    } else if url.starts_with("http://") && is_loopback(url) {
+        Ok(Some(
+            "provider.base_url uses plain HTTP on loopback; acceptable for local development only"
+                .into(),
+        ))
+    } else {
+        Err(
+            "provider.base_url must be https:// (plain http:// allowed only for localhost/127.0.0.1)"
+                .into(),
+        )
+    }
 }
 
 impl Config {
@@ -665,17 +710,10 @@ impl Config {
                 "provider.kind = \"{other}\" is invalid (expected openai-compatible; anthropic/openrouter/ollama are reserved)"
             )),
         }
-        if p.base_url.starts_with("https://") {
-        } else if p.base_url.starts_with("http://") && is_loopback(&p.base_url) {
-            warnings.push(
-                "provider.base_url uses plain HTTP on loopback; acceptable for local development only"
-                    .into(),
-            );
-        } else {
-            errors.push(
-                "provider.base_url must be https:// (plain http:// allowed only for localhost/127.0.0.1)"
-                    .into(),
-            );
+        match validate_provider_base_url(&p.base_url) {
+            Ok(Some(warning)) => warnings.push(warning),
+            Ok(None) => {}
+            Err(e) => errors.push(e),
         }
         if p.api_key_env.trim().is_empty()
             || !p

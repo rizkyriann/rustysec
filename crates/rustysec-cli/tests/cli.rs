@@ -429,7 +429,11 @@ fn config_path_show_and_usage_work_offline_without_key() {
         &[("RUSTYSEC_API_KEY", "synthetic-secret-value-9999")],
     );
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-    assert!(stdout(&out).contains("[set via RUSTYSEC_API_KEY]"));
+    assert!(
+        stdout(&out).contains("set via RUSTYSEC_API_KEY (env)"),
+        "{}",
+        stdout(&out)
+    );
     // Budgets/cache are live in Phase 4: no inert/display-only notes.
     assert!(!stdout(&out).contains("display only"), "{}", stdout(&out));
     assert!(
@@ -5085,4 +5089,60 @@ fn wave_f_pushback_deep_escalation_siblings_vocab_cli() {
         assert!(text.contains(class), "{class} in vocab: {text}");
     }
     assert!(text.contains("never fake-tested"), "{text}");
+}
+
+#[test]
+fn provider_status_masked_env_precedence_and_credential_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_dir = dir.path().join(".config/rustysec");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.toml"),
+        "[provider]\nbase_url = \"https://api.example.org/v1\"\n[models]\ncheap = \"c\"\nstandard = \"s\"\nstrong = \"t\"\n",
+    )
+    .unwrap();
+    // No key anywhere: setup needed, nothing secret printed.
+    let out = run(dir.path(), &["provider", "status"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("api key:        not set (source: none)"),
+        "{text}"
+    );
+    assert!(text.contains("Provider Setup"), "{text}");
+    // Credential file (0600) is picked up, masked.
+    let cred = config_dir.join("credentials.toml");
+    std::fs::write(&cred, "[provider]\napi_key = \"synthetic-file-key-123\"\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cred, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let out = run(dir.path(), &["provider", "status"], &[]);
+    let text = stdout(&out);
+    assert!(text.contains("(source: file)"), "{text}");
+    assert!(!text.contains("synthetic-file-key"), "{text}");
+    // Env wins over file.
+    let out = run(
+        dir.path(),
+        &["--json", "provider", "status"],
+        &[("RUSTYSEC_API_KEY", "synthetic-env-key-456")],
+    );
+    let text = stdout(&out);
+    assert!(text.contains("\"key_source\": \"env\""), "{text}");
+    assert!(!text.contains("synthetic-env-key"), "{text}");
+    assert!(!text.contains("synthetic-file-key"), "{text}");
+    // Secret in config.toml is still rejected.
+    std::fs::write(
+        config_dir.join("config.toml"),
+        "[provider]\nbase_url = \"https://api.example.org/v1\"\napi_key = \"synthetic-config-key-789\"\n",
+    )
+    .unwrap();
+    let out = run(dir.path(), &["config", "validate"], &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+    assert!(
+        !stderr(&out).contains("synthetic-config-key"),
+        "{}",
+        stderr(&out)
+    );
 }

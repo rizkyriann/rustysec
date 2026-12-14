@@ -436,8 +436,9 @@ has a 300 ms arming delay, and Enter/Space/paste/mouse can never approve.
   LLM, no daemon, no database server — storage is embedded SQLite).
 - **Rust stable ≥ 1.85** to build from source (≥ 1.88 for the TUI;
   `--no-default-features` builds without it).
-- An **OpenAI-compatible provider API key**, supplied only via environment
-  variable.
+- An **OpenAI-compatible provider API key**, entered in the TUI
+  Dashboard Provider Setup (separate 0600 credential file) or supplied
+  via environment variable.
 - Optional, only for the adapters you use: gitleaks, semgrep (plus local
   rules), subfinder, httpx, nuclei (plus templates), nmap, katana, ffuf
   (plus your wordlist), whatweb, trivy (plus its offline DB), dalfox v3,
@@ -482,8 +483,19 @@ rustysec config show       # effective config, secrets masked
 rustysec config validate
 ```
 
-Set your provider endpoint and model names in the config — shipped values
-are placeholders, there is no vendor default:
+Easiest: run `rustysec tui` and press **p** on the Dashboard
+(**Provider Setup** panel, highlighted when setup is needed). Enter the
+endpoint, cheap/standard/strong model names, and your API key (masked;
+paste supported). **Ctrl-T** tests the connection (`GET /models`,
+redirects never followed), **Ctrl-S** saves, **F2** shows/hides the key,
+**Ctrl-D** removes the saved key. Endpoint + models are written to
+`config.toml` (comments/other sections preserved, backup kept); the key
+goes **only** to `~/.config/rustysec/credentials.toml` (directory 0700,
+file 0600) — never to `config.toml`, SQLite, or logs. Check state any
+time with `rustysec provider status` (`--test` probes the endpoint).
+
+Manual equivalent — shipped values are placeholders, there is no vendor
+default:
 
 ```toml
 [provider]
@@ -672,7 +684,8 @@ rate limits, budgets, and tool advertisement are Rust code.
 - **No unrestricted exploitation by default:** no persistence, credential
   theft, destructive testing, or denial-of-service capabilities; nuclei
   intrusive/dos/fuzz/exploit template classes are excluded, OAST is off.
-- **Secrets** are read only from the environment, redacted deterministically
+- **Secrets** come from the environment or the separate 0600 credential
+  file (Dashboard Provider Setup), are redacted deterministically
   before LLM exposure, logs, findings, and reports, and rejected if placed
   in config files. Evidence containing secret patterns is access-controlled
   (0600) and flagged.

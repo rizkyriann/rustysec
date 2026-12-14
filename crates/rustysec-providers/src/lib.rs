@@ -136,7 +136,7 @@ pub struct CompletionOutcome {
 #[derive(Debug, Error)]
 pub enum ProviderError {
     #[error(
-        "authentication failed (HTTP {status}): check the API key in the environment variable named by provider.api_key_env. Provider said: {excerpt}"
+        "authentication failed (HTTP {status}): check the API key from Dashboard Provider Setup or the environment variable named by provider.api_key_env. Provider said: {excerpt}"
     )]
     Auth { status: u16, excerpt: String },
     #[error("rate limited (HTTP 429){}: {excerpt}", .retry_after.map(|s| format!(", retry after {s}s")).unwrap_or_default())]
@@ -230,6 +230,72 @@ impl std::fmt::Debug for ProviderSettings {
             .field("base_url", &self.base_url)
             .field("api_key", &"[REDACTED]")
             .finish_non_exhaustive()
+    }
+}
+
+/// Dashboard Provider Setup connection test: `GET {base_url}/models`
+/// with the entered/saved key. Redirects are never followed
+/// (egress stays pinned to the configured base_url, same as chat),
+/// the whole probe is bounded by `timeout`, and every error string
+/// is redacted against the exact key. Returns the model count.
+pub async fn test_connection(
+    base_url: &str,
+    api_key: &str,
+    timeout: Duration,
+) -> Result<usize, String> {
+    rustysec_core::config::validate_provider_base_url(base_url)?;
+    let client = reqwest::Client::builder()
+        .connect_timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| truncate(&redact(&redact_exact(&e.to_string(), api_key)), 300))?;
+    let url = format!("{}/models", base_url.trim().trim_end_matches('/'));
+    let mut request = client.get(&url);
+    if !api_key.trim().is_empty() {
+        request = request.bearer_auth(api_key.trim());
+    }
+    let probe = async {
+        let resp = request
+            .send()
+            .await
+            .map_err(|e| map_reqwest_error(&e, api_key).to_string())?;
+        let status = resp.status().as_u16();
+        if let Some(len) = resp.content_length()
+            && len > 1_048_576
+        {
+            return Err("provider /models response too large (>1 MiB)".to_string());
+        }
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| map_reqwest_error(&e, api_key).to_string())?;
+        if body.len() > 1_048_576 {
+            return Err("provider /models response too large (>1 MiB)".to_string());
+        }
+        let excerpt = truncate(&redact(&redact_exact(&body, api_key)), 300);
+        if (300..400).contains(&status) {
+            return Err(format!(
+                "redirect not followed (HTTP {status}; provider egress is pinned to the configured base_url)"
+            ));
+        }
+        if !(200..300).contains(&status) {
+            return Err(map_status_error(status, &excerpt, None).to_string());
+        }
+        let value: Value = serde_json::from_str(&body).map_err(|_| {
+            format!("malformed provider response: /models did not return JSON: {excerpt}")
+        })?;
+        Ok(value
+            .get("data")
+            .and_then(|d| d.as_array())
+            .map(|items| items.len())
+            .unwrap_or(0))
+    };
+    match tokio::time::timeout(timeout, probe).await {
+        Ok(result) => result,
+        Err(_) => Err(format!(
+            "provider timeout (connection test exceeded {}s)",
+            timeout.as_secs().max(1)
+        )),
     }
 }
 

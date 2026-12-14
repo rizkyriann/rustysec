@@ -887,16 +887,8 @@ fn run_narrative(
         })?;
     }
 
-    let key_env = cfg.provider.api_key_env.clone();
-    let api_key = match std::env::var(&key_env) {
-        Ok(v) if !v.trim().is_empty() => v,
-        _ => {
-            return Err(CliError::new(
-                5,
-                format!("no API key in {key_env} for narrative generation"),
-            ));
-        }
-    };
+    let api_key = crate::provider_setup::require_key(loaded, cli.config.as_deref())
+        .map_err(|e| CliError::new(5, format!("{e} (needed for narrative generation)")))?;
     if cfg.provider.base_url.contains("api.example.com") || model.ends_with("-model-name") {
         return Err(CliError::new(
             5,

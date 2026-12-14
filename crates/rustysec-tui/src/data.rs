@@ -22,8 +22,65 @@ use std::path::PathBuf;
 pub const SESSION_CAP: u64 = 200;
 pub const FINDING_CAP: u64 = 500;
 
+/// Provider Setup status for the Dashboard panel. Masked only:
+/// the key value never enters the TUI snapshot.
+#[derive(Debug, Clone)]
+pub struct ProviderSetupData {
+    pub base_url: String,
+    pub cheap: String,
+    pub standard: String,
+    pub strong: String,
+    pub default_tier: String,
+    pub api_key_env: String,
+    /// env | file | none
+    pub key_source: String,
+    pub config_path: String,
+    pub credential_path: String,
+    pub credential_error: Option<String>,
+}
+
+impl Default for ProviderSetupData {
+    fn default() -> Self {
+        ProviderSetupData {
+            base_url: "https://api.example.com/v1".into(),
+            cheap: "cheap-model-name".into(),
+            standard: "standard-model-name".into(),
+            strong: "strong-model-name".into(),
+            default_tier: "standard".into(),
+            api_key_env: "RUSTYSEC_API_KEY".into(),
+            key_source: "none".into(),
+            config_path: "~/.config/rustysec/config.toml".into(),
+            credential_path: "~/.config/rustysec/credentials.toml".into(),
+            credential_error: None,
+        }
+    }
+}
+
+impl ProviderSetupData {
+    pub fn key_set(&self) -> bool {
+        self.key_source != "none"
+    }
+    pub fn needs_setup(&self) -> bool {
+        !self.key_set()
+            || self.base_url.contains("api.example.com")
+            || [&self.cheap, &self.standard, &self.strong]
+                .iter()
+                .any(|m| m.ends_with("-model-name"))
+            || self.credential_error.is_some()
+    }
+    pub fn model_label(&self) -> String {
+        let model = match self.default_tier.as_str() {
+            "cheap" => &self.cheap,
+            "strong" => &self.strong,
+            _ => &self.standard,
+        };
+        format!("{} ({})", model, self.default_tier)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DashboardData {
+    pub provider: ProviderSetupData,
     pub latest_session_id: Option<String>,
     pub latest_session_used: u64,
     pub latest_task_id: Option<String>,
@@ -178,7 +235,7 @@ pub struct Snapshot {
 /// A partial reload produced by a refresh effect.
 #[derive(Debug, Clone)]
 pub enum DataPatch {
-    Dashboard(DashboardData),
+    Dashboard(Box<DashboardData>),
     Sessions(Vec<SessionRow>),
     Findings(FindingsBundle),
     Engagement(Box<EngagementData>),
@@ -197,6 +254,7 @@ pub enum DataPatch {
 /// flags). The TUI crate never re-derives policy from raw flags.
 pub struct Loader {
     pub config: Config,
+    pub provider: ProviderSetupData,
     pub db_path: PathBuf,
     pub external: ExternalSettings,
     pub scope: Option<NetworkScope>,
@@ -267,7 +325,10 @@ impl Loader {
 
     pub fn load_dashboard(&self) -> Result<DashboardData, String> {
         let Some(store) = self.open_store()? else {
-            return Ok(DashboardData::default());
+            return Ok(DashboardData {
+                provider: self.provider.clone(),
+                ..Default::default()
+            });
         };
         let rows = store.usage_rows(None).map_err(|e| e.to_string())?;
         let totals = rustysec_storage::totals_of(&rows);
@@ -306,6 +367,7 @@ impl Loader {
             .cache_stats(&rustysec_core::now_rfc3339())
             .unwrap_or_default();
         Ok(DashboardData {
+            provider: self.provider.clone(),
             latest_session_id,
             latest_session_used,
             latest_task_id,

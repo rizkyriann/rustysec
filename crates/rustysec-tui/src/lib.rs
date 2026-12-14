@@ -20,14 +20,14 @@ pub mod sanitize;
 pub mod theme;
 
 pub use app::{
-    ActionRequest, App, ApprovalPrompt, ConfirmPrompt, Effect, Form, FormKind, Header, Screen,
-    UiEvent, update,
+    ActionRequest, App, ApprovalPrompt, ConfirmPrompt, Effect, Form, FormKind, Header,
+    ProviderForm, Screen, UiEvent, update,
 };
 pub use bridge::{
     ActionOutcome, AgentUiEvent, ApprovalBridge, Backend, BridgeControl, EventBridge, NoBackend,
     SubmitRequest, TuiApprovalHandler, coalesce,
 };
-pub use data::{DataPatch, Loader, Snapshot};
+pub use data::{DataPatch, Loader, ProviderSetupData, Snapshot};
 pub use keys::Keymap;
 pub use theme::{Theme, ThemeKind};
 
@@ -53,6 +53,7 @@ use std::time::Instant;
 /// flags. The TUI never re-derives policy from raw flags.
 pub struct TuiOptions {
     pub config: Config,
+    pub provider: ProviderSetupData,
     pub db_path: PathBuf,
     pub external: ExternalSettings,
     pub scope: Option<NetworkScope>,
@@ -155,6 +156,7 @@ pub fn run(options: TuiOptions) -> Result<u8, String> {
     let keymap = Keymap::from_config(&options.config.tui.keys);
     let loader = Loader {
         config: options.config.clone(),
+        provider: options.provider.clone(),
         db_path: options.db_path.clone(),
         external: options.external.clone(),
         scope: options.scope.clone(),
@@ -375,12 +377,14 @@ async fn event_loop(
                                 notice: outcome.notice,
                                 refresh: outcome.refresh,
                                 session_id: outcome.session_id,
+                                provider: outcome.provider,
                                 is_error: false,
                             },
                             Err(e) => UiEvent::ActionDone {
                                 notice: e,
                                 refresh: None,
                                 session_id: None,
+                                provider: None,
                                 is_error: true,
                             },
                         };
@@ -410,7 +414,7 @@ async fn event_loop(
 fn refresh_patch(loader: &Loader, app: &App, screen: Screen) -> DataPatch {
     match screen {
         Screen::Dashboard => match loader.load_dashboard() {
-            Ok(d) => DataPatch::Dashboard(d),
+            Ok(d) => DataPatch::Dashboard(Box::new(d)),
             Err(e) => DataPatch::Error(e),
         },
         Screen::Sessions => match loader.load_sessions() {
@@ -431,7 +435,9 @@ fn refresh_patch(loader: &Loader, app: &App, screen: Screen) -> DataPatch {
             Ok(r) => DataPatch::Report(r),
             Err(e) => DataPatch::Error(e),
         },
-        Screen::Agent => DataPatch::Dashboard(loader.load_dashboard().unwrap_or_default()),
+        Screen::Agent => {
+            DataPatch::Dashboard(Box::new(loader.load_dashboard().unwrap_or_default()))
+        }
         Screen::Scope => {
             // Scope file is operator-authored; reload is a no-op
             // (restart to pick up edits, like config).

@@ -18,6 +18,7 @@
 //!   filesystem-write), and the modal forces it off again.
 
 use crate::app::{ActionRequest, ApprovalPrompt, Screen};
+use crate::data::ProviderSetupData;
 use rustysec_tools::policy::{ApprovalDecision, ApprovalHandler, ApprovalRequest};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -324,6 +325,8 @@ pub struct ActionOutcome {
     pub refresh: Option<Screen>,
     /// Session the agent screen is now bound to (resume).
     pub session_id: Option<String>,
+    /// Fresh Provider Setup status after save/test/remove (masked).
+    pub provider: Option<ProviderSetupData>,
 }
 
 /// The CLI-owned backend: agent tasks + actions through the same

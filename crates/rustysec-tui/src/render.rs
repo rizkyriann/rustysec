@@ -46,6 +46,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
     if app.form.is_some() {
         draw_form(frame, app, area);
     }
+    if app.provider_form.is_some() {
+        draw_provider_form(frame, app, area);
+    }
     if app.confirm.is_some() {
         draw_confirm(frame, app, area);
     }
@@ -100,6 +103,10 @@ fn footer_text(app: &App) -> String {
             app.header.budget_session
         );
     }
+    if app.provider_form.is_some() {
+        return " Provider Setup: Tab/↑↓ field · Ctrl-T test · Ctrl-S save · F2 show/hide key · Ctrl-D remove saved key · Esc cancel"
+            .to_string();
+    }
     if app.form.is_some() {
         return " form: Enter apply · Esc cancel · Tab cycle/toggles".to_string();
     }
@@ -126,6 +133,7 @@ fn footer_text(app: &App) -> String {
         format!(" · filter: {}", sanitize_line(&app.filter))
     };
     let actions = match app.screen {
+        Screen::Dashboard => " · p provider setup (endpoint/models/API key)",
         Screen::Sessions => " · R resume e rename A archive D delete x export",
         Screen::Findings => " · s status v validate x export",
         Screen::Auth => " · D forget (add via CLI auth add)",
@@ -1086,8 +1094,68 @@ fn draw_dash_panel(frame: &mut Frame, app: &App, area: Rect, panel: DashPanel, t
     );
 }
 
+fn draw_provider_panel(frame: &mut Frame, app: &App, area: Rect) {
+    let p = &app.dashboard.provider;
+    let inner_w = area.width.saturating_sub(2) as usize;
+    let line = |text: String| Line::from(fit(&text, inner_w));
+    let key_line = if p.key_set() {
+        format!(
+            "api key: •••••••• set (source: {}) · credential file {} (0600)",
+            p.key_source, p.credential_path
+        )
+    } else {
+        format!(
+            "api key: not set — press p to enter endpoint + models + key ({} env also works)",
+            p.api_key_env
+        )
+    };
+    let mut lines = vec![
+        line(format!(
+            "endpoint: {} · models cheap={} standard={} strong={}",
+            sanitize_line(&p.base_url),
+            sanitize_line(&p.cheap),
+            sanitize_line(&p.standard),
+            sanitize_line(&p.strong)
+        )),
+        line(key_line),
+        line(if p.needs_setup() {
+            "ACTION NEEDED: press p (or Enter) for Provider Setup — no manual config editing; key stored separately (0600), never in config.toml"
+                .to_string()
+        } else {
+            "press p to change endpoint/models/key · Ctrl-T in the form tests the connection"
+                .to_string()
+        }),
+    ];
+    if let Some(err) = &p.credential_error {
+        lines.push(Line::from(Span::styled(
+            fit(&sanitize_line(err), inner_w),
+            app.theme.error,
+        )));
+    }
+    let title = if p.needs_setup() {
+        "Provider Setup — ACTION NEEDED (p)"
+    } else {
+        "Provider Setup (p)"
+    };
+    draw_lines(frame, app, area, title, lines, 0);
+}
+
 fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
     use DashPanel::*;
+    // Provider Setup strip is always first/prominent; the segment
+    // grid keeps the remaining space.
+    let provider_h = if app.dashboard.provider.credential_error.is_some() {
+        6
+    } else {
+        5
+    }
+    .min(area.height.saturating_sub(6).max(3));
+    let split = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(provider_h), Constraint::Min(3)])
+        .split(area);
+    draw_provider_panel(frame, app, split[0]);
+    let area = split[1];
     if area.width >= 110 && area.height >= 14 {
         // Wide: 3x2 grid. Overview/Engagement get the wider column
         // (gauges, coverage names); the rest share the remainder.
@@ -1109,7 +1177,7 @@ fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
                 draw_dash_panel(frame, app, *col, panel, "");
             }
         }
-    } else if area.width >= 80 && area.height >= 18 {
+    } else if area.width >= 80 && area.height >= 14 {
         // Medium (incl. 80x24): 2x3 grid, taller first row so the
         // usage gauges and phase caps fit without truncation.
         let rows = Layout::default()
@@ -2024,6 +2092,9 @@ fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
             "        c/s/l interest pause; p pushback plan; D deep-coverage offer/accept; X decline (confirm)",
         ),
         Line::from("Guided scan form: Tab tools -> auth label; dalfox intrusive approve-each"),
+        Line::from(
+            "Dashboard: p Provider Setup (endpoint/models/API key masked; Tab field, Ctrl-T test, Ctrl-S save, F2 show/hide, Ctrl-D remove key)",
+        ),
         Line::from("Esc/Ctrl-C              cancel running task; again to exit"),
         Line::from(format!("{q}                       quit (idle)")),
         Line::from("Ctrl-C                  quit (idle); cancel task; deny in modal"),
@@ -2237,6 +2308,81 @@ fn draw_form(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(
         Paragraph::new(lines)
             .block(block(app, "Form"))
+            .wrap(Wrap { trim: false }),
+        rect,
+    );
+}
+
+fn draw_provider_form(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(form) = &app.provider_form else {
+        return;
+    };
+    let p = &app.dashboard.provider;
+    let rect = centered(area, 84, 62);
+    let inner_w = rect.width.saturating_sub(4) as usize;
+    let field_line = |idx: usize, label: &str, value: &str| -> Line<'static> {
+        let marker = if form.field == idx { ">" } else { " " };
+        let cursor = if form.field == idx { "_" } else { "" };
+        let text = format!("{marker} {label:<14} {value}{cursor}");
+        if form.field == idx {
+            Line::from(Span::styled(fit(&text, inner_w), app.theme.selected))
+        } else {
+            Line::from(fit(&text, inner_w))
+        }
+    };
+    let key_display = if form.api_key.is_empty() {
+        if p.key_set() {
+            format!(
+                "•••••••• (saved via {}; leave empty to keep, type to replace)",
+                p.key_source
+            )
+        } else {
+            "(paste or type your API key)".to_string()
+        }
+    } else if form.show_key {
+        sanitize_line(&form.api_key)
+    } else {
+        "•".repeat(form.api_key.chars().count().min(32))
+    };
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "Provider Setup — endpoint + models go to config.toml; the API key goes ONLY to the separate credential file (0600)",
+            app.theme.title,
+        )),
+        Line::from(fit(
+            &format!(
+                "config: {} · credentials: {} · {} env overrides the file",
+                p.config_path, p.credential_path, p.api_key_env
+            ),
+            inner_w,
+        )),
+        Line::from(""),
+        field_line(0, "endpoint", &sanitize_line(&form.base_url)),
+        field_line(1, "cheap model", &sanitize_line(&form.cheap)),
+        field_line(2, "standard model", &sanitize_line(&form.standard)),
+        field_line(3, "strong model", &sanitize_line(&form.strong)),
+        field_line(4, "api key", &key_display),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Tab/↑↓ next field · Enter next (last field: save) · Ctrl-T test connection · Ctrl-S save · F2 show/hide key · Ctrl-U clear field",
+            app.theme.dim,
+        )),
+        Line::from(Span::styled(
+            "Ctrl-D remove saved key (confirm) · Esc cancel (entered key discarded) · paste supported",
+            app.theme.dim,
+        )),
+    ];
+    if let Some(message) = &form.message {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            fit(&sanitize_line(message), inner_w),
+            app.theme.warn,
+        )));
+    }
+    frame.render_widget(Clear, rect);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block(app, "Provider Setup"))
             .wrap(Wrap { trim: false }),
         rect,
     );

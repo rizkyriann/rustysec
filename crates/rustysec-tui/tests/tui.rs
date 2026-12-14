@@ -85,6 +85,7 @@ fn fixture_app() -> App {
             cache_bytes: 1024,
             recent_sessions: vec![session("sess_1", "fixture audit")],
             db_present: true,
+            ..Default::default()
         },
         sessions: vec![
             session("sess_1", "fixture audit"),
@@ -836,6 +837,7 @@ fn loader_reads_usage_sessions_findings_report_tools() {
     }
     let loader = Loader {
         config: Config::default(),
+        provider: Default::default(),
         db_path,
         external,
         scope: None,
@@ -872,6 +874,7 @@ fn loader_without_db_is_empty_not_created() {
     let db_path = dir.path().join("missing.db");
     let loader = Loader {
         config: Config::default(),
+        provider: Default::default(),
         db_path: db_path.clone(),
         external: ExternalSettings::default(),
         scope: None,
@@ -1074,4 +1077,57 @@ fn engagement_screen_proof_viewer_and_intent_confirm() {
             decision: "decline".into()
         })]
     );
+}
+
+#[test]
+fn provider_setup_panel_form_masked_and_dispatch() {
+    use rustysec_tui::app::ActionRequest;
+    let mut app = fixture_app();
+    // Default fixture provider is placeholder + no key: prominent.
+    let text = render_to_string(&app, 160, 40);
+    assert!(text.contains("Provider Setup — ACTION NEEDED"), "{text}");
+    assert!(text.contains("api key: not set"), "{text}");
+    // Open with p, paste a synthetic key into the key field.
+    ch(&mut app, 'p');
+    assert!(app.provider_form.is_some());
+    for _ in 0..4 {
+        key(&mut app, KeyCode::Tab);
+    }
+    app.update(UiEvent::Paste(
+        "synthetic-pasted-key-123".to_string(),
+        10_000,
+    ));
+    let text = render_to_string(&app, 160, 40);
+    assert!(text.contains("Provider Setup"), "{text}");
+    assert!(
+        !text.contains("synthetic-pasted-key-123"),
+        "key must render masked:\n{text}"
+    );
+    assert!(text.contains("••••"), "{text}");
+    let form_debug = format!("{:?}", app.provider_form.as_ref().unwrap());
+    assert!(!form_debug.contains("synthetic-pasted-key"), "{form_debug}");
+    // Ctrl-T dispatches a test carrying the key; Debug redacts it.
+    let effects = app.update(UiEvent::Key(
+        KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+        10_000,
+    ));
+    assert_eq!(effects.len(), 1);
+    match &effects[0] {
+        Effect::Action(action @ ActionRequest::ProviderTest { api_key, .. }) => {
+            assert_eq!(api_key.as_deref(), Some("synthetic-pasted-key-123"));
+            assert!(!format!("{action:?}").contains("synthetic-pasted-key"));
+        }
+        other => panic!("expected ProviderTest, got {other:?}"),
+    }
+    // Ctrl-S dispatches save; Esc cancels and discards the form/key.
+    let effects = app.update(UiEvent::Key(
+        KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+        10_000,
+    ));
+    assert!(matches!(
+        &effects[0],
+        Effect::Action(ActionRequest::ProviderSave { .. })
+    ));
+    key(&mut app, KeyCode::Esc);
+    assert!(app.provider_form.is_none());
 }

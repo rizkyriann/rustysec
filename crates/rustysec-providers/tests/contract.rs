@@ -297,3 +297,90 @@ async fn tool_rejection_is_typed() {
     );
     assert!(failure.error.to_string().contains("--no-tools"));
 }
+
+#[tokio::test]
+async fn test_connection_success_401_redirect_timeout() {
+    // Success: model count, bearer key sent, GET /models.
+    let (url, captured) = mock_server(vec![http_response(
+        200,
+        "application/json",
+        r#"{"data":[{"id":"m1"},{"id":"m2"}]}"#,
+        "",
+    )])
+    .await;
+    let count = test_connection(
+        &url,
+        "synthetic-test-key-1234567890",
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(count, 2);
+    assert!(
+        captured.lock().unwrap()[0].contains("GET /v1/models"),
+        "captured request"
+    );
+
+    // 401: typed auth error, key never echoed even if body has it.
+    let (url, _) = mock_server(vec![http_response(
+        401,
+        "application/json",
+        r#"{"error":"bad key synthetic-test-key-1234567890"}"#,
+        "",
+    )])
+    .await;
+    let err = test_connection(
+        &url,
+        "synthetic-test-key-1234567890",
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("authentication failed"), "{err}");
+    assert!(!err.contains("synthetic-test-key"), "{err}");
+
+    // Redirect: never followed (egress pinned).
+    let (url, captured) = mock_server(vec![http_response(
+        302,
+        "application/json",
+        "{}",
+        "location: https://elsewhere.example/v1/models\r\n",
+    )])
+    .await;
+    let err = test_connection(
+        &url,
+        "synthetic-test-key-1234567890",
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("redirect not followed"), "{err}");
+    assert_eq!(captured.lock().unwrap().len(), 1);
+
+    // Timeout: server accepts then stalls past the bound.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((_socket, _)) = listener.accept().await {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    });
+    let err = test_connection(
+        &format!("http://{addr}/v1"),
+        "synthetic-test-key-1234567890",
+        Duration::from_millis(50),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("timeout"), "{err}");
+
+    // Plain HTTP non-loopback refused before any request.
+    let err = test_connection(
+        "http://api.example.com/v1",
+        "synthetic",
+        Duration::from_secs(1),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("https://"), "{err}");
+}

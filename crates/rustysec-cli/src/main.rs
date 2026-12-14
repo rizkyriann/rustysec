@@ -13,6 +13,7 @@ mod phase10_cli;
 mod phase11_cli;
 mod phase6_cli;
 mod phase8_cli;
+mod provider_setup;
 mod proxy_cli;
 mod skills_install;
 mod triage_cli;
@@ -110,12 +111,12 @@ Exit codes: 0 success · 1 general error · 2 usage/config/not-found error · \
 6 tool/no-progress/limit · 130 user interrupt · 141 broken pipe (SIGPIPE).\n\n\
 Prompts and compact tool-result envelopes are sent to the provider endpoint you configure; \
 raw tool output stays in the local evidence store. API keys are read only from the \
-environment variable named by provider.api_key_env."
+environment variable named by provider.api_key_env (env wins) or the separate 0600 credential file written by Dashboard Provider Setup; never config.toml."
 )]
 pub(crate) struct Cli {
     /// Use this config file instead of user/project config
     #[arg(long, global = true)]
-    config: Option<PathBuf>,
+    pub(crate) config: Option<PathBuf>,
     /// Model name override (keeps the selected tier's pricing)
     #[arg(long, global = true)]
     pub(crate) model: Option<String>,
@@ -260,6 +261,11 @@ enum Command {
     Config {
         #[command(subcommand)]
         action: ConfigAction,
+    },
+    /// Provider endpoint/model/key status (masked; --test probes /models)
+    Provider {
+        #[command(subcommand)]
+        action: ProviderAction,
     },
     /// Token/cost usage report (offline, no API key needed)
     Usage {
@@ -622,6 +628,16 @@ enum ToolsAction {
 }
 
 #[derive(Subcommand, Debug)]
+enum ProviderAction {
+    /// Show endpoint, models, and key source (env|file|none, masked)
+    Status {
+        /// Also probe GET {base_url}/models (redirects never followed)
+        #[arg(long)]
+        test: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum ConfigAction {
     /// Show effective config with sources, secrets masked
     Show,
@@ -720,7 +736,7 @@ pub(crate) fn require_valid(loaded: &Loaded) -> CliResult<()> {
     let mut all_errors = errors;
     for v in &loaded.secret_violations {
         all_errors.push(format!(
-            "{v} contains a secret value in a config file; remove it and use the environment variable named by provider.api_key_env"
+            "{v} contains a secret value in a config file; remove it and use Dashboard Provider Setup (separate 0600 credential file) or the environment variable named by provider.api_key_env"
         ));
     }
     if !stderr_notices_suppressed() {
@@ -870,6 +886,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
         Some(Command::Proxy { action }) => proxy_cli::proxy_command(cli, action),
         Some(Command::Proof { action }) => proxy_cli::proof_command(cli, action),
         Some(Command::Config { action }) => config_command(cli, action),
+        Some(Command::Provider { action }) => provider_command(cli, action),
         Some(Command::Usage { session, since }) => usage_command(cli, session, since),
         Some(Command::Chat {
             prompt,
@@ -1030,7 +1047,25 @@ fn tui_command(cli: &Cli, skills_compat: &[PathBuf]) -> CliResult<u8> {
         )
         .map_err(|e| CliError::new(2, e))?;
         let loaded = load_config(cli)?;
-        require_valid(&loaded)?;
+        // Provider endpoint/model problems are fixable in Dashboard
+        // Provider Setup, so they must not block the TUI; every
+        // other validation error (incl. secret-in-config) still does.
+        {
+            let (errors, _) = loaded.config.validate();
+            let blocking: Vec<String> = errors
+                .into_iter()
+                .filter(|e| !e.starts_with("provider.base_url") && !e.contains("must not be empty"))
+                .chain(loaded.secret_violations.iter().map(|v| {
+                    format!("{v} contains a secret value in a config file; remove it first")
+                }))
+                .collect();
+            if !blocking.is_empty() {
+                return Err(CliError::new(
+                    2,
+                    format!("invalid config:\n  - {}", blocking.join("\n  - ")),
+                ));
+            }
+        }
         let cfg = &loaded.config;
         // Scope precedence matches scan/chat: --scope > [scope]
         // scope_file > security.default_scope_path.
@@ -1085,6 +1120,10 @@ fn tui_command(cli: &Cli, skills_compat: &[PathBuf]) -> CliResult<u8> {
         };
         rustysec_tui::run(rustysec_tui::TuiOptions {
             config: cfg.clone(),
+            provider: provider_setup_data(
+                &provider_setup::status(&loaded, cli.config.as_deref()),
+                &loaded,
+            ),
             db_path: loaded.paths.db_path.clone(),
             external: external_settings_from_config(cfg),
             scope,
@@ -1353,14 +1392,16 @@ fn benchmark_command(
     if live {
         let loaded = load_config(cli)?;
         require_valid(&loaded)?;
-        let key_env = &loaded.config.provider.api_key_env;
-        let present = std::env::var(key_env).is_ok_and(|v| !v.trim().is_empty());
+        let present = provider_setup::resolve(
+            &loaded,
+            &provider_setup::setup_config_path(cli.config.as_deref(), &loaded),
+        )
+        .map(|resolved| resolved.is_some())
+        .unwrap_or(false);
         if !present {
             return Err(CliError::new(
                 2,
-                format!(
-                    "live benchmark refused: no API key in {key_env} (environment only, fresh key; never reuse an exposed key). Use --mock for the deterministic harness."
-                ),
+                "live benchmark refused: no API key configured (Dashboard Provider Setup or environment; fresh key, never reuse an exposed key). Use --mock for the deterministic harness.".to_string(),
             ));
         }
         return Err(CliError::new(
@@ -2906,18 +2947,8 @@ fn skills_command(cli: &Cli, action: &SkillsAction) -> CliResult<u8> {
             );
             if *with_model && decision.ambiguous && decision.error.is_none() {
                 let cfg = &loaded.config;
-                let key = std::env::var(&cfg.provider.api_key_env)
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())
-                    .ok_or_else(|| {
-                        CliError::new(
-                            2,
-                            format!(
-                                "--with-model needs an API key in {} (environment only)",
-                                cfg.provider.api_key_env
-                            ),
-                        )
-                    })?;
+                let key = provider_setup::require_key(&loaded, cli.config.as_deref())
+                    .map_err(|e| CliError::new(2, format!("--with-model: {e}")))?;
                 let provider = OpenAiCompatibleProvider::new(ProviderSettings {
                     base_url: cfg.provider.base_url.clone(),
                     api_key: key,
@@ -3077,6 +3108,107 @@ fn skills_command(cli: &Cli, action: &SkillsAction) -> CliResult<u8> {
 
 // ---------------------------------------------------------------- config ---
 
+#[cfg(feature = "tui")]
+pub(crate) fn provider_setup_data(
+    status: &provider_setup::ProviderStatus,
+    loaded: &Loaded,
+) -> rustysec_tui::ProviderSetupData {
+    rustysec_tui::ProviderSetupData {
+        base_url: status.base_url.clone(),
+        cheap: status.cheap.clone(),
+        standard: status.standard.clone(),
+        strong: status.strong.clone(),
+        default_tier: loaded.config.models.default_tier.clone(),
+        api_key_env: status.api_key_env.clone(),
+        key_source: status.key_source.as_str().to_string(),
+        config_path: status.config_path.display().to_string(),
+        credential_path: status.credential_path.display().to_string(),
+        credential_error: status.credential_error.clone(),
+    }
+}
+
+fn provider_command(cli: &Cli, action: &ProviderAction) -> CliResult<u8> {
+    let loaded = load_config(cli)?;
+    match action {
+        ProviderAction::Status { test } => {
+            let status = provider_setup::status(&loaded, cli.config.as_deref());
+            let mut test_result: Option<Result<usize, String>> = None;
+            if *test {
+                test_result = Some(provider_setup::test_setup(
+                    &loaded,
+                    &status.config_path,
+                    &status.base_url,
+                    None,
+                ));
+            }
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "base_url": status.base_url,
+                        "models": {
+                            "cheap": status.cheap,
+                            "standard": status.standard,
+                            "strong": status.strong,
+                        },
+                        "api_key": if status.key_set() { provider_setup::MASKED } else { "not set" },
+                        "key_source": status.key_source.as_str(),
+                        "api_key_env": status.api_key_env,
+                        "config_path": status.config_path.display().to_string(),
+                        "credential_path": status.credential_path.display().to_string(),
+                        "needs_setup": status.needs_setup(),
+                        "credential_error": status.credential_error,
+                        "test": test_result.as_ref().map(|r| match r {
+                            Ok(count) => serde_json::json!({"ok": true, "models": count}),
+                            Err(e) => serde_json::json!({"ok": false, "error": e}),
+                        }),
+                    }))
+                    .unwrap()
+                );
+            } else {
+                println!("endpoint:       {}", status.base_url);
+                println!(
+                    "models:         cheap={} standard={} strong={}",
+                    status.cheap, status.standard, status.strong
+                );
+                println!(
+                    "api key:        {} (source: {})",
+                    if status.key_set() {
+                        provider_setup::MASKED
+                    } else {
+                        "not set"
+                    },
+                    status.key_source.as_str()
+                );
+                println!("config:         {}", status.config_path.display());
+                println!(
+                    "credential file: {} (0600; {} env overrides)",
+                    status.credential_path.display(),
+                    status.api_key_env
+                );
+                if status.needs_setup() {
+                    println!(
+                        "setup needed:   run `rustysec tui`, Dashboard Provider Setup (press p)"
+                    );
+                }
+                if let Some(err) = &status.credential_error {
+                    eprintln!("rustysec: warning: {err}");
+                }
+                if let Some(result) = &test_result {
+                    match result {
+                        Ok(count) => println!("test:           ok ({count} model(s) listed)"),
+                        Err(e) => println!("test:           failed: {e}"),
+                    }
+                }
+            }
+            match test_result {
+                Some(Err(e)) => Err(CliError::new(5, format!("provider test failed: {e}"))),
+                _ => Ok(0),
+            }
+        }
+    }
+}
+
 fn config_command(cli: &Cli, action: &ConfigAction) -> CliResult<u8> {
     let loaded = load_config(cli)?;
     match action {
@@ -3090,6 +3222,14 @@ fn config_command(cli: &Cli, action: &ConfigAction) -> CliResult<u8> {
                 } else {
                     "absent"
                 }
+            );
+            println!(
+                "credentials:    {} (0600, Dashboard Provider Setup; env overrides)",
+                provider_setup::credential_path_for(&provider_setup::setup_config_path(
+                    cli.config.as_deref(),
+                    &loaded
+                ))
+                .display()
             );
             println!("data dir:       {}", loaded.paths.data_dir.display());
             println!("database:       {}", loaded.paths.db_path.display());
@@ -3140,9 +3280,19 @@ fn config_command(cli: &Cli, action: &ConfigAction) -> CliResult<u8> {
                 println!("{path} = {value}  [{source}]{inert}");
             }
             let key_env = &loaded.config.provider.api_key_env;
-            let key_state = match std::env::var(key_env) {
-                Ok(v) if !v.is_empty() => format!("[set via {key_env}]"),
-                _ => format!("[not set; export {key_env} to chat]"),
+            let provider_status = provider_setup::status(&loaded, cli.config.as_deref());
+            let key_state = match provider_status.key_source {
+                provider_setup::KeySource::Env => {
+                    format!("[{} set via {key_env} (env)]", provider_setup::MASKED)
+                }
+                provider_setup::KeySource::File => format!(
+                    "[{} set via credential file {}]",
+                    provider_setup::MASKED,
+                    provider_status.credential_path.display()
+                ),
+                provider_setup::KeySource::None => format!(
+                    "[not set; run `rustysec tui` Dashboard Provider Setup (p) or export {key_env}]"
+                ),
             };
             println!("provider.api_key = {key_state}");
             for k in &loaded.unknown_keys {
@@ -3150,7 +3300,7 @@ fn config_command(cli: &Cli, action: &ConfigAction) -> CliResult<u8> {
             }
             for v in &loaded.secret_violations {
                 eprintln!(
-                    "rustysec: warning: {v} contains a secret value in a config file (masked above); remove it and use {key_env}"
+                    "rustysec: warning: {v} contains a secret value in a config file (masked above); remove it and use Dashboard Provider Setup or {key_env}"
                 );
             }
             for w in &warnings {
@@ -3199,9 +3349,10 @@ fn config_command(cli: &Cli, action: &ConfigAction) -> CliResult<u8> {
                 let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600));
             }
             println!("wrote example config to {}", target.display());
-            println!("Next: set provider.base_url and model names, then export your API key:");
+            println!("Next: run `rustysec tui`, Dashboard Provider Setup (press p),");
+            println!("enter endpoint + models + API key there (key goes to a separate 0600");
             println!(
-                "  export {}=\"<your key>\"",
+                "credential file), or export {} instead.",
                 loaded.config.provider.api_key_env
             );
             println!("Note: chat content is sent to the provider endpoint you configure.");
@@ -4370,23 +4521,14 @@ pub(crate) fn prepare_chat(
         }
     }
 
-    // API key: environment only, checked before any network call.
-    let key_env = cfg.provider.api_key_env.clone();
-    let api_key = match std::env::var(&key_env) {
-        Ok(v) if !v.trim().is_empty() => v,
-        _ => {
-            return Err(CliError::new(
-                2,
-                format!(
-                    "no API key: set the {key_env} environment variable to your key (keys are read from the environment only, never from config files)"
-                ),
-            ));
-        }
-    };
+    // API key: env override, else separate 0600 credential file;
+    // checked before any network call, never from config.toml.
+    let api_key = provider_setup::require_key(&loaded, cli.config.as_deref())
+        .map_err(|e| CliError::new(2, e))?;
     if cfg.provider.base_url.contains("api.example.com") || model.ends_with("-model-name") {
         return Err(CliError::new(
             2,
-            "provider endpoint/model are still placeholders; set provider.base_url and models.* in your config (see `rustysec config init`), or pass --model",
+            "provider endpoint/model are still placeholders; open `rustysec tui` Dashboard Provider Setup (press p) to set endpoint + models + key, or pass --model",
         ));
     }
 

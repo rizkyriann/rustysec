@@ -7,8 +7,8 @@
 
 use crate::bridge::{AgentUiEvent, SubmitRequest};
 use crate::data::{
-    AuthRow, DashboardData, DataPatch, EngagementData, ProofView, ReportPreview, ScopeData,
-    SessionDetail, Snapshot, ToolRow,
+    AuthRow, DashboardData, DataPatch, EngagementData, ProofView, ProviderSetupData, ReportPreview,
+    ScopeData, SessionDetail, Snapshot, ToolRow,
 };
 use crate::keys::{Action, Keymap, approval};
 use crate::sanitize::{sanitize_delta, sanitize_line, sanitize_text};
@@ -145,7 +145,7 @@ impl ApprovalPrompt {
 
 /// Non-agent operator action, executed by the backend through the
 /// same storage/report APIs as the CLI (parity §6.3).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ActionRequest {
     SessionResume {
         id: String,
@@ -217,6 +217,123 @@ pub enum ActionRequest {
         engagement: String,
         decision: String,
     },
+    /// Dashboard Provider Setup: save endpoint+models to config,
+    /// key (when entered) to the separate 0600 credential file.
+    ProviderSave {
+        base_url: String,
+        cheap: String,
+        standard: String,
+        strong: String,
+        api_key: Option<String>,
+    },
+    /// Dashboard Provider Setup: probe GET {base_url}/models with
+    /// the entered key, else the saved/env key. Nothing persisted.
+    ProviderTest {
+        base_url: String,
+        api_key: Option<String>,
+    },
+    /// Dashboard Provider Setup: delete the credential file
+    /// (destructive confirm; env override is unaffected).
+    ProviderRemoveKey,
+}
+
+impl std::fmt::Debug for ActionRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The entered API key must never reach Debug output/logs.
+        match self {
+            ActionRequest::ProviderSave {
+                base_url,
+                cheap,
+                standard,
+                strong,
+                api_key,
+            } => f
+                .debug_struct("ProviderSave")
+                .field("base_url", base_url)
+                .field("cheap", cheap)
+                .field("standard", standard)
+                .field("strong", strong)
+                .field("api_key", &api_key.as_ref().map(|_| "[REDACTED]"))
+                .finish(),
+            ActionRequest::ProviderTest { base_url, api_key } => f
+                .debug_struct("ProviderTest")
+                .field("base_url", base_url)
+                .field("api_key", &api_key.as_ref().map(|_| "[REDACTED]"))
+                .finish(),
+            other => {
+                let name = match other {
+                    ActionRequest::SessionResume { .. } => "SessionResume",
+                    ActionRequest::SessionRename { .. } => "SessionRename",
+                    ActionRequest::SessionArchive { .. } => "SessionArchive",
+                    ActionRequest::SessionDelete { .. } => "SessionDelete",
+                    ActionRequest::SessionExport { .. } => "SessionExport",
+                    ActionRequest::FindingStatus { .. } => "FindingStatus",
+                    ActionRequest::FindingExport { .. } => "FindingExport",
+                    ActionRequest::ReportExport { .. } => "ReportExport",
+                    ActionRequest::FindingValidate { .. } => "FindingValidate",
+                    ActionRequest::AuthForget { .. } => "AuthForget",
+                    ActionRequest::IntentApprove { .. } => "IntentApprove",
+                    ActionRequest::IntentSkip { .. } => "IntentSkip",
+                    ActionRequest::InterestPauseDecision { .. } => "InterestPauseDecision",
+                    ActionRequest::PushbackPlan { .. } => "PushbackPlan",
+                    ActionRequest::DeepCoverage { .. } => "DeepCoverage",
+                    ActionRequest::ProviderRemoveKey => "ProviderRemoveKey",
+                    ActionRequest::ProviderSave { .. } | ActionRequest::ProviderTest { .. } => {
+                        unreachable!()
+                    }
+                };
+                write!(f, "{name}")
+            }
+        }
+    }
+}
+
+/// Dashboard Provider Setup form state. The API key field starts
+/// empty (saved key is never loaded into the form) and is cleared
+/// on dispatch/cancel; Debug redacts it.
+#[derive(Clone)]
+pub struct ProviderForm {
+    pub base_url: String,
+    pub cheap: String,
+    pub standard: String,
+    pub strong: String,
+    pub api_key: String,
+    /// 0 endpoint, 1 cheap, 2 standard, 3 strong, 4 api key.
+    pub field: usize,
+    pub show_key: bool,
+    pub message: Option<String>,
+}
+
+impl std::fmt::Debug for ProviderForm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderForm")
+            .field("base_url", &self.base_url)
+            .field("cheap", &self.cheap)
+            .field("standard", &self.standard)
+            .field("strong", &self.strong)
+            .field(
+                "api_key",
+                &if self.api_key.is_empty() {
+                    "[empty]"
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field("field", &self.field)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProviderForm {
+    pub fn field_value_mut(&mut self) -> &mut String {
+        match self.field {
+            0 => &mut self.base_url,
+            1 => &mut self.cheap,
+            2 => &mut self.standard,
+            3 => &mut self.strong,
+            _ => &mut self.api_key,
+        }
+    }
 }
 
 /// Destructive-action confirm (§7.4): same discipline as the
@@ -299,6 +416,7 @@ pub enum UiEvent {
         notice: String,
         refresh: Option<Screen>,
         session_id: Option<String>,
+        provider: Option<ProviderSetupData>,
         is_error: bool,
     },
 }
@@ -331,6 +449,7 @@ enum InputMode {
     AgentPrompt,
     ScopeTest,
     Form,
+    ProviderSetup,
 }
 
 pub struct App {
@@ -381,6 +500,7 @@ pub struct App {
     pub approvals: VecDeque<ApprovalPrompt>,
     pub confirm: Option<ConfirmPrompt>,
     pub form: Option<Form>,
+    pub provider_form: Option<ProviderForm>,
     /// Live budget gauges for the running/last task (part 2).
     pub agent_task_used: u64,
     pub agent_session_used: u64,
@@ -468,6 +588,7 @@ impl App {
             approvals: VecDeque::new(),
             confirm: None,
             form: None,
+            provider_form: None,
             agent_task_used: 0,
             agent_session_used: 0,
             classification_line: None,
@@ -677,6 +798,7 @@ impl App {
                     effects.extend(self.decide(ApprovalDecision::Deny, now_ms));
                 }
                 self.confirm = None;
+                self.provider_form = None;
                 if self.agent_running {
                     effects.push(Effect::CancelTask);
                 }
@@ -689,8 +811,27 @@ impl App {
                 notice,
                 refresh,
                 session_id,
+                provider,
                 is_error,
             } => {
+                if let Some(provider) = provider {
+                    self.header.model_label = provider.model_label();
+                    self.dashboard.provider = provider;
+                }
+                if self.provider_form.is_some() {
+                    if is_error || notice.starts_with("provider test") {
+                        // Stay in the form so the operator can fix
+                        // the endpoint/key; result shown in-form.
+                        if let Some(form) = &mut self.provider_form {
+                            form.message = Some(sanitize_line(&notice));
+                        }
+                    } else {
+                        // Saved/removed: close, entered key already
+                        // cleared on dispatch.
+                        self.provider_form = None;
+                        self.input_mode = InputMode::Normal;
+                    }
+                }
                 if let Some(id) = session_id {
                     self.current_session = Some(id.clone());
                     self.header.session_label = id.chars().take(18).collect();
@@ -913,7 +1054,7 @@ impl App {
 
     fn apply_patch(&mut self, patch: DataPatch) {
         match patch {
-            DataPatch::Dashboard(d) => self.dashboard = d,
+            DataPatch::Dashboard(d) => self.dashboard = *d,
             DataPatch::Sessions(s) => self.sessions = s,
             DataPatch::Findings(bundle) => {
                 self.findings = bundle.findings;
@@ -983,6 +1124,16 @@ impl App {
             InputMode::Form => {
                 if let Some(form) = &mut self.form {
                     form.input.push_str(flat.trim());
+                }
+            }
+            InputMode::ProviderSetup => {
+                if let Some(form) = &mut self.provider_form {
+                    let cleaned: String = flat
+                        .chars()
+                        .filter(|c| !c.is_whitespace() && !c.is_control())
+                        .take(512)
+                        .collect();
+                    form.field_value_mut().push_str(&cleaned);
                 }
             }
             InputMode::Normal => {}
@@ -1084,6 +1235,7 @@ impl App {
             InputMode::AgentPrompt => self.on_prompt_key(key),
             InputMode::ScopeTest => self.on_scope_key(key),
             InputMode::Form => self.on_form_key(key),
+            InputMode::ProviderSetup => self.on_provider_key(key),
             InputMode::Normal => self.on_normal_key(key),
         }
     }
@@ -1427,6 +1579,10 @@ impl App {
                     self.input_mode = InputMode::AgentPrompt;
                     Vec::new()
                 }
+                Screen::Dashboard => {
+                    self.open_provider_form();
+                    Vec::new()
+                }
                 _ => Vec::new(),
             },
             KeyCode::Char(c)
@@ -1444,6 +1600,9 @@ impl App {
                 // Screen-local keys (after configurable actions, so a
                 // user binding always wins).
                 match (self.screen, c) {
+                    (Screen::Dashboard, 'p') => {
+                        self.open_provider_form();
+                    }
                     (Screen::Report, 'f') => {
                         const FORMATS: [&str; 5] = ["md", "json", "html", "csv", "sarif"];
                         let cur = FORMATS
@@ -1820,6 +1979,159 @@ impl App {
             }
             _ => Vec::new(),
         }
+    }
+
+    fn open_provider_form(&mut self) {
+        let p = &self.dashboard.provider;
+        self.provider_form = Some(ProviderForm {
+            base_url: p.base_url.clone(),
+            cheap: p.cheap.clone(),
+            standard: p.standard.clone(),
+            strong: p.strong.clone(),
+            // Saved key is never loaded into the form; empty means
+            // keep the saved/env key on save/test.
+            api_key: String::new(),
+            field: 0,
+            show_key: false,
+            message: p.credential_error.clone(),
+        });
+        self.input_mode = InputMode::ProviderSetup;
+    }
+
+    fn on_provider_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let now = self.last_now_ms;
+        match key.code {
+            KeyCode::Esc => {
+                // Cancel clears the entered key with the form.
+                self.provider_form = None;
+                self.input_mode = InputMode::Normal;
+                Vec::new()
+            }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.provider_form = None;
+                self.input_mode = InputMode::Normal;
+                self.cancel_or_quit()
+            }
+            KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.dispatch_provider_save()
+            }
+            KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.dispatch_provider_test()
+            }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let credential_path = self.dashboard.provider.credential_path.clone();
+                let env_note = if self.dashboard.provider.key_source == "env" {
+                    " Note: the env override stays active."
+                } else {
+                    ""
+                };
+                self.open_confirm(
+                    "Remove saved API key".to_string(),
+                    format!(
+                        "Delete the credential file {credential_path}? The endpoint/models in config stay.{env_note} y confirm · n/Esc keep"
+                    ),
+                    ActionRequest::ProviderRemoveKey,
+                    now,
+                )
+            }
+            KeyCode::F(2) => {
+                if let Some(form) = &mut self.provider_form {
+                    form.show_key = !form.show_key;
+                }
+                Vec::new()
+            }
+            KeyCode::Tab | KeyCode::Down => {
+                if let Some(form) = &mut self.provider_form {
+                    form.field = (form.field + 1) % 5;
+                }
+                Vec::new()
+            }
+            KeyCode::BackTab | KeyCode::Up => {
+                if let Some(form) = &mut self.provider_form {
+                    form.field = (form.field + 4) % 5;
+                }
+                Vec::new()
+            }
+            KeyCode::Enter => {
+                let last = self
+                    .provider_form
+                    .as_ref()
+                    .is_some_and(|form| form.field == 4);
+                if last {
+                    self.dispatch_provider_save()
+                } else {
+                    if let Some(form) = &mut self.provider_form {
+                        form.field += 1;
+                    }
+                    Vec::new()
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(form) = &mut self.provider_form {
+                    form.field_value_mut().pop();
+                }
+                Vec::new()
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(form) = &mut self.provider_form {
+                    form.field_value_mut().clear();
+                }
+                Vec::new()
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                if let Some(form) = &mut self.provider_form
+                    && !c.is_whitespace()
+                    && form.field_value_mut().chars().count() < 512
+                {
+                    form.field_value_mut().push(c);
+                }
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn dispatch_provider_save(&mut self) -> Vec<Effect> {
+        let Some(form) = &mut self.provider_form else {
+            self.input_mode = InputMode::Normal;
+            return Vec::new();
+        };
+        let action = ActionRequest::ProviderSave {
+            base_url: form.base_url.trim().to_string(),
+            cheap: form.cheap.trim().to_string(),
+            standard: form.standard.trim().to_string(),
+            strong: form.strong.trim().to_string(),
+            api_key: {
+                // Kept (masked) until save succeeds so an error
+                // does not force re-entry; form close clears it.
+                let key = form.api_key.trim().to_string();
+                form.show_key = false;
+                (!key.is_empty()).then_some(key)
+            },
+        };
+        form.message = Some("saving…".to_string());
+        self.request_action(action, self.last_now_ms)
+    }
+
+    fn dispatch_provider_test(&mut self) -> Vec<Effect> {
+        let Some(form) = &mut self.provider_form else {
+            self.input_mode = InputMode::Normal;
+            return Vec::new();
+        };
+        let action = ActionRequest::ProviderTest {
+            base_url: form.base_url.trim().to_string(),
+            api_key: {
+                let key = form.api_key.trim().to_string();
+                form.show_key = false;
+                (!key.is_empty()).then_some(key)
+            },
+        };
+        form.message = Some("testing connection (GET /models)…".to_string());
+        self.request_action(action, self.last_now_ms)
     }
 
     fn open_form(&mut self, form: Form) {

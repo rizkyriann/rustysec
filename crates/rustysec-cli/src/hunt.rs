@@ -3093,22 +3093,16 @@ pub fn hunt_command(cli: &Cli, args: &HuntArgs) -> CliResult<u8> {
     crate::require_valid(&loaded)?;
     let cfg = &loaded.config;
     if options.planner == "llm" {
-        let key_env = &cfg.provider.api_key_env;
-        if std::env::var(key_env)
-            .map(|v| v.trim().is_empty())
-            .unwrap_or(true)
-        {
-            return Err(CliError::new(
+        crate::provider_setup::require_key(&loaded, cli.config.as_deref()).map_err(|e| {
+            CliError::new(
                 2,
-                format!(
-                    "--planner llm requires an API key in the {key_env} environment variable (deterministic planner needs none)"
-                ),
-            ));
-        }
+                format!("--planner llm: {e} (deterministic planner needs none)"),
+            )
+        })?;
         if cfg.provider.base_url.contains("api.example.com") {
             return Err(CliError::new(
                 2,
-                "provider endpoint is still a placeholder; set provider.base_url in config",
+                "provider endpoint is still a placeholder; open `rustysec tui` Dashboard Provider Setup (press p)",
             ));
         }
     }
@@ -3632,17 +3626,14 @@ pub fn hunt_command(cli: &Cli, args: &HuntArgs) -> CliResult<u8> {
         project
     };
 
-    // LLM planner provider (only when opted in; key from env only).
+    // LLM planner provider (only when opted in; env or credential file).
     let llm_provider = if options.planner == "llm" {
-        let key_env = cfg.provider.api_key_env.clone();
-        let api_key = std::env::var(&key_env).ok().filter(|v| !v.trim().is_empty())
-            .ok_or_else(|| CliError::new(2, format!(
-                "--planner llm requires an API key in the {key_env} environment variable (deterministic planner needs none)"
-            )))?;
+        let api_key = crate::provider_setup::require_key(&loaded, cli.config.as_deref())
+            .map_err(|e| CliError::new(2, format!("--planner llm: {e}")))?;
         if cfg.provider.base_url.contains("api.example.com") {
             return Err(CliError::new(
                 2,
-                "provider endpoint is still a placeholder; set provider.base_url in config",
+                "provider endpoint is still a placeholder; open `rustysec tui` Dashboard Provider Setup (press p)",
             ));
         }
         Some(

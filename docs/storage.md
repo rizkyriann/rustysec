@@ -12,8 +12,12 @@ where, for how long, and how to delete it does not ship.
   SQLite WAL (`-wal`/`-shm` sidecars inherit `0600`).
 - Evidence: `<data_dir>/evidence/<session>/<evidence-id>.txt`,
   `0700`/`0600`, SHA-256 + size + secret-pattern flag in SQLite.
-- Config: `~/.config/rustysec/config.toml` (`0600`). API keys are
-  never stored; they come from the environment only.
+- Config: `~/.config/rustysec/config.toml` (`0600`); never contains
+  API keys (secret-like values are rejected).
+- Provider credential: `~/.config/rustysec/credentials.toml`
+  (directory `0700`, file `0600`), written only by Dashboard
+  Provider Setup; the `provider.api_key_env` environment variable
+  overrides it. Delete via the form (Ctrl-D) or remove the file.
 
 ## What is stored
 
