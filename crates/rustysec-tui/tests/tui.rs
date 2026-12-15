@@ -165,6 +165,19 @@ fn key_at(app: &mut App, code: KeyCode, now_ms: u64) -> Vec<Effect> {
 fn ch(app: &mut App, c: char) -> Vec<Effect> {
     key(app, KeyCode::Char(c))
 }
+
+/// Actions run on a backend thread; simulate completion before
+/// issuing the next (overlap is refused by design).
+fn action_done(app: &mut App) {
+    app.update(UiEvent::ActionDone {
+        notice: "done".into(),
+        refresh: None,
+        session_id: None,
+        provider: None,
+        provider_models: None,
+        is_error: false,
+    });
+}
 fn ch_at(app: &mut App, c: char, now_ms: u64) -> Vec<Effect> {
     key_at(app, KeyCode::Char(c), now_ms)
 }
@@ -1104,6 +1117,7 @@ fn engagement_screen_proof_viewer_and_intent_confirm() {
             id: "intent_1".into()
         })]
     );
+    action_done(&mut app);
     // Wave F keys: p pushback, D accept (offered), X decline —
     // each behind the confirm modal.
     ch_at(&mut app, 'p', 30_000);
@@ -1115,6 +1129,7 @@ fn engagement_screen_proof_viewer_and_intent_confirm() {
             engagement: "example".into()
         })]
     );
+    action_done(&mut app);
     ch_at(&mut app, 'D', 40_000);
     let effects = ch_at(&mut app, 'y', 41_000);
     assert_eq!(
@@ -1124,6 +1139,7 @@ fn engagement_screen_proof_viewer_and_intent_confirm() {
             decision: "accept".into()
         })]
     );
+    action_done(&mut app);
     ch_at(&mut app, 'X', 50_000);
     let effects = ch_at(&mut app, 'y', 51_000);
     assert_eq!(

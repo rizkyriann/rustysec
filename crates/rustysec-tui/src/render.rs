@@ -15,15 +15,22 @@ use std::collections::BTreeMap;
 pub fn draw(frame: &mut Frame, app: &App) {
     let area = frame.area();
     if area.width < 60 || area.height < 15 {
-        let msg = Paragraph::new(vec![
+        let mut lines = vec![
             Line::from("RustySec TUI"),
             Line::from(""),
             Line::from("Terminal too small (need at least 60x15; 80x24 recommended)."),
-            Line::from("Resize, or use the CLI: usage / session list / findings list / tools doctor / report."),
+            Line::from(
+                "Resize, or use the CLI: usage / session list / findings list / tools doctor / report.",
+            ),
             Line::from("q quits."),
-        ])
-        .style(app.theme.header)
-        .wrap(Wrap { trim: true });
+        ];
+        if let Some(activity) = app.activity_line() {
+            lines.push(Line::from(""));
+            lines.push(Line::from(activity));
+        }
+        let msg = Paragraph::new(lines)
+            .style(app.theme.header)
+            .wrap(Wrap { trim: true });
         frame.render_widget(msg, area);
         return;
     }
@@ -59,8 +66,12 @@ pub fn draw(frame: &mut Frame, app: &App) {
 
 fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     let h = &app.header;
+    let activity = app
+        .activity_line()
+        .map(|line| format!(" · {line}"))
+        .unwrap_or_default();
     let text = format!(
-        " RustySec · {} · {} · scope: {} · session: {} · {}",
+        " RustySec{activity} · {} · {} · scope: {} · session: {} · {}",
         sanitize_line(&h.mode),
         sanitize_line(&h.autonomy),
         sanitize_line(&h.scope_label),
@@ -86,22 +97,21 @@ fn draw_tabs(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn footer_text(app: &App) -> String {
+    if let Some(activity) = app.activity_line() {
+        return if app.agent_running {
+            format!(
+                " {activity} · Esc/Ctrl-C cancel · task {}/{} session {}/{} tokens",
+                app.agent_task_used,
+                app.header.budget_task,
+                app.agent_session_used,
+                app.header.budget_session
+            )
+        } else {
+            format!(" {activity} · please wait")
+        };
+    }
     if let Some(msg) = &app.status_msg {
         return format!(" {msg}");
-    }
-    if app.agent_running {
-        return format!(
-            " task running{} · Esc/Ctrl-C cancel · task {}/{} session {}/{} tokens",
-            if app.cancel_requested {
-                " (cancelling…)"
-            } else {
-                ""
-            },
-            app.agent_task_used,
-            app.header.budget_task,
-            app.agent_session_used,
-            app.header.budget_session
-        );
     }
     if let Some(form) = &app.provider_form {
         return if form.step == 2 {
@@ -1353,14 +1363,9 @@ fn draw_agent_stats(frame: &mut Frame, app: &App, area: Rect, compact: bool) {
             app.dashboard.latest_session_used,
         )
     };
-    let state = if app.agent_running {
-        if app.cancel_requested {
-            "cancelling"
-        } else {
-            "running"
-        }
-    } else {
-        "idle"
+    let state = match app.activity_line() {
+        Some(activity) => activity,
+        None => "idle".to_string(),
     };
     let last = if app.last_usage_phase.is_some() {
         format!(
@@ -1519,15 +1524,18 @@ fn draw_agent(frame: &mut Frame, app: &App, area: Rect) {
             lines.push(Line::from(Span::styled(wrapped, style)));
         }
     }
+    if let Some(activity) = app.activity_line() {
+        lines.push(Line::from(Span::styled(activity, app.theme.title)));
+    }
+    let conversation_title = match app.activity_line() {
+        Some(activity) => format!("Conversation ({activity})"),
+        None => "Conversation".to_string(),
+    };
     draw_lines(
         frame,
         app,
         conversation_area,
-        if app.agent_running {
-            "Conversation (running — Esc/Ctrl-C cancels)"
-        } else {
-            "Conversation"
-        },
+        &conversation_title,
         lines,
         app.scroll[Screen::Agent.index()],
     );
@@ -2089,7 +2097,7 @@ fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
         Line::from("/                       filter list (Sessions/Findings/Tools)"),
         Line::from("Enter                   detail / focus input"),
         Line::from("Esc                     back one level"),
-        Line::from("r                       refresh current screen (no polling)"),
+        Line::from("r                       refresh (no polling); spinner = task/action running"),
         Line::from("t / f / x               report type / format / export (Report)"),
         Line::from(
             "Agent: i/Enter focus chat box · Enter send · Esc navigation (1-9 tabs) · s guided scan · a guided audit · Ctrl-O details/stats",
@@ -2476,7 +2484,13 @@ fn draw_provider_form(frame: &mut Frame, app: &App, area: Rect) {
             )));
         }
     }
-    if let Some(message) = &form.message {
+    if let Some(activity) = app.activity_line() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            fit(&activity, inner_w),
+            app.theme.title,
+        )));
+    } else if let Some(message) = &form.message {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             fit(&sanitize_line(message), inner_w),

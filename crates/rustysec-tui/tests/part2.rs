@@ -9,17 +9,20 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use rustysec_core::{Autonomy, Mode, RiskClass};
 use rustysec_storage::{FindingRow, SessionRow};
+use rustysec_tools::policy::ApprovalRequest;
 use rustysec_tools::policy::{
     ApprovalDecision, ApprovalHandler, AuditRecord, AuditSink, EvidenceSink, GateConfig,
     MemoryAuditSink, PolicyGate,
 };
 use rustysec_tools::registry::phase2_registry;
-use rustysec_tools::scope::NetworkScope;
+use rustysec_tools::scope::{NetworkScope, ScopeVerdict};
 use rustysec_tools::{
     Counts, PreparedCall, RateLimitClass, ScopeCheck, Status, Tool, ToolContext, ToolOutcome,
     ToolSpec,
 };
-use rustysec_tui::app::{ActionRequest, Effect, Header, Screen, UiEvent};
+use rustysec_tui::app::{
+    ActionRequest, ActivityPhase, ApprovalPrompt, Effect, Header, Screen, UiEvent, format_elapsed,
+};
 use rustysec_tui::bridge::{AgentUiEvent, ApprovalBridge, SubmitRequest};
 use rustysec_tui::data::Snapshot;
 use rustysec_tui::render::render_to_string;
@@ -240,6 +243,161 @@ fn cancellation_first_esc_cancels_second_exits() {
 }
 
 #[test]
+fn loading_spinner_ticks_only_while_running_and_tracks_phases() {
+    let mut app = app();
+    // Idle: no activity, no tick, tick events are inert.
+    assert!(!app.needs_tick());
+    assert!(app.activity_line().is_none());
+    app.update(UiEvent::Tick(5_000));
+    assert!(app.activity.is_none());
+
+    // Submit a chat at t=10_000 (key timestamp): sending phase.
+    ch(&mut app, '2');
+    ch(&mut app, 'i');
+    type_text(&mut app, "hello");
+    let effects = key(&mut app, KeyCode::Enter);
+    assert!(matches!(effects[0], Effect::Submit(_)));
+    assert!(app.needs_tick());
+    let line = app.activity_line().unwrap();
+    assert!(line.contains("sending"), "{line}");
+    assert!(line.contains("0s"), "{line}");
+    let frame0 = app.activity.as_ref().unwrap().spinner();
+
+    // Ticks advance the frame and the elapsed clock.
+    app.update(UiEvent::Tick(10_120));
+    app.update(UiEvent::Tick(13_000));
+    let activity = app.activity.as_ref().unwrap();
+    assert_ne!(activity.spinner(), frame0);
+    assert_eq!(activity.elapsed_ms, 3_000);
+    assert!(app.activity_line().unwrap().contains("3s"));
+
+    // Real-event phase transitions.
+    app.update(UiEvent::Agent(AgentUiEvent::Started {
+        session_id: "sess_live".into(),
+        notice: String::new(),
+    }));
+    assert_eq!(
+        app.activity.as_ref().unwrap().phase,
+        ActivityPhase::WaitingProvider
+    );
+    app.update(UiEvent::Agent(AgentUiEvent::AssistantDelta("hi".into())));
+    assert_eq!(
+        app.activity.as_ref().unwrap().phase,
+        ActivityPhase::Streaming
+    );
+    app.update(UiEvent::Agent(AgentUiEvent::ToolProposed {
+        tool: "httpx_probe".into(),
+        target: Some("example.com".into()),
+    }));
+    assert!(
+        app.activity_line().unwrap().contains("running httpx_probe"),
+        "{}",
+        app.activity_line().unwrap()
+    );
+    app.update(UiEvent::Agent(AgentUiEvent::Envelope {
+        tool: "httpx_probe".into(),
+        status: "ok".into(),
+        summary: "1 item".into(),
+        target: None,
+        evidence_id: None,
+        cached: false,
+        approval_decision: None,
+    }));
+    assert_eq!(
+        app.activity.as_ref().unwrap().phase,
+        ActivityPhase::WaitingProvider
+    );
+    // Elapsed clock survives phase changes (no restart).
+    assert_eq!(app.activity.as_ref().unwrap().elapsed_ms, 3_000);
+
+    // Visible in conversation + header/footer on another tab.
+    let rendered = render_to_string(&app, 120, 30);
+    assert!(rendered.contains("waiting for provider"), "{rendered}");
+    key(&mut app, KeyCode::Esc); // cancel
+    assert_eq!(
+        app.activity.as_ref().unwrap().phase,
+        ActivityPhase::Finishing
+    );
+    app.update(UiEvent::Agent(AgentUiEvent::Failed("cancelled".into())));
+    assert!(app.activity.is_none());
+    assert!(!app.needs_tick());
+    assert!(app.activity_line().is_none());
+}
+
+#[test]
+fn loading_spinner_pauses_for_approval_and_elapsed_formats() {
+    assert_eq!(format_elapsed(0), "0s");
+    assert_eq!(format_elapsed(59_900), "59s");
+    assert_eq!(format_elapsed(65_000), "1m 05s");
+    assert_eq!(format_elapsed(3_720_000), "1h 02m");
+
+    let mut app = app();
+    app.update(UiEvent::Agent(AgentUiEvent::Started {
+        session_id: "sess_live".into(),
+        notice: String::new(),
+    }));
+    assert!(app.needs_tick());
+    let request = ApprovalRequest {
+        tool: "httpx_probe".into(),
+        target: Some("example.com".into()),
+        args_redacted: serde_json::json!({"targets": ["example.com"]}),
+        risk_class: RiskClass::NetworkActive,
+        scope_verdict: ScopeVerdict::InScope,
+        cached: false,
+        session_tokens: 10,
+    };
+    app.update(UiEvent::Approval(
+        ApprovalPrompt::new(1, request, true, None),
+        20_000,
+    ));
+    // Blocked on the operator: no tick, static waiting label.
+    assert!(!app.needs_tick());
+    let line = app.activity_line().unwrap();
+    assert!(line.contains("waiting for approval"), "{line}");
+    let frame = app.activity.as_ref().unwrap().spinner();
+    app.update(UiEvent::Tick(21_000));
+    assert_eq!(app.activity.as_ref().unwrap().spinner(), frame);
+}
+
+#[test]
+fn backend_action_activity_blocks_overlap_and_stops_on_done() {
+    let mut app = app();
+    // Provider fetch via Dashboard form: p, Enter on endpoint
+    // field moves to key, Enter fetches.
+    ch(&mut app, 'p');
+    key(&mut app, KeyCode::Enter);
+    let effects = key(&mut app, KeyCode::Enter);
+    assert!(
+        matches!(
+            effects[0],
+            Effect::Action(ActionRequest::ProviderFetchModels { .. })
+        ),
+        "{effects:?}"
+    );
+    assert!(app.needs_tick());
+    assert!(
+        app.activity_line()
+            .unwrap()
+            .contains("fetching models from provider")
+    );
+    // A second fetch while one runs is refused, not queued.
+    assert!(key(&mut app, KeyCode::Enter).is_empty());
+    app.update(UiEvent::Tick(12_000));
+    assert!(app.activity_line().unwrap().contains("2s"));
+    // Completion stops the animation immediately.
+    app.update(UiEvent::ActionDone {
+        notice: "models fetched".into(),
+        refresh: None,
+        session_id: None,
+        provider: None,
+        provider_models: None,
+        is_error: false,
+    });
+    assert!(app.activity.is_none());
+    assert!(!app.needs_tick());
+}
+
+#[test]
 fn guided_scan_and_audit_forms_emit_submit_requests() {
     let mut app = app();
     ch(&mut app, '2');
@@ -276,6 +434,19 @@ fn guided_scan_and_audit_forms_emit_submit_requests() {
     );
 }
 
+/// Actions now run on a backend thread; simulate its completion
+/// before issuing the next one (overlap is refused by design).
+fn action_done(app: &mut App) {
+    app.update(UiEvent::ActionDone {
+        notice: "done".into(),
+        refresh: None,
+        session_id: None,
+        provider: None,
+        provider_models: None,
+        is_error: false,
+    });
+}
+
 // ------------------------------------------------------------------ actions
 
 #[test]
@@ -288,6 +459,7 @@ fn session_and_finding_action_keys_and_confirm_modal() {
             id: "sess_1".into()
         })]
     );
+    action_done(&mut app);
     assert_eq!(
         ch(&mut app, 'A'),
         vec![Effect::Action(ActionRequest::SessionArchive {
@@ -295,6 +467,7 @@ fn session_and_finding_action_keys_and_confirm_modal() {
             archived: true
         })]
     );
+    action_done(&mut app);
     // Rename form prefilled with title.
     ch(&mut app, 'e');
     type_text(&mut app, " v2");
@@ -305,6 +478,7 @@ fn session_and_finding_action_keys_and_confirm_modal() {
             title: "fixture v2".into()
         })]
     );
+    action_done(&mut app);
     // Delete: confirm modal, arming + Enter/paste cannot confirm.
     key_at(&mut app, KeyCode::Char('D'), 20_000);
     assert!(app.confirm.is_some());
@@ -322,6 +496,7 @@ fn session_and_finding_action_keys_and_confirm_modal() {
             with_findings: false
         })]
     );
+    action_done(&mut app);
     // Findings status form: Tab cycles, evidence text for validated.
     ch(&mut app, '4');
     ch(&mut app, 's');
@@ -336,6 +511,7 @@ fn session_and_finding_action_keys_and_confirm_modal() {
             notes: None
         })]
     );
+    action_done(&mut app);
     // Report export form.
     ch(&mut app, '7');
     ch(&mut app, 'x');

@@ -20,8 +20,8 @@ pub mod sanitize;
 pub mod theme;
 
 pub use app::{
-    ActionRequest, App, ApprovalPrompt, ConfirmPrompt, Effect, Form, FormKind, Header,
-    ProviderForm, Screen, UiEvent, update,
+    ActionRequest, Activity, ActivityPhase, App, ApprovalPrompt, ConfirmPrompt, Effect, Form,
+    FormKind, Header, ProviderForm, Screen, UiEvent, update,
 };
 pub use bridge::{
     ActionOutcome, AgentUiEvent, ApprovalBridge, Backend, BridgeControl, EventBridge, NoBackend,
@@ -46,7 +46,8 @@ use rustysec_tools::scope::NetworkScope;
 use std::io::{IsTerminal, Stdout, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Everything the CLI resolves before handing over: validated
 /// config, parsed scope, budget/model header facts from global
@@ -183,16 +184,25 @@ pub fn run(options: TuiOptions) -> Result<u8, String> {
         .enable_all()
         .build()
         .map_err(|e| format!("cannot start async runtime ({e})"))?;
-    let mut backend = options.backend;
+    // Shared so synchronous backend actions (provider fetch/save,
+    // exports…) can run on a worker thread while the UI keeps
+    // animating the spinner; agent submits already spawn their
+    // own task thread inside the backend.
+    let backend = Arc::new(Mutex::new(options.backend));
     let result = runtime.block_on(event_loop(
         &mut app,
         &loader,
-        &mut *backend,
+        backend.clone(),
         options.config.tui.mouse,
         options.config.tui.approval_timeout_secs,
         started,
     ));
-    backend.shutdown();
+    // If an action is still in flight at quit, do not block exit
+    // on it (provider fetch is bounded by its 10 s timeout and
+    // saves are atomic); the process exiting ends the worker.
+    if let Ok(mut backend) = backend.try_lock() {
+        backend.shutdown();
+    }
     restore_terminal();
     if std::env::var_os("RUSTYSEC_TUI_TIMING").is_some() {
         // Measurement aid only (D9-13); printed after restore.
@@ -207,7 +217,7 @@ pub fn run(options: TuiOptions) -> Result<u8, String> {
 async fn event_loop(
     app: &mut App,
     loader: &Loader,
-    backend: &mut dyn Backend,
+    backend: Arc<Mutex<Box<dyn Backend>>>,
     mouse: bool,
     approval_timeout_secs: u64,
     started: Instant,
@@ -234,7 +244,9 @@ async fn event_loop(
     // hung process exit after quit — found by PTY smoke in part 1).
     // Agent events + approval requests arrive over bounded std
     // channels, forwarded by detached threads into Tokio mpsc so
-    // the UI task select!s on everything with no tick timer (D9-11).
+    // the UI task select!s on everything. No tick timer while
+    // idle (D9-11); a ~120 ms tick runs only while work is in
+    // flight (App::needs_tick) to animate the loading spinner.
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
     std::thread::spawn(move || {
         while let Ok(event) = crossterm::event::read() {
@@ -279,6 +291,8 @@ async fn event_loop(
             }
         }
     });
+    // Backend-action results from the worker thread.
+    let (action_tx, mut action_msgs) = tokio::sync::mpsc::unbounded_channel::<UiEvent>();
     // Pending approval replies by prompt id.
     let mut approval_replies: std::collections::HashMap<
         u64,
@@ -290,6 +304,7 @@ async fn event_loop(
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
 
     let now_ms = |started: Instant| started.elapsed().as_millis() as u64;
+    let mut tick_deadline = tokio::time::Instant::now() + Duration::from_millis(120);
     loop {
         // Collect one UI event, or a whole agent batch.
         let mut ui_events: Vec<UiEvent> = Vec::new();
@@ -316,6 +331,13 @@ async fn event_loop(
                     ui_events.push(UiEvent::ApprovalTimeout(id, now_ms(started)));
                 }
                 None => {}
+            },
+            _ = tokio::time::sleep_until(tick_deadline), if app.needs_tick() => {
+                tick_deadline = tokio::time::Instant::now() + Duration::from_millis(120);
+                ui_events.push(UiEvent::Tick(now_ms(started)));
+            },
+            maybe = action_msgs.recv() => if let Some(event) = maybe {
+                ui_events.push(event);
             },
             maybe = agent_events.recv() => if let Some(batch) = maybe {
                 for event in batch {
@@ -355,15 +377,18 @@ async fn event_loop(
                         next.extend(app.update(UiEvent::Data(patch)));
                     }
                     Effect::Submit(request) => {
-                        if let Err(e) =
-                            backend.submit(request, event_bridge.clone(), approval_bridge.clone())
-                        {
+                        let submitted = backend.lock().unwrap().submit(
+                            request,
+                            event_bridge.clone(),
+                            approval_bridge.clone(),
+                        );
+                        if let Err(e) = submitted {
                             // Clean error in scrollback (e.g. no API
                             // key): no task running, zero tokens.
                             next.extend(app.update(UiEvent::Agent(AgentUiEvent::Failed(e))));
                         }
                     }
-                    Effect::CancelTask => backend.cancel(),
+                    Effect::CancelTask => backend.lock().unwrap().cancel(),
                     Effect::LoadEngagement(name) => {
                         let patch = match loader.load_engagement(name.as_deref()) {
                             Ok(data) => DataPatch::Engagement(Box::new(data)),
@@ -372,25 +397,35 @@ async fn event_loop(
                         next.extend(app.update(UiEvent::Data(patch)));
                     }
                     Effect::Action(action) => {
-                        let event = match backend.action(action) {
-                            Ok(outcome) => UiEvent::ActionDone {
-                                notice: outcome.notice,
-                                refresh: outcome.refresh,
-                                session_id: outcome.session_id,
-                                provider: outcome.provider,
-                                provider_models: outcome.provider_models,
-                                is_error: false,
-                            },
-                            Err(e) => UiEvent::ActionDone {
-                                notice: e,
-                                refresh: None,
-                                session_id: None,
-                                provider: None,
-                                provider_models: None,
-                                is_error: true,
-                            },
-                        };
-                        next.extend(app.update(event));
+                        // Worker thread: the UI stays responsive
+                        // and the spinner animates during slow
+                        // actions (provider /models fetch, save).
+                        // App guards guarantee one action at a
+                        // time and no overlap with an agent task,
+                        // so the backend lock is uncontended.
+                        let backend = backend.clone();
+                        let action_tx = action_tx.clone();
+                        std::thread::spawn(move || {
+                            let event = match backend.lock().unwrap().action(action) {
+                                Ok(outcome) => UiEvent::ActionDone {
+                                    notice: outcome.notice,
+                                    refresh: outcome.refresh,
+                                    session_id: outcome.session_id,
+                                    provider: outcome.provider,
+                                    provider_models: outcome.provider_models,
+                                    is_error: false,
+                                },
+                                Err(e) => UiEvent::ActionDone {
+                                    notice: e,
+                                    refresh: None,
+                                    session_id: None,
+                                    provider: None,
+                                    provider_models: None,
+                                    is_error: true,
+                                },
+                            };
+                            let _ = action_tx.send(event);
+                        });
                     }
                     Effect::ApprovalDecision { id, decision } => {
                         if let Some(reply) = approval_replies.remove(&id) {

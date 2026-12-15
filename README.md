@@ -503,6 +503,11 @@ model name manually. Endpoint + model are written to
 goes **only** to `~/.config/rustysec/credentials.toml` (directory 0700,
 file 0600) — never to `config.toml`, SQLite, or logs. Check state any
 time with `rustysec provider status` (`--test` probes the endpoint).
+While a chat/guided task, tool call, or backend action (such as the
+model fetch) runs, the TUI shows an animated spinner with the real
+phase (sending / waiting for provider / receiving / running tool)
+and elapsed seconds in the header, footer, and conversation; it
+stops the moment work finishes and never ticks while idle.
 
 Manual equivalent — shipped values are placeholders, there is no vendor
 default:

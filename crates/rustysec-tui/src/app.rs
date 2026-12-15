@@ -24,6 +24,97 @@ use std::collections::VecDeque;
 /// discarded as type-ahead/repeat.
 pub const APPROVAL_ARMING_MS: u64 = 300;
 
+/// Spinner frames (braille): text glyphs only, so the animation
+/// reads identically under NO_COLOR / mono themes.
+pub const SPINNER_FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+/// What the running work is doing right now, derived only from
+/// real backend events (never a fake progress percentage).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActivityPhase {
+    /// Chat/guided submit handed to the backend, nothing back yet.
+    Sending,
+    /// Provider call in flight, no delta yet.
+    WaitingProvider,
+    /// Assistant deltas are streaming in.
+    Streaming,
+    /// A tool/shell-template call is executing (tool name).
+    RunningTool(String),
+    /// Synchronous backend action (provider fetch/save, exports…).
+    Working(String),
+    /// Cancel requested; waiting for the task to wind down.
+    Finishing,
+}
+
+impl ActivityPhase {
+    pub fn label(&self) -> String {
+        match self {
+            ActivityPhase::Sending => "sending".to_string(),
+            ActivityPhase::WaitingProvider => "waiting for provider".to_string(),
+            ActivityPhase::Streaming => "receiving response".to_string(),
+            ActivityPhase::RunningTool(tool) => format!("running {tool}"),
+            ActivityPhase::Working(what) => what.clone(),
+            ActivityPhase::Finishing => "cancelling".to_string(),
+        }
+    }
+}
+
+/// Loading-animation state for the one piece of work in flight
+/// (agent task XOR backend action; they never overlap). Present
+/// only while work runs — the runtime ticks (~120 ms) only then,
+/// so idle CPU stays ~0 (D9-11 amended for activity only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Activity {
+    pub phase: ActivityPhase,
+    /// True for backend actions, false for agent tasks.
+    pub is_action: bool,
+    started_ms: u64,
+    pub elapsed_ms: u64,
+    frame: usize,
+}
+
+impl Activity {
+    fn new(phase: ActivityPhase, is_action: bool, now_ms: u64) -> Activity {
+        Activity {
+            phase,
+            is_action,
+            started_ms: now_ms,
+            elapsed_ms: 0,
+            frame: 0,
+        }
+    }
+
+    pub fn spinner(&self) -> char {
+        SPINNER_FRAMES[self.frame % SPINNER_FRAMES.len()]
+    }
+
+    pub fn elapsed_label(&self) -> String {
+        format_elapsed(self.elapsed_ms)
+    }
+
+    /// One-line status, e.g. `⠹ waiting for provider… 3s`.
+    pub fn line(&self) -> String {
+        format!(
+            "{} {}… {}",
+            self.spinner(),
+            sanitize_line(&self.phase.label()),
+            self.elapsed_label()
+        )
+    }
+}
+
+/// Elapsed wall time for the spinner: `3s`, `1m 05s`, `1h 02m`.
+pub fn format_elapsed(elapsed_ms: u64) -> String {
+    let secs = elapsed_ms / 1_000;
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3_600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {:02}m", secs / 3_600, (secs % 3_600) / 60)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     Dashboard,
@@ -487,6 +578,10 @@ pub enum UiEvent {
     Signal(u64),
     /// Live agent event from the backend bridge (part 2).
     Agent(AgentUiEvent),
+    /// Animation tick (~120 ms) with monotonic timestamp. The
+    /// runtime only sends these while `App::needs_tick()` — work
+    /// in flight and no approval modal waiting.
+    Tick(u64),
     /// Backend action finished (notice/error + optional refresh).
     ActionDone {
         notice: String,
@@ -567,6 +662,9 @@ pub struct App {
     pub scrollback: Vec<String>,
     pub scrollback_cap: usize,
     pub agent_running: bool,
+    /// Loading animation for work in flight (agent task or
+    /// backend action); `None` when idle.
+    pub activity: Option<Activity>,
 
     pub scope_input: String,
     pub scope_verdict: Option<String>,
@@ -658,6 +756,7 @@ impl App {
             scrollback: Vec::new(),
             scrollback_cap: scrollback_cap.max(1),
             agent_running: false,
+            activity: None,
             scope_input: String::new(),
             scope_verdict: None,
             report_type,
@@ -700,6 +799,53 @@ impl App {
     /// (explicit i/Enter; Esc returns to navigation).
     pub fn agent_prompt_focused(&self) -> bool {
         self.input_mode == InputMode::AgentPrompt
+    }
+
+    /// Runtime tick gate: animate only while work runs and no
+    /// approval decision is being waited on (a spinning glyph
+    /// behind the modal would imply progress that is not
+    /// happening — the task is blocked on the operator).
+    pub fn needs_tick(&self) -> bool {
+        self.activity.is_some() && self.current_approval().is_none()
+    }
+
+    /// Status line for header/footer/conversation, or `None` idle.
+    /// While an approval modal waits, the glyph is static.
+    pub fn activity_line(&self) -> Option<String> {
+        let activity = self.activity.as_ref()?;
+        if self.current_approval().is_some() {
+            Some(format!(
+                "◆ waiting for approval · {}",
+                activity.elapsed_label()
+            ))
+        } else {
+            Some(activity.line())
+        }
+    }
+
+    fn start_activity(&mut self, phase: ActivityPhase, is_action: bool) {
+        match &mut self.activity {
+            // Phase change within the same work: keep the clock
+            // and frame so the animation never restarts/jumps.
+            Some(activity) if activity.is_action == is_action => {
+                activity.phase = phase;
+            }
+            _ => {
+                self.activity = Some(Activity::new(phase, is_action, self.last_now_ms));
+            }
+        }
+    }
+
+    fn set_phase(&mut self, phase: ActivityPhase) {
+        if let Some(activity) = &mut self.activity {
+            if !activity.is_action {
+                activity.phase = phase;
+            }
+        }
+    }
+
+    fn stop_activity(&mut self) {
+        self.activity = None;
     }
 
     pub fn current_approval(&self) -> Option<&ApprovalPrompt> {
@@ -882,6 +1028,7 @@ impl App {
                 }
                 self.confirm = None;
                 self.provider_form = None;
+                self.stop_activity();
                 if self.agent_running {
                     effects.push(Effect::CancelTask);
                 }
@@ -890,6 +1037,16 @@ impl App {
                 effects
             }
             UiEvent::Agent(event) => self.on_agent_event(event),
+            UiEvent::Tick(now_ms) => {
+                self.last_now_ms = now_ms;
+                if self.needs_tick() {
+                    if let Some(activity) = &mut self.activity {
+                        activity.frame = activity.frame.wrapping_add(1);
+                        activity.elapsed_ms = now_ms.saturating_sub(activity.started_ms);
+                    }
+                }
+                Vec::new()
+            }
             UiEvent::ActionDone {
                 notice,
                 refresh,
@@ -898,6 +1055,9 @@ impl App {
                 provider_models,
                 is_error,
             } => {
+                if self.activity.as_ref().is_some_and(|a| a.is_action) {
+                    self.stop_activity();
+                }
                 if let Some(provider) = provider {
                     self.header.model_label = provider.model_label();
                     self.dashboard.provider = provider;
@@ -959,6 +1119,7 @@ impl App {
         match event {
             AgentUiEvent::Started { session_id, notice } => {
                 self.agent_running = true;
+                self.start_activity(ActivityPhase::WaitingProvider, false);
                 self.cancel_requested = false;
                 self.agent_task_used = 0;
                 self.current_session = Some(session_id.clone());
@@ -968,6 +1129,7 @@ impl App {
                 }
             }
             AgentUiEvent::Classification(line) => {
+                self.set_phase(ActivityPhase::WaitingProvider);
                 self.classification_line = Some(sanitize_line(&line));
                 self.push_agent_detail(&format!("[classification {line}]"));
             }
@@ -979,6 +1141,7 @@ impl App {
                 segments,
                 est_tokens,
             } => {
+                self.set_phase(ActivityPhase::WaitingProvider);
                 self.context_segments = Some(segments);
                 self.context_est_tokens = Some(est_tokens);
                 self.push_agent_detail(&format!(
@@ -986,6 +1149,7 @@ impl App {
                 ));
             }
             AgentUiEvent::AssistantDelta(text) => {
+                self.set_phase(ActivityPhase::Streaming);
                 // Append to the streaming line; sanitize per chunk
                 // (hostile model output is plain text, §8.3).
                 let clean = sanitize_delta(&text);
@@ -1011,6 +1175,7 @@ impl App {
                 }
             }
             AgentUiEvent::ToolProposed { tool, target } => {
+                self.set_phase(ActivityPhase::RunningTool(sanitize_line(&tool)));
                 self.streaming = false;
                 self.push_agent_detail(&format!(
                     "[tool proposed: {tool}{}]",
@@ -1026,6 +1191,9 @@ impl App {
                 cached,
                 approval_decision,
             } => {
+                // Tool finished; the loop is back to the provider
+                // (or the next tool) — real state, not a guess.
+                self.set_phase(ActivityPhase::WaitingProvider);
                 self.streaming = false;
                 self.push_scrollback(&format!(
                     "▸ {tool}{} — {status}: {summary}{}{}{}",
@@ -1087,6 +1255,7 @@ impl App {
             } => {
                 self.streaming = false;
                 self.agent_running = false;
+                self.stop_activity();
                 self.cancel_requested = false;
                 self.agent_task_used = task_used;
                 self.agent_session_used = session_used;
@@ -1108,6 +1277,7 @@ impl App {
             AgentUiEvent::Failed(message) => {
                 self.streaming = false;
                 self.agent_running = false;
+                self.stop_activity();
                 self.cancel_requested = false;
                 self.push_scrollback(&format!("[error: {message}]"));
                 self.status_msg = Some(sanitize_line(&message));
@@ -1123,7 +1293,23 @@ impl App {
             self.status_msg = Some("a task is already running; Esc/Ctrl-C cancels it".to_string());
             return Vec::new();
         }
+        if self.activity.as_ref().is_some_and(|a| a.is_action) {
+            self.status_msg = Some("an action is still running; wait for it to finish".to_string());
+            return Vec::new();
+        }
         self.agent_running = true;
+        self.start_activity(
+            match &request {
+                SubmitRequest::Chat(_) => ActivityPhase::Sending,
+                SubmitRequest::GuidedScan { .. } => {
+                    ActivityPhase::Working("running guided scan".to_string())
+                }
+                SubmitRequest::GuidedAudit { .. } => {
+                    ActivityPhase::Working("running guided audit".to_string())
+                }
+            },
+            false,
+        );
         self.cancel_requested = false;
         self.streaming = false;
         self.push_scrollback(&request.label());
@@ -1135,6 +1321,7 @@ impl App {
     fn cancel_or_quit(&mut self) -> Vec<Effect> {
         if self.agent_running && !self.cancel_requested {
             self.cancel_requested = true;
+            self.set_phase(ActivityPhase::Finishing);
             self.status_msg = Some("cancelling… (again to exit)".to_string());
             self.push_agent_detail("[cancelling task…]");
             return vec![Effect::CancelTask];
@@ -2334,13 +2521,33 @@ impl App {
     }
 
     /// Actions are blocked while a task runs (the backend owns the
-    /// session/gate then); browsing stays available.
+    /// session/gate then); browsing stays available. Actions run
+    /// on a backend thread (runtime), so the spinner animates
+    /// while e.g. provider models fetch; a second action or a
+    /// submit waits for the first to finish.
     fn request_action(&mut self, action: ActionRequest, _now_ms: u64) -> Vec<Effect> {
         if self.agent_running {
             self.status_msg =
                 Some("task running; actions are available when it finishes".to_string());
             return Vec::new();
         }
+        if self.activity.as_ref().is_some_and(|a| a.is_action) {
+            self.status_msg = Some("an action is still running; wait for it to finish".to_string());
+            return Vec::new();
+        }
+        let label = match &action {
+            ActionRequest::ProviderFetchModels { .. } => "fetching models from provider",
+            ActionRequest::ProviderSave { .. } => "saving provider setup",
+            ActionRequest::ProviderRemoveKey => "removing saved API key",
+            ActionRequest::FindingValidate { .. } => "validating finding",
+            ActionRequest::SessionResume { .. } => "resuming session",
+            ActionRequest::ReportExport { .. } | ActionRequest::FindingExport { .. } => {
+                "exporting report"
+            }
+            ActionRequest::SessionExport { .. } => "exporting session",
+            _ => "working",
+        };
+        self.start_activity(ActivityPhase::Working(label.to_string()), true);
         vec![Effect::Action(action)]
     }
 
@@ -2354,6 +2561,10 @@ impl App {
         if self.agent_running {
             self.status_msg =
                 Some("task running; actions are available when it finishes".to_string());
+            return Vec::new();
+        }
+        if self.activity.as_ref().is_some_and(|a| a.is_action) {
+            self.status_msg = Some("an action is still running; wait for it to finish".to_string());
             return Vec::new();
         }
         self.confirm = Some(ConfirmPrompt {
@@ -2391,7 +2602,7 @@ impl App {
                 match c {
                     'y' => {
                         let confirm = self.confirm.take().expect("checked");
-                        vec![Effect::Action(confirm.action)]
+                        self.request_action(confirm.action, now_ms)
                     }
                     'n' => {
                         self.confirm = None;
