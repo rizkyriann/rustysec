@@ -288,7 +288,7 @@ No token saving is claimed until measured live against the current baseline on D
 ## 11. Testing and definition of done
 
 Per wave: unit + integration tests, clippy `-D warnings`, fmt, cargo-audit, local commit, push to
-`rizkyriann/rustysec-1`. Skills byte-identical throughout.
+`rizkyriann/rustysec`. Skills byte-identical throughout.
 
 - Fixtures: mode-gate refusal, hygiene-as-context, session constraint, phase back-edges, timer
   prompts, marker baseline collision, body-identical bypass rejection, timing jitter vs signal
