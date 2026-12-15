@@ -203,7 +203,10 @@ fn agent_events_fold_into_scrollback_and_gauges() {
     assert!(rendered.contains("Stats"), "{rendered}");
     assert!(rendered.contains("task    ["), "{rendered}");
     assert!(rendered.contains("last in 100"), "{rendered}");
-    assert!(rendered.contains("Type a message"), "{rendered}");
+    assert!(
+        rendered.contains("Press i or Enter to type a message"),
+        "{rendered}"
+    );
     assert!(!rendered.contains("[classification"), "{rendered}");
     // Ctrl-O swaps the stats pane for the detail log.
     app.update(UiEvent::Key(
@@ -219,7 +222,8 @@ fn agent_events_fold_into_scrollback_and_gauges() {
 #[test]
 fn cancellation_first_esc_cancels_second_exits() {
     let mut app = app();
-    ch(&mut app, '2'); // Agent, prompt focus
+    ch(&mut app, '2'); // Agent, navigation mode
+    ch(&mut app, 'i'); // focus chat box
     type_text(&mut app, "hello");
     let effects = key(&mut app, KeyCode::Enter);
     assert!(matches!(effects[0], Effect::Submit(_)));
@@ -616,13 +620,17 @@ fn wave_d_findings_validate_and_auth_screen_keys() {
 #[test]
 fn agent_narrow_layout_keeps_stats_strip_and_visible_input() {
     let mut app = app();
-    ch(&mut app, '2'); // Agent, prompt focus
+    ch(&mut app, '2'); // Agent, navigation mode
+    ch(&mut app, 'i'); // focus chat box
     type_text(&mut app, "bisa ngerjain project bug bounty?");
     let rendered = render_to_string(&app, 80, 24);
     assert!(rendered.contains("Conversation"), "{rendered}");
     assert!(rendered.contains("No messages yet."), "{rendered}");
     assert!(rendered.contains("Stats"), "{rendered}");
-    assert!(rendered.contains("Message (Enter send"), "{rendered}");
+    assert!(
+        rendered.contains("Message (typing — Enter send"),
+        "{rendered}"
+    );
     assert!(
         rendered.contains("bisa ngerjain project bug bounty?"),
         "{rendered}"

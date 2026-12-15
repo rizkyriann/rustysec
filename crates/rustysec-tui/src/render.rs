@@ -146,7 +146,7 @@ fn footer_text(app: &App) -> String {
         Screen::Engagement => {
             " · Enter proof/chains A approve intent S skip c/s/l interest pause [ ] engagement"
         }
-        Screen::Agent => " · i prompt s scan a audit Ctrl-O details",
+        Screen::Agent => " · i/Enter type message · s scan a audit Ctrl-O details",
         _ => "",
     };
     format!(
@@ -1500,7 +1500,7 @@ fn draw_agent(frame: &mut Frame, app: &App, area: Rect) {
     if app.scrollback.is_empty() {
         lines.push(Line::from(Span::styled("No messages yet.", app.theme.dim)));
         lines.push(Line::from(Span::styled(
-            "Type below and press Enter. Esc navigation · s scan · a audit · Ctrl-O details",
+            "Press i or Enter to type a message. 1-9 switch tab · s scan · a audit · Ctrl-O details",
             app.theme.dim,
         )));
     }
@@ -1535,10 +1535,11 @@ fn draw_agent(frame: &mut Frame, app: &App, area: Rect) {
 
     // Always-visible chat input. Empty shows a placeholder; typed
     // text scrolls horizontally so the cursor stays in view.
-    let prompt_title = if app.input_active() {
-        "Message (Enter send · Esc navigation · Ctrl-O details)"
+    let prompt_focused = app.agent_prompt_focused();
+    let prompt_title = if prompt_focused {
+        "Message (typing — Enter send · Esc navigation · Ctrl-O details)"
     } else {
-        "Message (Enter/i to type · Ctrl-O details)"
+        "Message (navigation — press i or Enter to type)"
     };
     let input_area = rows[1];
     let text_width = (input_area.width.saturating_sub(4) as usize).max(1);
@@ -1549,7 +1550,14 @@ fn draw_agent(frame: &mut Frame, app: &App, area: Rect) {
     let prompt_line = if chars.is_empty() {
         Line::from(vec![
             Span::styled("> ", app.theme.title),
-            Span::styled("Type a message…", app.theme.dim),
+            Span::styled(
+                if prompt_focused {
+                    "Type a message…"
+                } else {
+                    "Press i or Enter to type a message…"
+                },
+                app.theme.dim,
+            ),
         ])
     } else {
         Line::from(vec![
@@ -1559,14 +1567,14 @@ fn draw_agent(frame: &mut Frame, app: &App, area: Rect) {
     };
     let input_block = Block::default()
         .borders(Borders::ALL)
-        .border_style(if app.input_active() {
+        .border_style(if prompt_focused {
             app.theme.border_focused
         } else {
             app.theme.border
         })
         .title(Span::styled(format!(" {prompt_title} "), app.theme.title));
     frame.render_widget(Paragraph::new(prompt_line).block(input_block), input_area);
-    if app.input_active() {
+    if prompt_focused {
         let x = input_area.x + 3 + (cursor - start).min(u16::MAX as usize) as u16;
         let y = input_area.y + 1;
         if x < input_area.x + input_area.width.saturating_sub(1) {
@@ -2084,7 +2092,7 @@ fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
         Line::from("r                       refresh current screen (no polling)"),
         Line::from("t / f / x               report type / format / export (Report)"),
         Line::from(
-            "Agent: Enter send · Esc nav · s guided scan · a guided audit · Ctrl-O details/stats",
+            "Agent: i/Enter focus chat box · Enter send · Esc navigation (1-9 tabs) · s guided scan · a guided audit · Ctrl-O details/stats",
         ),
         Line::from("Sessions: R resume e rename A archive D delete x export"),
         Line::from("Findings: s status (Tab cycle) v validate (confirm) x export json"),

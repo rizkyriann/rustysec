@@ -696,6 +696,12 @@ impl App {
         self.input_mode != InputMode::Normal
     }
 
+    /// True only while the Agent chat box has keyboard focus
+    /// (explicit i/Enter; Esc returns to navigation).
+    pub fn agent_prompt_focused(&self) -> bool {
+        self.input_mode == InputMode::AgentPrompt
+    }
+
     pub fn current_approval(&self) -> Option<&ApprovalPrompt> {
         self.approvals.front()
     }
@@ -920,9 +926,10 @@ impl App {
                     self.current_session = Some(id.clone());
                     self.header.session_label = id.chars().take(18).collect();
                     // Resume lands on the Agent screen (§6.1/plan
-                    // open question 2 default).
+                    // open question 2 default) in navigation mode:
+                    // i/Enter focuses the chat box explicitly.
                     self.screen = Screen::Agent;
-                    self.input_mode = InputMode::AgentPrompt;
+                    self.input_mode = InputMode::Normal;
                     self.detail_open = false;
                 }
                 self.status_msg = Some(if is_error {
@@ -1268,11 +1275,10 @@ impl App {
     fn switch_screen(&mut self, screen: Screen) -> Vec<Effect> {
         self.screen = screen;
         self.detail_open = false;
-        self.input_mode = if screen == Screen::Agent {
-            InputMode::AgentPrompt
-        } else {
-            InputMode::Normal
-        };
+        // Entering Agent stays in navigation mode so 1-9/q/j/k keep
+        // working; i/Enter focuses the chat box explicitly. Any
+        // draft prompt is preserved untouched.
+        self.input_mode = InputMode::Normal;
         // Lazy-load tools doctor on first entry (version probes).
         if screen == Screen::Tools && self.tools.is_none() {
             return vec![Effect::Refresh(Screen::Tools)];

@@ -421,16 +421,71 @@ fn navigation_numbers_tab_and_quit() {
     assert_eq!(app.screen, Screen::Findings);
     key(&mut app, KeyCode::BackTab);
     assert_eq!(app.screen, Screen::Sessions);
-    // Agent screen captures typing; Esc returns to navigation.
+    // Entering Agent stays in navigation: numbers still switch
+    // tabs and nothing is typed into the chat box.
     ch(&mut app, '2');
     assert_eq!(app.screen, Screen::Agent);
+    assert!(!app.agent_prompt_focused());
+    ch(&mut app, '3');
+    assert_eq!(app.screen, Screen::Sessions);
+    assert!(app.agent_prompt.is_empty());
+    // i focuses explicitly; then q/digits are text, Esc blurs.
+    ch(&mut app, '2');
+    ch(&mut app, 'i');
+    assert!(app.agent_prompt_focused());
     ch(&mut app, 'q');
-    assert!(!app.should_quit, "q types into prompt");
-    assert_eq!(app.agent_prompt, "q");
+    ch(&mut app, '3');
+    assert!(!app.should_quit, "q types into prompt once focused");
+    assert_eq!(app.agent_prompt, "q3");
+    assert_eq!(app.screen, Screen::Agent);
     key(&mut app, KeyCode::Esc);
+    assert!(!app.agent_prompt_focused());
     let effects = ch(&mut app, 'q');
     assert!(app.should_quit);
     assert_eq!(effects, vec![Effect::Quit]);
+}
+
+#[test]
+fn agent_focus_is_explicit_and_draft_survives_tab_switches() {
+    let mut app = fixture_app();
+    // Number into Agent: navigation mode, render says how to type.
+    ch(&mut app, '2');
+    assert_eq!(app.screen, Screen::Agent);
+    assert!(!app.agent_prompt_focused());
+    let rendered = render_to_string(&app, 120, 30);
+    assert!(
+        rendered.contains("navigation — press i or Enter to type"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("Press i or Enter to type a message"),
+        "{rendered}"
+    );
+    // Enter focuses; digits now type instead of switching.
+    key(&mut app, KeyCode::Enter);
+    assert!(app.agent_prompt_focused());
+    for c in "halo 123".chars() {
+        ch(&mut app, c);
+    }
+    assert_eq!(app.agent_prompt, "halo 123");
+    assert_eq!(app.screen, Screen::Agent);
+    let rendered = render_to_string(&app, 120, 30);
+    assert!(rendered.contains("typing — Enter send"), "{rendered}");
+    // Tab away and back: draft preserved, still unfocused.
+    key(&mut app, KeyCode::Tab);
+    assert_ne!(app.screen, Screen::Agent);
+    ch(&mut app, '2');
+    assert_eq!(app.screen, Screen::Agent);
+    assert!(!app.agent_prompt_focused());
+    assert_eq!(app.agent_prompt, "halo 123");
+    // Esc after focusing blurs; numbers navigate again.
+    ch(&mut app, 'i');
+    assert!(app.agent_prompt_focused());
+    key(&mut app, KeyCode::Esc);
+    assert!(!app.agent_prompt_focused());
+    ch(&mut app, '1');
+    assert_eq!(app.screen, Screen::Dashboard);
+    assert_eq!(app.agent_prompt, "halo 123");
 }
 
 #[test]
@@ -491,6 +546,7 @@ fn agent_prompt_submit_emits_effect_and_scrollback_capped() {
     let mut app = fixture_app();
     app.scrollback_cap = 5;
     ch(&mut app, '2');
+    ch(&mut app, 'i'); // focus chat box explicitly
     for c in "audit ./repo".chars() {
         ch(&mut app, c);
     }
