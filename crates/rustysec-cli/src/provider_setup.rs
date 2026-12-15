@@ -545,8 +545,42 @@ pub(crate) fn save_setup(
     Ok(SaveOutcome { backup, key_saved })
 }
 
+fn entered_or_saved_key(
+    loaded: &Loaded,
+    config_path: &Path,
+    entered_key: Option<&str>,
+) -> Result<String, String> {
+    Ok(
+        match entered_key.map(|k| k.trim()).filter(|k| !k.is_empty()) {
+            Some(key) => key.to_string(),
+            None => resolve(loaded, config_path)?
+                .map(|(key, _)| key)
+                .unwrap_or_default(),
+        },
+    )
+}
+
+fn block_on_provider<F>(future: F) -> Result<F::Output, String>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    // The TUI backend action runs inside the UI runtime, where a
+    // nested block_on panics; drive the probe on its own thread.
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("cannot start async runtime ({e})"))?;
+        Ok(runtime.block_on(future))
+    })
+    .join()
+    .map_err(|_| "provider probe thread panicked".to_string())?
+}
+
 /// Test-connection with entered-or-saved key selection. Bounded
-/// 10 s; success returns the model count.
+/// 10 s; success returns the model count. CLI `provider status
+/// --test` path, unchanged by the two-step Dashboard flow.
 pub(crate) fn test_setup(
     loaded: &Loaded,
     config_path: &Path,
@@ -555,21 +589,29 @@ pub(crate) fn test_setup(
 ) -> Result<usize, String> {
     let base_url = base_url.trim().trim_end_matches('/');
     rustysec_core::config::validate_provider_base_url(base_url)?;
-    let key = match entered_key.map(|k| k.trim()).filter(|k| !k.is_empty()) {
-        Some(key) => key.to_string(),
-        None => resolve(loaded, config_path)?
-            .map(|(key, _)| key)
-            .unwrap_or_default(),
-    };
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("cannot start async runtime ({e})"))?;
-    runtime.block_on(rustysec_providers::test_connection(
-        base_url,
-        &key,
-        Duration::from_secs(10),
-    ))
+    let key = entered_or_saved_key(loaded, config_path, entered_key)?;
+    let base_url = base_url.to_string();
+    block_on_provider(async move {
+        rustysec_providers::test_connection(&base_url, &key, Duration::from_secs(10)).await
+    })?
+}
+
+/// Provider Setup step 1 -> 2: fetch the provider model list with
+/// the entered-or-saved key. Bounded 10 s, redirects never
+/// followed, errors redacted against the key (provider crate).
+pub(crate) fn fetch_models_setup(
+    loaded: &Loaded,
+    config_path: &Path,
+    base_url: &str,
+    entered_key: Option<&str>,
+) -> Result<rustysec_providers::ModelList, String> {
+    let base_url = base_url.trim().trim_end_matches('/');
+    rustysec_core::config::validate_provider_base_url(base_url)?;
+    let key = entered_or_saved_key(loaded, config_path, entered_key)?;
+    let base_url = base_url.to_string();
+    block_on_provider(async move {
+        rustysec_providers::fetch_models(&base_url, &key, Duration::from_secs(10)).await
+    })?
 }
 
 #[cfg(test)]
@@ -708,6 +750,42 @@ mod tests {
                 .unwrap()
                 .as_deref(),
             Some("synthetic-secret-key-789")
+        );
+    }
+
+    #[test]
+    fn save_setup_one_model_written_to_all_tiers() {
+        // Provider Setup v2: the single chosen model lands in
+        // cheap/standard/strong alike; other sections preserved.
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(
+            &config,
+            "[provider]\nbase_url = \"https://old.example/v1\"\n\n[models]\ncheap = \"old-c\"\nstandard = \"old-s\"\nstrong = \"old-t\"\n\n[budgets]\ntask_tokens = 999\n",
+        )
+        .unwrap();
+        save_setup(
+            &config,
+            "https://api.example.org/v1",
+            "chosen-model",
+            "chosen-model",
+            "chosen-model",
+            Some("synthetic-v2-key"),
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&config).unwrap();
+        for tier in ["cheap", "standard", "strong"] {
+            assert!(
+                text.contains(&format!("{tier} = \"chosen-model\"")),
+                "{tier}: {text}"
+            );
+        }
+        assert!(text.contains("task_tokens = 999"), "{text}");
+        assert!(!text.contains("synthetic-v2-key"), "{text}");
+        assert!(
+            std::fs::read_to_string(credential_path_for(&config))
+                .unwrap()
+                .contains("synthetic-v2-key")
         );
     }
 

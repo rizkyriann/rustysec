@@ -7,8 +7,8 @@
 
 use crate::bridge::{AgentUiEvent, SubmitRequest};
 use crate::data::{
-    AuthRow, DashboardData, DataPatch, EngagementData, ProofView, ProviderSetupData, ReportPreview,
-    ScopeData, SessionDetail, Snapshot, ToolRow,
+    AuthRow, DashboardData, DataPatch, EngagementData, ProofView, ProviderModelList,
+    ProviderSetupData, ReportPreview, ScopeData, SessionDetail, Snapshot, ToolRow,
 };
 use crate::keys::{Action, Keymap, approval};
 use crate::sanitize::{sanitize_delta, sanitize_line, sanitize_text};
@@ -217,18 +217,18 @@ pub enum ActionRequest {
         engagement: String,
         decision: String,
     },
-    /// Dashboard Provider Setup: save endpoint+models to config,
-    /// key (when entered) to the separate 0600 credential file.
+    /// Dashboard Provider Setup step 2: save endpoint + the one
+    /// chosen model (written to cheap/standard/strong alike) to
+    /// config; key (when entered) to the separate 0600 file.
     ProviderSave {
         base_url: String,
-        cheap: String,
-        standard: String,
-        strong: String,
+        model: String,
         api_key: Option<String>,
     },
-    /// Dashboard Provider Setup: probe GET {base_url}/models with
-    /// the entered key, else the saved/env key. Nothing persisted.
-    ProviderTest {
+    /// Dashboard Provider Setup step 1: fetch GET {base_url}/models
+    /// with the entered key, else the saved/env key, to populate
+    /// the step-2 picker. Nothing persisted.
+    ProviderFetchModels {
         base_url: String,
         api_key: Option<String>,
     },
@@ -243,20 +243,16 @@ impl std::fmt::Debug for ActionRequest {
         match self {
             ActionRequest::ProviderSave {
                 base_url,
-                cheap,
-                standard,
-                strong,
+                model,
                 api_key,
             } => f
                 .debug_struct("ProviderSave")
                 .field("base_url", base_url)
-                .field("cheap", cheap)
-                .field("standard", standard)
-                .field("strong", strong)
+                .field("model", model)
                 .field("api_key", &api_key.as_ref().map(|_| "[REDACTED]"))
                 .finish(),
-            ActionRequest::ProviderTest { base_url, api_key } => f
-                .debug_struct("ProviderTest")
+            ActionRequest::ProviderFetchModels { base_url, api_key } => f
+                .debug_struct("ProviderFetchModels")
                 .field("base_url", base_url)
                 .field("api_key", &api_key.as_ref().map(|_| "[REDACTED]"))
                 .finish(),
@@ -278,7 +274,8 @@ impl std::fmt::Debug for ActionRequest {
                     ActionRequest::PushbackPlan { .. } => "PushbackPlan",
                     ActionRequest::DeepCoverage { .. } => "DeepCoverage",
                     ActionRequest::ProviderRemoveKey => "ProviderRemoveKey",
-                    ActionRequest::ProviderSave { .. } | ActionRequest::ProviderTest { .. } => {
+                    ActionRequest::ProviderSave { .. }
+                    | ActionRequest::ProviderFetchModels { .. } => {
                         unreachable!()
                     }
                 };
@@ -288,29 +285,44 @@ impl std::fmt::Debug for ActionRequest {
     }
 }
 
-/// Dashboard Provider Setup form state. The API key field starts
-/// empty (saved key is never loaded into the form) and is cleared
-/// on dispatch/cancel; Debug redacts it.
+/// Dashboard Provider Setup form state, two steps: step 1 is
+/// endpoint + API key only; step 2 picks ONE model (fetched from
+/// the provider, or typed manually as fallback) for all tiers.
+/// The API key field starts empty (saved key is never loaded into
+/// the form) and is cleared with the form; Debug redacts it.
+/// Opening the form never touches existing tier config — only a
+/// step-2 save rewrites cheap/standard/strong to the chosen model.
 #[derive(Clone)]
 pub struct ProviderForm {
+    /// 1 = endpoint/key, 2 = model picker/manual.
+    pub step: u8,
     pub base_url: String,
-    pub cheap: String,
-    pub standard: String,
-    pub strong: String,
     pub api_key: String,
-    /// 0 endpoint, 1 cheap, 2 standard, 3 strong, 4 api key.
+    /// Step 1 focus: 0 endpoint, 1 api key.
     pub field: usize,
     pub show_key: bool,
     pub message: Option<String>,
+    /// Standard model at open time: picker preselection + manual
+    /// prefill (unless it is still a placeholder).
+    pub current_model: String,
+    /// Fetched model ids (deduplicated, sorted, capped backend-side).
+    pub models: Vec<String>,
+    pub models_total: usize,
+    pub models_truncated: bool,
+    /// Type-to-filter text for the picker.
+    pub filter: String,
+    /// Index into the filtered list.
+    pub selected: usize,
+    /// Manual-entry fallback (fetch failed/empty, or Tab from list).
+    pub manual: bool,
+    pub manual_model: String,
 }
 
 impl std::fmt::Debug for ProviderForm {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProviderForm")
+            .field("step", &self.step)
             .field("base_url", &self.base_url)
-            .field("cheap", &self.cheap)
-            .field("standard", &self.standard)
-            .field("strong", &self.strong)
             .field(
                 "api_key",
                 &if self.api_key.is_empty() {
@@ -320,18 +332,82 @@ impl std::fmt::Debug for ProviderForm {
                 },
             )
             .field("field", &self.field)
+            .field("models", &self.models.len())
+            .field("manual", &self.manual)
             .finish_non_exhaustive()
     }
 }
 
 impl ProviderForm {
     pub fn field_value_mut(&mut self) -> &mut String {
-        match self.field {
-            0 => &mut self.base_url,
-            1 => &mut self.cheap,
-            2 => &mut self.standard,
-            3 => &mut self.strong,
-            _ => &mut self.api_key,
+        if self.field == 0 {
+            &mut self.base_url
+        } else {
+            &mut self.api_key
+        }
+    }
+
+    /// Models matching the filter (case-insensitive substring).
+    pub fn filtered_models(&self) -> Vec<&String> {
+        let needle = self.filter.to_lowercase();
+        self.models
+            .iter()
+            .filter(|m| needle.is_empty() || m.to_lowercase().contains(&needle))
+            .collect()
+    }
+
+    pub fn selected_model(&self) -> Option<String> {
+        if self.manual {
+            let model = self.manual_model.trim().to_string();
+            return (!model.is_empty()).then_some(model);
+        }
+        self.filtered_models()
+            .get(self.selected)
+            .map(|m| (*m).clone())
+    }
+
+    /// Fold a fetch result into step 2: picker when models came
+    /// back (current standard preselected), manual entry when the
+    /// fetch failed or listed nothing.
+    pub fn apply_model_list(&mut self, list: ProviderModelList) {
+        self.step = 2;
+        self.filter.clear();
+        self.models_total = list.total;
+        self.models_truncated = list.truncated;
+        self.models = list.models;
+        let prefill = if self.current_model.ends_with("-model-name") {
+            String::new()
+        } else {
+            self.current_model.clone()
+        };
+        if self.manual_model.trim().is_empty() {
+            self.manual_model = prefill;
+        }
+        if let Some(error) = list.error {
+            self.manual = true;
+            self.message = Some(format!(
+                "could not fetch models ({error}) — type the model name manually"
+            ));
+        } else if self.models.is_empty() {
+            self.manual = true;
+            self.message =
+                Some("provider listed no models — type the model name manually".to_string());
+        } else {
+            self.manual = false;
+            self.selected = self
+                .models
+                .iter()
+                .position(|m| *m == self.current_model)
+                .unwrap_or(0);
+            self.message = Some(format!(
+                "{} model(s) from provider{} — choose one for all tiers (cheap/standard/strong)",
+                self.models_total,
+                if self.models_truncated {
+                    format!(" (showing first {})", self.models.len())
+                } else {
+                    String::new()
+                }
+            ));
         }
     }
 }
@@ -417,6 +493,7 @@ pub enum UiEvent {
         refresh: Option<Screen>,
         session_id: Option<String>,
         provider: Option<ProviderSetupData>,
+        provider_models: Option<ProviderModelList>,
         is_error: bool,
     },
 }
@@ -812,16 +889,23 @@ impl App {
                 refresh,
                 session_id,
                 provider,
+                provider_models,
                 is_error,
             } => {
                 if let Some(provider) = provider {
                     self.header.model_label = provider.model_label();
                     self.dashboard.provider = provider;
                 }
-                if self.provider_form.is_some() {
-                    if is_error || notice.starts_with("provider test") {
+                if let Some(list) = provider_models {
+                    // Fetch result: advance to step 2 (picker or
+                    // manual fallback); nothing saved yet.
+                    if let Some(form) = &mut self.provider_form {
+                        form.apply_model_list(list);
+                    }
+                } else if self.provider_form.is_some() {
+                    if is_error {
                         // Stay in the form so the operator can fix
-                        // the endpoint/key; result shown in-form.
+                        // the endpoint/key/model; result shown in-form.
                         if let Some(form) = &mut self.provider_form {
                             form.message = Some(sanitize_line(&notice));
                         }
@@ -1133,7 +1217,16 @@ impl App {
                         .filter(|c| !c.is_whitespace() && !c.is_control())
                         .take(512)
                         .collect();
-                    form.field_value_mut().push_str(&cleaned);
+                    if form.step == 2 {
+                        if form.manual {
+                            form.manual_model.push_str(&cleaned);
+                        } else {
+                            form.filter.push_str(&cleaned);
+                            form.selected = 0;
+                        }
+                    } else {
+                        form.field_value_mut().push_str(&cleaned);
+                    }
                 }
             }
             InputMode::Normal => {}
@@ -1984,27 +2077,43 @@ impl App {
     fn open_provider_form(&mut self) {
         let p = &self.dashboard.provider;
         self.provider_form = Some(ProviderForm {
+            step: 1,
             base_url: p.base_url.clone(),
-            cheap: p.cheap.clone(),
-            standard: p.standard.clone(),
-            strong: p.strong.clone(),
             // Saved key is never loaded into the form; empty means
-            // keep the saved/env key on save/test.
+            // keep the saved/env key on fetch/save.
             api_key: String::new(),
             field: 0,
             show_key: false,
             message: p.credential_error.clone(),
+            current_model: p.standard.clone(),
+            models: Vec::new(),
+            models_total: 0,
+            models_truncated: false,
+            filter: String::new(),
+            selected: 0,
+            manual: false,
+            manual_model: String::new(),
         });
         self.input_mode = InputMode::ProviderSetup;
     }
 
     fn on_provider_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         let now = self.last_now_ms;
+        let step = self.provider_form.as_ref().map(|f| f.step).unwrap_or(1);
         match key.code {
             KeyCode::Esc => {
-                // Cancel clears the entered key with the form.
-                self.provider_form = None;
-                self.input_mode = InputMode::Normal;
+                if step == 2 {
+                    // Back to endpoint/key; entered key is kept
+                    // (masked) so re-fetch needs no re-entry.
+                    if let Some(form) = &mut self.provider_form {
+                        form.step = 1;
+                        form.message = None;
+                    }
+                } else {
+                    // Cancel clears the entered key with the form.
+                    self.provider_form = None;
+                    self.input_mode = InputMode::Normal;
+                }
                 Vec::new()
             }
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -2013,12 +2122,22 @@ impl App {
                 self.cancel_or_quit()
             }
             KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.dispatch_provider_save()
+                if step == 2 {
+                    self.dispatch_provider_save()
+                } else {
+                    // Nothing to save before a model is chosen:
+                    // Ctrl-S in step 1 fetches the model list.
+                    self.dispatch_provider_fetch()
+                }
             }
             KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.dispatch_provider_test()
+                if step == 1 {
+                    self.dispatch_provider_fetch()
+                } else {
+                    Vec::new()
+                }
             }
-            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('d') if step == 1 && key.modifiers.contains(KeyModifiers::CONTROL) => {
                 let credential_path = self.dashboard.provider.credential_path.clone();
                 let env_note = if self.dashboard.provider.key_source == "env" {
                     " Note: the env override stays active."
@@ -2034,47 +2153,99 @@ impl App {
                     now,
                 )
             }
-            KeyCode::F(2) => {
+            KeyCode::F(2) if step == 1 => {
                 if let Some(form) = &mut self.provider_form {
                     form.show_key = !form.show_key;
                 }
                 Vec::new()
             }
-            KeyCode::Tab | KeyCode::Down => {
+            KeyCode::Tab | KeyCode::BackTab => {
                 if let Some(form) = &mut self.provider_form {
-                    form.field = (form.field + 1) % 5;
+                    if step == 1 {
+                        form.field = (form.field + 1) % 2;
+                    } else if !form.models.is_empty() {
+                        // Toggle picker <-> manual entry.
+                        form.manual = !form.manual;
+                    }
                 }
                 Vec::new()
             }
-            KeyCode::BackTab | KeyCode::Up => {
+            KeyCode::Down | KeyCode::Up => {
                 if let Some(form) = &mut self.provider_form {
-                    form.field = (form.field + 4) % 5;
+                    if step == 1 {
+                        form.field = (form.field + 1) % 2;
+                    } else if !form.manual {
+                        let len = form.filtered_models().len();
+                        if len > 0 {
+                            form.selected = if key.code == KeyCode::Down {
+                                (form.selected + 1).min(len - 1)
+                            } else {
+                                form.selected.saturating_sub(1)
+                            };
+                        }
+                    }
+                }
+                Vec::new()
+            }
+            KeyCode::PageDown | KeyCode::PageUp | KeyCode::Home | KeyCode::End if step == 2 => {
+                if let Some(form) = &mut self.provider_form
+                    && !form.manual
+                {
+                    let len = form.filtered_models().len();
+                    if len > 0 {
+                        form.selected = match key.code {
+                            KeyCode::PageDown => (form.selected + 10).min(len - 1),
+                            KeyCode::PageUp => form.selected.saturating_sub(10),
+                            KeyCode::Home => 0,
+                            _ => len - 1,
+                        };
+                    }
                 }
                 Vec::new()
             }
             KeyCode::Enter => {
-                let last = self
+                if step == 2 {
+                    self.dispatch_provider_save()
+                } else if self
                     .provider_form
                     .as_ref()
-                    .is_some_and(|form| form.field == 4);
-                if last {
-                    self.dispatch_provider_save()
+                    .is_some_and(|form| form.field == 1)
+                {
+                    self.dispatch_provider_fetch()
                 } else {
                     if let Some(form) = &mut self.provider_form {
-                        form.field += 1;
+                        form.field = 1;
                     }
                     Vec::new()
                 }
             }
             KeyCode::Backspace => {
                 if let Some(form) = &mut self.provider_form {
-                    form.field_value_mut().pop();
+                    if step == 2 {
+                        if form.manual {
+                            form.manual_model.pop();
+                        } else {
+                            form.filter.pop();
+                            form.selected = 0;
+                        }
+                    } else {
+                        form.field_value_mut().pop();
+                    }
                 }
                 Vec::new()
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 if let Some(form) = &mut self.provider_form {
-                    form.field_value_mut().clear();
+                    if step == 2 {
+                        if form.manual {
+                            form.manual_model.clear();
+                        } else {
+                            form.filter.clear();
+                            form.selected = 0;
+                        }
+                    } else {
+                        form.field_value_mut().clear();
+                    }
                 }
                 Vec::new()
             }
@@ -2085,9 +2256,20 @@ impl App {
             {
                 if let Some(form) = &mut self.provider_form
                     && !c.is_whitespace()
-                    && form.field_value_mut().chars().count() < 512
+                    && !c.is_control()
                 {
-                    form.field_value_mut().push(c);
+                    if step == 2 {
+                        if form.manual {
+                            if form.manual_model.chars().count() < 256 {
+                                form.manual_model.push(c);
+                            }
+                        } else if form.filter.chars().count() < 128 {
+                            form.filter.push(c);
+                            form.selected = 0;
+                        }
+                    } else if form.field_value_mut().chars().count() < 512 {
+                        form.field_value_mut().push(c);
+                    }
                 }
                 Vec::new()
             }
@@ -2100,11 +2282,17 @@ impl App {
             self.input_mode = InputMode::Normal;
             return Vec::new();
         };
+        let Some(model) = form.selected_model() else {
+            form.message = Some(if form.manual {
+                "type a model name first (or Esc to go back)".to_string()
+            } else {
+                "no model matches the filter — clear it or Tab for manual entry".to_string()
+            });
+            return Vec::new();
+        };
         let action = ActionRequest::ProviderSave {
             base_url: form.base_url.trim().to_string(),
-            cheap: form.cheap.trim().to_string(),
-            standard: form.standard.trim().to_string(),
-            strong: form.strong.trim().to_string(),
+            model,
             api_key: {
                 // Kept (masked) until save succeeds so an error
                 // does not force re-entry; form close clears it.
@@ -2117,12 +2305,12 @@ impl App {
         self.request_action(action, self.last_now_ms)
     }
 
-    fn dispatch_provider_test(&mut self) -> Vec<Effect> {
+    fn dispatch_provider_fetch(&mut self) -> Vec<Effect> {
         let Some(form) = &mut self.provider_form else {
             self.input_mode = InputMode::Normal;
             return Vec::new();
         };
-        let action = ActionRequest::ProviderTest {
+        let action = ActionRequest::ProviderFetchModels {
             base_url: form.base_url.trim().to_string(),
             api_key: {
                 let key = form.api_key.trim().to_string();
@@ -2130,7 +2318,7 @@ impl App {
                 (!key.is_empty()).then_some(key)
             },
         };
-        form.message = Some("testing connection (GET /models)…".to_string());
+        form.message = Some("fetching models (GET /models)…".to_string());
         self.request_action(action, self.last_now_ms)
     }
 

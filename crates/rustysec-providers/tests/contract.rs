@@ -384,3 +384,71 @@ async fn test_connection_success_401_redirect_timeout() {
     .unwrap_err();
     assert!(err.contains("https://"), "{err}");
 }
+
+#[tokio::test]
+async fn fetch_models_parses_sorts_dedupes_and_redacts() {
+    let (url, captured) = mock_server(vec![http_response(
+        200,
+        "application/json",
+        r#"{"data":[{"id":"zeta"},{"id":"alpha"},{"id":"alpha"},{"id":"bad id"},{"name":"mid"}]}"#,
+        "",
+    )])
+    .await;
+    let list = fetch_models(&url, "synthetic-fetch-key-123", Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(list.models, vec!["alpha", "mid", "zeta"]);
+    assert_eq!(list.total, 3);
+    assert!(!list.truncated);
+    assert!(captured.lock().unwrap()[0].contains("GET /v1/models"));
+
+    // Error bodies echoing the key stay redacted.
+    let (url, _) = mock_server(vec![http_response(
+        401,
+        "application/json",
+        r#"{"error":"bad synthetic-fetch-key-123"}"#,
+        "",
+    )])
+    .await;
+    let err = fetch_models(&url, "synthetic-fetch-key-123", Duration::from_secs(5))
+        .await
+        .unwrap_err();
+    assert!(!err.contains("synthetic-fetch-key"), "{err}");
+}
+
+#[test]
+fn parse_model_list_variants_and_cap() {
+    // Plain array of strings.
+    let list = parse_model_list(&serde_json::json!(["b-model", "a-model", "a-model"]));
+    assert_eq!(list.models, vec!["a-model", "b-model"]);
+    // {models:[{name}]} variant.
+    let list = parse_model_list(&serde_json::json!({"models":[{"name":"m2"},{"model":"m1"}]}));
+    assert_eq!(list.models, vec!["m1", "m2"]);
+    // Map-style catalog.
+    let list = parse_model_list(&serde_json::json!({"data":{"m-b":{},"m-a":{}}}));
+    assert_eq!(list.models, vec!["m-a", "m-b"]);
+    // Unrecognized / empty shapes -> empty (manual fallback upstream).
+    assert!(
+        parse_model_list(&serde_json::json!({"data":[]}))
+            .models
+            .is_empty()
+    );
+    assert!(
+        parse_model_list(&serde_json::json!({"nope":1}))
+            .models
+            .is_empty()
+    );
+    assert!(
+        parse_model_list(&serde_json::json!("text"))
+            .models
+            .is_empty()
+    );
+    // Cap with disclosed total.
+    let many: Vec<String> = (0..(MODEL_LIST_CAP + 5))
+        .map(|i| format!("model-{i:04}"))
+        .collect();
+    let list = parse_model_list(&serde_json::json!({"data": many}));
+    assert_eq!(list.models.len(), MODEL_LIST_CAP);
+    assert_eq!(list.total, MODEL_LIST_CAP + 5);
+    assert!(list.truncated);
+}

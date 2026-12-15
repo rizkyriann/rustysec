@@ -103,9 +103,14 @@ fn footer_text(app: &App) -> String {
             app.header.budget_session
         );
     }
-    if app.provider_form.is_some() {
-        return " Provider Setup: Tab/↑↓ field · Ctrl-T test · Ctrl-S save · F2 show/hide key · Ctrl-D remove saved key · Esc cancel"
-            .to_string();
+    if let Some(form) = &app.provider_form {
+        return if form.step == 2 {
+            " Provider Setup step 2/2: type to filter · ↑↓ choose · Tab manual/list · Enter/Ctrl-S save model for all tiers · Esc back"
+                .to_string()
+        } else {
+            " Provider Setup step 1/2: Tab/↑↓ field · Enter/Ctrl-T fetch models · F2 show/hide key · Ctrl-D remove saved key · Esc cancel"
+                .to_string()
+        };
     }
     if app.form.is_some() {
         return " form: Enter apply · Esc cancel · Tab cycle/toggles".to_string();
@@ -133,7 +138,7 @@ fn footer_text(app: &App) -> String {
         format!(" · filter: {}", sanitize_line(&app.filter))
     };
     let actions = match app.screen {
-        Screen::Dashboard => " · p provider setup (endpoint/models/API key)",
+        Screen::Dashboard => " · p provider setup (endpoint + API key, then pick a model)",
         Screen::Sessions => " · R resume e rename A archive D delete x export",
         Screen::Findings => " · s status v validate x export",
         Screen::Auth => " · D forget (add via CLI auth add)",
@@ -1105,7 +1110,7 @@ fn draw_provider_panel(frame: &mut Frame, app: &App, area: Rect) {
         )
     } else {
         format!(
-            "api key: not set — press p to enter endpoint + models + key ({} env also works)",
+            "api key: not set — press p to enter endpoint + key, then pick a model ({} env also works)",
             p.api_key_env
         )
     };
@@ -1122,7 +1127,7 @@ fn draw_provider_panel(frame: &mut Frame, app: &App, area: Rect) {
             "ACTION NEEDED: press p (or Enter) for Provider Setup — no manual config editing; key stored separately (0600), never in config.toml"
                 .to_string()
         } else {
-            "press p to change endpoint/models/key · Ctrl-T in the form tests the connection"
+            "press p to change endpoint/key/model · models are fetched from the provider"
                 .to_string()
         }),
     ];
@@ -2093,7 +2098,7 @@ fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
         ),
         Line::from("Guided scan form: Tab tools -> auth label; dalfox intrusive approve-each"),
         Line::from(
-            "Dashboard: p Provider Setup (endpoint/models/API key masked; Tab field, Ctrl-T test, Ctrl-S save, F2 show/hide, Ctrl-D remove key)",
+            "Dashboard: p Provider Setup step 1 endpoint + API key masked (Enter/Ctrl-T fetch models, F2 show/hide, Ctrl-D remove key); step 2 pick one model for all tiers (type filter, ↑↓, Tab manual, Enter save)",
         ),
         Line::from("Esc/Ctrl-C              cancel running task; again to exit"),
         Line::from(format!("{q}                       quit (idle)")),
@@ -2318,8 +2323,9 @@ fn draw_provider_form(frame: &mut Frame, app: &App, area: Rect) {
         return;
     };
     let p = &app.dashboard.provider;
-    let rect = centered(area, 84, 62);
+    let rect = centered(area, 84, 72);
     let inner_w = rect.width.saturating_sub(4) as usize;
+    let inner_h = rect.height.saturating_sub(2) as usize;
     let field_line = |idx: usize, label: &str, value: &str| -> Line<'static> {
         let marker = if form.field == idx { ">" } else { " " };
         let cursor = if form.field == idx { "_" } else { "" };
@@ -2330,48 +2336,138 @@ fn draw_provider_form(frame: &mut Frame, app: &App, area: Rect) {
             Line::from(fit(&text, inner_w))
         }
     };
-    let key_display = if form.api_key.is_empty() {
-        if p.key_set() {
-            format!(
-                "•••••••• (saved via {}; leave empty to keep, type to replace)",
-                p.key_source
-            )
+    let mut lines: Vec<Line> = Vec::new();
+    if form.step == 1 {
+        let key_display = if form.api_key.is_empty() {
+            if p.key_set() {
+                format!(
+                    "•••••••• (saved via {}; leave empty to keep, type to replace)",
+                    p.key_source
+                )
+            } else {
+                "(paste or type your API key)".to_string()
+            }
+        } else if form.show_key {
+            sanitize_line(&form.api_key)
         } else {
-            "(paste or type your API key)".to_string()
-        }
-    } else if form.show_key {
-        sanitize_line(&form.api_key)
-    } else {
-        "•".repeat(form.api_key.chars().count().min(32))
-    };
-    let mut lines = vec![
-        Line::from(Span::styled(
-            "Provider Setup — endpoint + models go to config.toml; the API key goes ONLY to the separate credential file (0600)",
+            "•".repeat(form.api_key.chars().count().min(32))
+        };
+        lines.push(Line::from(Span::styled(
+            "Step 1/2 — endpoint + API key. Models are fetched from the provider next; the key goes ONLY to the separate credential file (0600)",
             app.theme.title,
-        )),
-        Line::from(fit(
+        )));
+        lines.push(Line::from(fit(
             &format!(
                 "config: {} · credentials: {} · {} env overrides the file",
                 p.config_path, p.credential_path, p.api_key_env
             ),
             inner_w,
-        )),
-        Line::from(""),
-        field_line(0, "endpoint", &sanitize_line(&form.base_url)),
-        field_line(1, "cheap model", &sanitize_line(&form.cheap)),
-        field_line(2, "standard model", &sanitize_line(&form.standard)),
-        field_line(3, "strong model", &sanitize_line(&form.strong)),
-        field_line(4, "api key", &key_display),
-        Line::from(""),
-        Line::from(Span::styled(
-            "Tab/↑↓ next field · Enter next (last field: save) · Ctrl-T test connection · Ctrl-S save · F2 show/hide key · Ctrl-U clear field",
+        )));
+        lines.push(Line::from(""));
+        lines.push(field_line(0, "endpoint", &sanitize_line(&form.base_url)));
+        lines.push(field_line(1, "api key", &key_display));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Tab/↑↓ field · Enter next / fetch models · Ctrl-T fetch models · F2 show/hide key · Ctrl-U clear field",
             app.theme.dim,
-        )),
-        Line::from(Span::styled(
+        )));
+        lines.push(Line::from(Span::styled(
             "Ctrl-D remove saved key (confirm) · Esc cancel (entered key discarded) · paste supported",
             app.theme.dim,
-        )),
-    ];
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            "Step 2/2 — choose ONE model; it is saved for all tiers (cheap = standard = strong)",
+            app.theme.title,
+        )));
+        lines.push(Line::from(fit(
+            &format!("endpoint: {}", sanitize_line(&form.base_url)),
+            inner_w,
+        )));
+        lines.push(Line::from(""));
+        if form.manual {
+            let marker = ">";
+            lines.push(Line::from(Span::styled(
+                fit(
+                    &format!(
+                        "{marker} {:<14} {}_",
+                        "model (manual)",
+                        sanitize_line(&form.manual_model)
+                    ),
+                    inner_w,
+                ),
+                app.theme.selected,
+            )));
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                if form.models.is_empty() {
+                    "type the model name · Enter/Ctrl-S save · Ctrl-U clear · Esc back to endpoint/key"
+                } else {
+                    "type the model name · Enter/Ctrl-S save · Tab back to provider list · Esc back"
+                },
+                app.theme.dim,
+            )));
+        } else {
+            let filtered = form.filtered_models();
+            lines.push(Line::from(fit(
+                &format!(
+                    "filter: {}_  ({}/{} shown{})",
+                    sanitize_line(&form.filter),
+                    filtered.len(),
+                    form.models.len(),
+                    if form.models_truncated {
+                        format!(" of {} total", form.models_total)
+                    } else {
+                        String::new()
+                    }
+                ),
+                inner_w,
+            )));
+            // Scrollable viewport that keeps the selection visible.
+            let reserved = 9usize;
+            let view_h = inner_h.saturating_sub(reserved).max(1);
+            let start = form
+                .selected
+                .saturating_sub(view_h.saturating_sub(1))
+                .min(filtered.len().saturating_sub(view_h));
+            for (i, model) in filtered.iter().enumerate().skip(start).take(view_h) {
+                let text = format!(
+                    "{} {}",
+                    if i == form.selected { ">" } else { " " },
+                    sanitize_line(model)
+                );
+                if i == form.selected {
+                    lines.push(Line::from(Span::styled(
+                        fit(&text, inner_w),
+                        app.theme.selected,
+                    )));
+                } else {
+                    lines.push(Line::from(fit(&text, inner_w)));
+                }
+            }
+            if filtered.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "no model matches the filter — Backspace/Ctrl-U to clear, or Tab for manual entry",
+                    app.theme.warn,
+                )));
+            } else if filtered.len() > view_h {
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "showing {}–{} of {} · PgUp/PgDn/Home/End jump",
+                        start + 1,
+                        (start + view_h).min(filtered.len()),
+                        filtered.len()
+                    ),
+                    app.theme.dim,
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "type to filter · ↑↓ choose · Enter/Ctrl-S save · Tab manual entry · Esc back to endpoint/key",
+                app.theme.dim,
+            )));
+        }
+    }
     if let Some(message) = &form.message {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
@@ -2382,7 +2478,10 @@ fn draw_provider_form(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Clear, rect);
     frame.render_widget(
         Paragraph::new(lines)
-            .block(block(app, "Provider Setup"))
+            .block(block(
+                app,
+                &format!("Provider Setup — step {}/2", form.step),
+            ))
             .wrap(Wrap { trim: false }),
         rect,
     );

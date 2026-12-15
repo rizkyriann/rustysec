@@ -27,7 +27,7 @@ pub use bridge::{
     ActionOutcome, AgentUiEvent, ApprovalBridge, Backend, BridgeControl, EventBridge, NoBackend,
     SubmitRequest, TuiApprovalHandler, coalesce,
 };
-pub use data::{DataPatch, Loader, ProviderSetupData, Snapshot};
+pub use data::{DataPatch, Loader, ProviderModelList, ProviderSetupData, Snapshot};
 pub use keys::Keymap;
 pub use theme::{Theme, ThemeKind};
 
@@ -378,6 +378,7 @@ async fn event_loop(
                                 refresh: outcome.refresh,
                                 session_id: outcome.session_id,
                                 provider: outcome.provider,
+                                provider_models: outcome.provider_models,
                                 is_error: false,
                             },
                             Err(e) => UiEvent::ActionDone {
@@ -385,6 +386,7 @@ async fn event_loop(
                                 refresh: None,
                                 session_id: None,
                                 provider: None,
+                                provider_models: None,
                                 is_error: true,
                             },
                         };

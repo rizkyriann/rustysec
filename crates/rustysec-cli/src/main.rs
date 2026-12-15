@@ -3350,7 +3350,9 @@ fn config_command(cli: &Cli, action: &ConfigAction) -> CliResult<u8> {
             }
             println!("wrote example config to {}", target.display());
             println!("Next: run `rustysec tui`, Dashboard Provider Setup (press p),");
-            println!("enter endpoint + models + API key there (key goes to a separate 0600");
+            println!(
+                "enter endpoint + API key there, then pick a model (key goes to a separate 0600"
+            );
             println!(
                 "credential file), or export {} instead.",
                 loaded.config.provider.api_key_env
@@ -4528,7 +4530,7 @@ pub(crate) fn prepare_chat(
     if cfg.provider.base_url.contains("api.example.com") || model.ends_with("-model-name") {
         return Err(CliError::new(
             2,
-            "provider endpoint/model are still placeholders; open `rustysec tui` Dashboard Provider Setup (press p) to set endpoint + models + key, or pass --model",
+            "provider endpoint/model are still placeholders; open `rustysec tui` Dashboard Provider Setup (press p) to set endpoint + key and pick a model, or pass --model",
         ));
     }
 

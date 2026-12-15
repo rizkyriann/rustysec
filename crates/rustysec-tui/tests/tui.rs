@@ -1080,25 +1080,30 @@ fn engagement_screen_proof_viewer_and_intent_confirm() {
 }
 
 #[test]
-fn provider_setup_panel_form_masked_and_dispatch() {
+fn provider_setup_two_step_fetch_pick_and_save() {
+    use rustysec_tui::ProviderModelList;
     use rustysec_tui::app::ActionRequest;
     let mut app = fixture_app();
-    // Default fixture provider is placeholder + no key: prominent.
+    // Default fixture provider is placeholder + no key: prominent,
+    // existing tiers still shown on the panel.
     let text = render_to_string(&app, 160, 40);
     assert!(text.contains("Provider Setup — ACTION NEEDED"), "{text}");
     assert!(text.contains("api key: not set"), "{text}");
-    // Open with p, paste a synthetic key into the key field.
+    assert!(text.contains("cheap="), "{text}");
+    // Step 1: endpoint + API key only.
     ch(&mut app, 'p');
-    assert!(app.provider_form.is_some());
-    for _ in 0..4 {
-        key(&mut app, KeyCode::Tab);
-    }
+    let form = app.provider_form.as_ref().unwrap();
+    assert_eq!(form.step, 1);
+    let text = render_to_string(&app, 160, 40);
+    assert!(text.contains("step 1/2"), "{text}");
+    assert!(text.contains("endpoint"), "{text}");
+    assert!(!text.contains("cheap model"), "{text}");
+    key(&mut app, KeyCode::Tab); // endpoint -> api key
     app.update(UiEvent::Paste(
         "synthetic-pasted-key-123".to_string(),
         10_000,
     ));
     let text = render_to_string(&app, 160, 40);
-    assert!(text.contains("Provider Setup"), "{text}");
     assert!(
         !text.contains("synthetic-pasted-key-123"),
         "key must render masked:\n{text}"
@@ -1106,28 +1111,187 @@ fn provider_setup_panel_form_masked_and_dispatch() {
     assert!(text.contains("••••"), "{text}");
     let form_debug = format!("{:?}", app.provider_form.as_ref().unwrap());
     assert!(!form_debug.contains("synthetic-pasted-key"), "{form_debug}");
-    // Ctrl-T dispatches a test carrying the key; Debug redacts it.
-    let effects = app.update(UiEvent::Key(
-        KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
-        10_000,
-    ));
+    // Enter on the key field fetches models, carrying the key;
+    // Debug redacts it. Ctrl-S in step 1 also fetches (no save yet).
+    let effects = key(&mut app, KeyCode::Enter);
     assert_eq!(effects.len(), 1);
     match &effects[0] {
-        Effect::Action(action @ ActionRequest::ProviderTest { api_key, .. }) => {
+        Effect::Action(action @ ActionRequest::ProviderFetchModels { api_key, .. }) => {
             assert_eq!(api_key.as_deref(), Some("synthetic-pasted-key-123"));
             assert!(!format!("{action:?}").contains("synthetic-pasted-key"));
         }
-        other => panic!("expected ProviderTest, got {other:?}"),
+        other => panic!("expected ProviderFetchModels, got {other:?}"),
     }
-    // Ctrl-S dispatches save; Esc cancels and discards the form/key.
+    // Fetch result folds into step 2 picker.
+    app.update(UiEvent::ActionDone {
+        notice: "provider models fetched".to_string(),
+        refresh: None,
+        session_id: None,
+        provider: None,
+        provider_models: Some(ProviderModelList {
+            models: vec![
+                "alpha-model".to_string(),
+                "beta-model".to_string(),
+                "gamma-model".to_string(),
+            ],
+            total: 3,
+            truncated: false,
+            error: None,
+        }),
+        is_error: false,
+    });
+    let form = app.provider_form.as_ref().unwrap();
+    assert_eq!(form.step, 2);
+    assert!(!form.manual);
+    let text = render_to_string(&app, 160, 40);
+    assert!(text.contains("step 2/2"), "{text}");
+    assert!(text.contains("beta-model"), "{text}");
+    assert!(text.contains("all tiers"), "{text}");
+    // Type-to-filter narrows; selection follows the filter.
+    for c in "gamma".chars() {
+        ch(&mut app, c);
+    }
+    assert_eq!(
+        app.provider_form
+            .as_ref()
+            .unwrap()
+            .selected_model()
+            .as_deref(),
+        Some("gamma-model")
+    );
+    // Enter saves the one chosen model.
+    let effects = key(&mut app, KeyCode::Enter);
+    match &effects[0] {
+        Effect::Action(ActionRequest::ProviderSave { model, api_key, .. }) => {
+            assert_eq!(model, "gamma-model");
+            assert_eq!(api_key.as_deref(), Some("synthetic-pasted-key-123"));
+        }
+        other => panic!("expected ProviderSave, got {other:?}"),
+    }
+    // Esc from step 2 goes back to step 1; Esc again cancels.
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(app.provider_form.as_ref().unwrap().step, 1);
+    key(&mut app, KeyCode::Esc);
+    assert!(app.provider_form.is_none());
+}
+
+#[test]
+fn provider_setup_preselects_current_and_manual_fallbacks() {
+    use rustysec_tui::ProviderModelList;
+    use rustysec_tui::app::ActionRequest;
+    // Preselect: current standard model is highlighted in the list.
+    let mut app = fixture_app();
+    app.dashboard.provider.standard = "beta-model".to_string();
+    app.dashboard.provider.cheap = "old-cheap".to_string();
+    app.dashboard.provider.strong = "old-strong".to_string();
+    ch(&mut app, 'p');
+    // Opening the form does not destroy existing tiers.
+    assert_eq!(app.dashboard.provider.cheap, "old-cheap");
+    app.update(UiEvent::ActionDone {
+        notice: "fetched".to_string(),
+        refresh: None,
+        session_id: None,
+        provider: None,
+        provider_models: Some(ProviderModelList {
+            models: vec!["alpha-model".into(), "beta-model".into()],
+            total: 2,
+            truncated: false,
+            error: None,
+        }),
+        is_error: false,
+    });
+    assert_eq!(
+        app.provider_form
+            .as_ref()
+            .unwrap()
+            .selected_model()
+            .as_deref(),
+        Some("beta-model")
+    );
+    // Arrow keys move; Tab switches to manual entry prefilled with
+    // the current model, Tab back to the list.
+    key(&mut app, KeyCode::Up);
+    assert_eq!(
+        app.provider_form
+            .as_ref()
+            .unwrap()
+            .selected_model()
+            .as_deref(),
+        Some("alpha-model")
+    );
+    key(&mut app, KeyCode::Tab);
+    let form = app.provider_form.as_ref().unwrap();
+    assert!(form.manual);
+    assert_eq!(form.manual_model, "beta-model");
+    let text = render_to_string(&app, 160, 40);
+    assert!(text.contains("model (manual)"), "{text}");
+    key(&mut app, KeyCode::Tab);
+    assert!(!app.provider_form.as_ref().unwrap().manual);
+
+    // Fetch failure -> manual fallback with the error disclosed.
+    let mut app = fixture_app();
+    ch(&mut app, 'p');
+    app.update(UiEvent::ActionDone {
+        notice: "provider model fetch failed".to_string(),
+        refresh: None,
+        session_id: None,
+        provider: None,
+        provider_models: Some(ProviderModelList {
+            models: Vec::new(),
+            total: 0,
+            truncated: false,
+            error: Some("authentication failed (HTTP 401)".to_string()),
+        }),
+        is_error: false,
+    });
+    let form = app.provider_form.as_ref().unwrap();
+    assert_eq!(form.step, 2);
+    assert!(form.manual);
+    assert!(
+        form.message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("manually"),
+        "{:?}",
+        form.message
+    );
+    for c in "typed-model".chars() {
+        ch(&mut app, c);
+    }
     let effects = app.update(UiEvent::Key(
         KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
         10_000,
     ));
-    assert!(matches!(
-        &effects[0],
-        Effect::Action(ActionRequest::ProviderSave { .. })
-    ));
-    key(&mut app, KeyCode::Esc);
-    assert!(app.provider_form.is_none());
+    match &effects[0] {
+        Effect::Action(ActionRequest::ProviderSave { model, .. }) => {
+            assert_eq!(model, "typed-model");
+        }
+        other => panic!("expected ProviderSave, got {other:?}"),
+    }
+
+    // Empty model list -> manual fallback too.
+    let mut app = fixture_app();
+    ch(&mut app, 'p');
+    app.update(UiEvent::ActionDone {
+        notice: "fetched".to_string(),
+        refresh: None,
+        session_id: None,
+        provider: None,
+        provider_models: Some(ProviderModelList::default()),
+        is_error: false,
+    });
+    let form = app.provider_form.as_ref().unwrap();
+    assert!(form.manual);
+    assert!(
+        form.message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("no models"),
+        "{:?}",
+        form.message
+    );
+    // Saving with no manual model typed stays in the form.
+    let effects = key(&mut app, KeyCode::Enter);
+    assert!(effects.is_empty());
+    assert!(app.provider_form.is_some());
 }

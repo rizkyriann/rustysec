@@ -491,11 +491,14 @@ rustysec config validate
 ```
 
 Easiest: run `rustysec tui` and press **p** on the Dashboard
-(**Provider Setup** panel, highlighted when setup is needed). Enter the
-endpoint, cheap/standard/strong model names, and your API key (masked;
-paste supported). **Ctrl-T** tests the connection (`GET /models`,
-redirects never followed), **Ctrl-S** saves, **F2** shows/hides the key,
-**Ctrl-D** removes the saved key. Endpoint + models are written to
+(**Provider Setup** panel, highlighted when setup is needed). Step 1
+asks only for the endpoint and your API key (masked; paste supported;
+**F2** shows/hides, **Ctrl-D** removes the saved key). Pressing Enter
+fetches the provider's model list (`GET /models`, redirects never
+followed); step 2 lets you filter and pick **one model**, which is
+saved for all tiers (cheap = standard = strong). If the provider
+lists no models or the fetch fails, step 2 falls back to typing the
+model name manually. Endpoint + model are written to
 `config.toml` (comments/other sections preserved, backup kept); the key
 goes **only** to `~/.config/rustysec/credentials.toml` (directory 0700,
 file 0600) — never to `config.toml`, SQLite, or logs. Check state any

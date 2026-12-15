@@ -56,6 +56,17 @@ impl Default for ProviderSetupData {
     }
 }
 
+/// Models fetched from the provider for Provider Setup step 2.
+/// `error` set means the fetch failed and the form must offer
+/// manual model entry instead of a picker.
+#[derive(Debug, Clone, Default)]
+pub struct ProviderModelList {
+    pub models: Vec<String>,
+    pub total: usize,
+    pub truncated: bool,
+    pub error: Option<String>,
+}
+
 impl ProviderSetupData {
     pub fn key_set(&self) -> bool {
         self.key_source != "none"

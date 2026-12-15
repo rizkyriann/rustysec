@@ -19,8 +19,8 @@ use crate::{
 use rustysec_agent::{AgentEvent, CancelToken};
 use rustysec_core::Mode;
 use rustysec_tui::{
-    ActionOutcome, ActionRequest, AgentUiEvent, ApprovalBridge, Backend, EventBridge, Screen,
-    SubmitRequest,
+    ActionOutcome, ActionRequest, AgentUiEvent, ApprovalBridge, Backend, EventBridge,
+    ProviderModelList, Screen, SubmitRequest,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -280,6 +280,7 @@ impl CliBackend {
                     refresh: Some(Screen::Sessions),
                     session_id: Some(session.id),
                     provider: None,
+                    provider_models: None,
                 })
             }
             ActionRequest::SessionRename { id, title } => {
@@ -289,6 +290,7 @@ impl CliBackend {
                     refresh: Some(Screen::Sessions),
                     session_id: None,
                     provider: None,
+                    provider_models: None,
                 })
             }
             ActionRequest::SessionArchive { id, archived } => {
@@ -298,6 +300,7 @@ impl CliBackend {
                     refresh: Some(Screen::Sessions),
                     session_id: None,
                     provider: None,
+                    provider_models: None,
                 })
             }
             ActionRequest::SessionDelete { id, with_findings } => {
@@ -320,6 +323,7 @@ impl CliBackend {
                     refresh: Some(Screen::Sessions),
                     session_id: None,
                     provider: None,
+                    provider_models: None,
                 })
             }
             ActionRequest::SessionExport { id, out } => {
@@ -329,6 +333,7 @@ impl CliBackend {
                     refresh: None,
                     session_id: None,
                     provider: None,
+                    provider_models: None,
                 })
             }
             ActionRequest::FindingStatus {
@@ -350,6 +355,7 @@ impl CliBackend {
                     refresh: Some(Screen::Findings),
                     session_id: None,
                     provider: None,
+                    provider_models: None,
                 })
             }
             ActionRequest::FindingExport { format, out } => {
@@ -359,6 +365,7 @@ impl CliBackend {
                     refresh: None,
                     session_id: None,
                     provider: None,
+                    provider_models: None,
                 })
             }
             ActionRequest::FindingValidate { id } => {
@@ -371,6 +378,7 @@ impl CliBackend {
                     refresh: Some(Screen::Findings),
                     session_id: None,
                     provider: None,
+                    provider_models: None,
                 })
             }
             ActionRequest::AuthForget { label } => {
@@ -382,6 +390,7 @@ impl CliBackend {
                     refresh: Some(Screen::Auth),
                     session_id: None,
                     provider: None,
+                    provider_models: None,
                 })
             }
             ActionRequest::IntentApprove { id } => {
@@ -397,6 +406,7 @@ impl CliBackend {
                     refresh: Some(Screen::Engagement),
                     session_id: None,
                     provider: None,
+                    provider_models: None,
                 })
             }
             ActionRequest::IntentSkip { id } => {
@@ -409,6 +419,7 @@ impl CliBackend {
                     refresh: Some(Screen::Engagement),
                     session_id: None,
                     provider: None,
+                    provider_models: None,
                 })
             }
             ActionRequest::InterestPauseDecision {
@@ -431,6 +442,7 @@ impl CliBackend {
                     refresh: Some(Screen::Engagement),
                     session_id: None,
                     provider: None,
+                    provider_models: None,
                 })
             }
             ActionRequest::PushbackPlan { engagement } => {
@@ -452,6 +464,7 @@ impl CliBackend {
                     refresh: Some(Screen::Engagement),
                     session_id: None,
                     provider: None,
+                    provider_models: None,
                 })
             }
             ActionRequest::DeepCoverage {
@@ -479,24 +492,24 @@ impl CliBackend {
                     refresh: Some(Screen::Engagement),
                     session_id: None,
                     provider: None,
+                    provider_models: None,
                 })
             }
             ActionRequest::ProviderSave {
                 base_url,
-                cheap,
-                standard,
-                strong,
+                model,
                 api_key,
             } => {
                 let loaded = crate::load_config(cli).map_err(err)?;
                 let config_path =
                     crate::provider_setup::setup_config_path(cli.config.as_deref(), &loaded);
+                // One chosen model for every tier (approved flow).
                 let outcome = crate::provider_setup::save_setup(
                     &config_path,
                     &base_url,
-                    &cheap,
-                    &standard,
-                    &strong,
+                    &model,
+                    &model,
+                    &model,
                     api_key.as_deref(),
                 )?;
                 // Reload so the panel shows effective values
@@ -505,8 +518,9 @@ impl CliBackend {
                 let status = crate::provider_setup::status(&reloaded, cli.config.as_deref());
                 Ok(ActionOutcome {
                     notice: format!(
-                        "provider saved: {} · api key {} (source: {}){}{}",
+                        "provider saved: {} · model {} (cheap/standard/strong) · api key {} (source: {}){}{}",
                         status.base_url,
+                        model,
                         if status.key_set() {
                             crate::provider_setup::MASKED
                         } else {
@@ -527,29 +541,56 @@ impl CliBackend {
                     refresh: None,
                     session_id: None,
                     provider: Some(crate::provider_setup_data(&status, &reloaded)),
+                    provider_models: None,
                 })
             }
-            ActionRequest::ProviderTest { base_url, api_key } => {
+            ActionRequest::ProviderFetchModels { base_url, api_key } => {
                 let loaded = crate::load_config(cli).map_err(err)?;
                 let config_path =
                     crate::provider_setup::setup_config_path(cli.config.as_deref(), &loaded);
-                match crate::provider_setup::test_setup(
+                let status = crate::provider_setup::status(&loaded, cli.config.as_deref());
+                // Fetch failure is not a dead end: it folds into
+                // step 2 as manual model entry, error disclosed.
+                let (notice, provider_models) = match crate::provider_setup::fetch_models_setup(
                     &loaded,
                     &config_path,
                     &base_url,
                     api_key.as_deref(),
                 ) {
-                    Ok(count) => {
-                        let status = crate::provider_setup::status(&loaded, cli.config.as_deref());
-                        Ok(ActionOutcome {
-                            notice: format!("provider test ok: {base_url} listed {count} model(s)"),
-                            refresh: None,
-                            session_id: None,
-                            provider: Some(crate::provider_setup_data(&status, &loaded)),
-                        })
-                    }
-                    Err(e) => Err(format!("provider test failed: {e}")),
-                }
+                    Ok(list) => (
+                        format!(
+                            "provider models fetched: {} listed{} · choose one for all tiers",
+                            list.total,
+                            if list.truncated {
+                                format!(" (showing first {})", list.models.len())
+                            } else {
+                                String::new()
+                            }
+                        ),
+                        ProviderModelList {
+                            models: list.models,
+                            total: list.total,
+                            truncated: list.truncated,
+                            error: None,
+                        },
+                    ),
+                    Err(e) => (
+                        format!("provider model fetch failed: {e} · manual entry"),
+                        ProviderModelList {
+                            models: Vec::new(),
+                            total: 0,
+                            truncated: false,
+                            error: Some(e),
+                        },
+                    ),
+                };
+                Ok(ActionOutcome {
+                    notice,
+                    refresh: None,
+                    session_id: None,
+                    provider: Some(crate::provider_setup_data(&status, &loaded)),
+                    provider_models: Some(provider_models),
+                })
             }
             ActionRequest::ProviderRemoveKey => {
                 let loaded = crate::load_config(cli).map_err(err)?;
@@ -571,6 +612,7 @@ impl CliBackend {
                     refresh: None,
                     session_id: None,
                     provider: Some(crate::provider_setup_data(&status, &loaded)),
+                    provider_models: None,
                 })
             }
             ActionRequest::ReportExport {
@@ -583,6 +625,7 @@ impl CliBackend {
                 refresh: Some(Screen::Report),
                 session_id: None,
                 provider: None,
+                provider_models: None,
             }),
         }
     }

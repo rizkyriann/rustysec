@@ -233,16 +233,93 @@ impl std::fmt::Debug for ProviderSettings {
     }
 }
 
-/// Dashboard Provider Setup connection test: `GET {base_url}/models`
+/// Model ids listed by a provider, capped for the setup picker.
+/// `total` is the deduplicated count before capping so truncation
+/// is disclosed, never silent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelList {
+    pub models: Vec<String>,
+    pub total: usize,
+    pub truncated: bool,
+}
+
+/// Picker cap: far above any sane catalog, bounded for the TUI.
+pub const MODEL_LIST_CAP: usize = 500;
+
+fn clean_model_id(raw: &str) -> Option<String> {
+    let id = raw.trim();
+    if id.is_empty()
+        || id.chars().count() > 256
+        || id.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    Some(id.to_string())
+}
+
+fn collect_model_ids(items: &[Value], out: &mut Vec<String>) {
+    for item in items {
+        let candidate = match item {
+            Value::String(s) => Some(s.as_str()),
+            Value::Object(map) => ["id", "name", "model"]
+                .iter()
+                .find_map(|key| map.get(*key).and_then(|v| v.as_str())),
+            _ => None,
+        };
+        if let Some(id) = candidate.and_then(clean_model_id) {
+            out.push(id);
+        }
+    }
+}
+
+/// Parse a `/models` body. Primary shape is OpenAI-compatible
+/// `{data:[{id}]}`; plain arrays and `{models:[...]}` variants
+/// (string or object items) are tolerated. Unrecognized shapes
+/// yield an empty list so setup falls back to manual entry.
+pub fn parse_model_list(value: &Value) -> ModelList {
+    let mut ids = Vec::new();
+    match value {
+        Value::Array(items) => collect_model_ids(items, &mut ids),
+        Value::Object(map) => {
+            for key in ["data", "models"] {
+                match map.get(key) {
+                    Some(Value::Array(items)) => collect_model_ids(items, &mut ids),
+                    Some(Value::Object(inner)) => {
+                        // {data:{id:{...}}} map-style catalogs.
+                        for id in inner.keys() {
+                            if let Some(id) = clean_model_id(id) {
+                                ids.push(id);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    ids.sort();
+    ids.dedup();
+    let total = ids.len();
+    let truncated = total > MODEL_LIST_CAP;
+    ids.truncate(MODEL_LIST_CAP);
+    ModelList {
+        models: ids,
+        total,
+        truncated,
+    }
+}
+
+/// Dashboard Provider Setup model fetch: `GET {base_url}/models`
 /// with the entered/saved key. Redirects are never followed
 /// (egress stays pinned to the configured base_url, same as chat),
 /// the whole probe is bounded by `timeout`, and every error string
-/// is redacted against the exact key. Returns the model count.
-pub async fn test_connection(
+/// is redacted against the exact key.
+pub async fn fetch_models(
     base_url: &str,
     api_key: &str,
     timeout: Duration,
-) -> Result<usize, String> {
+) -> Result<ModelList, String> {
     rustysec_core::config::validate_provider_base_url(base_url)?;
     let client = reqwest::Client::builder()
         .connect_timeout(timeout)
@@ -284,19 +361,25 @@ pub async fn test_connection(
         let value: Value = serde_json::from_str(&body).map_err(|_| {
             format!("malformed provider response: /models did not return JSON: {excerpt}")
         })?;
-        Ok(value
-            .get("data")
-            .and_then(|d| d.as_array())
-            .map(|items| items.len())
-            .unwrap_or(0))
+        Ok(parse_model_list(&value))
     };
     match tokio::time::timeout(timeout, probe).await {
         Ok(result) => result,
         Err(_) => Err(format!(
-            "provider timeout (connection test exceeded {}s)",
+            "provider timeout (model fetch exceeded {}s)",
             timeout.as_secs().max(1)
         )),
     }
+}
+
+/// Connection test for `provider status --test`: same probe as
+/// [`fetch_models`], returning the deduplicated model count.
+pub async fn test_connection(
+    base_url: &str,
+    api_key: &str,
+    timeout: Duration,
+) -> Result<usize, String> {
+    Ok(fetch_models(base_url, api_key, timeout).await?.total)
 }
 
 pub struct OpenAiCompatibleProvider {
