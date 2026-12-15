@@ -451,8 +451,16 @@ There is no downloadable release package yet; build from source:
 git clone <this-repository>
 cd rustysec
 cargo install --path crates/rustysec-cli --locked --force
+mkdir -p ~/.config/rustysec
+cp -r instructions ~/.config/rustysec/
 rustysec --help
 ```
+
+The `cp` step installs the runtime instruction files
+(`~/.config/rustysec/instructions/`); without it, chat and the TUI
+Agent tab fail with `instructions directory not found`. Run it as the
+same user who will run `rustysec`, and repeat it after `git pull` if
+the instruction files changed.
 
 `cargo install` places the binary in `~/.cargo/bin`. If `rustysec`
 is not found afterwards, that directory is not on your `PATH` yet:
