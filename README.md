@@ -427,8 +427,10 @@ has a 300 ms arming delay, and Enter/Space/paste/mouse can never approve.
 
 - **Linux** (headless and low-resource hardware are fine; no GPU, no local
   LLM, no daemon, no database server — storage is embedded SQLite).
-- **Rust stable ≥ 1.85** to build from source (≥ 1.88 for the TUI;
-  `--no-default-features` builds without it).
+- **Rust stable ≥ 1.89** to build from source (the locked
+  `rusqlite` 0.43 dependency sets this floor; older toolchains fail
+  during dependency resolution). `--no-default-features` builds
+  without the TUI but does not lower the Rust version requirement.
 - An **OpenAI-compatible provider API key**, entered in the TUI
   Dashboard Provider Setup (separate 0600 credential file) or supplied
   via environment variable.
@@ -448,9 +450,21 @@ There is no downloadable release package yet; build from source:
 ```sh
 git clone <this-repository>
 cd rustysec
-cargo build --release
-./target/release/rustysec --help
+cargo install --path crates/rustysec-cli --locked --force
+rustysec --help
 ```
+
+`cargo install` places the binary in `~/.cargo/bin`. If `rustysec`
+is not found afterwards, that directory is not on your `PATH` yet:
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+```
+
+Add that line to `~/.bashrc` (or your shell's startup file) to make
+it permanent, then open a new terminal. To update later, `git pull`
+and repeat the `cargo install` command; `--force` replaces the old
+binary.
 
 Without the TUI:
 

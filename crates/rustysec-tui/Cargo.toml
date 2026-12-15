@@ -2,9 +2,9 @@
 name = "rustysec-tui"
 version.workspace = true
 edition.workspace = true
-# ratatui 0.30.2 declares MSRV 1.88 (docs.rs, verified 2026-12-10);
-# the rest of the workspace stays at 1.85.
-rust-version = "1.88"
+# Workspace MSRV is 1.89 (rusqlite 0.43 floor, verified 2026-12-15);
+# ratatui 0.30.2 itself declares 1.88.
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 description = "RustySec terminal UI (Phase 9): presentation/input state over the same core APIs as the CLI"
