@@ -8,13 +8,6 @@ scope enforcement, budgeting, caching, reporting — and the LLM is invoked
 only for judgment, with compact structured context. No raw shell, no raw
 scanner output in the prompt, no unbounded agent loop.
 
-> **Status:** Phases 1–6, 8, and 9 are implemented and verified
-> (mock/offline gates plus live provider runs). Phase 7 (skill authoring)
-> is skipped by design: RustySec ships **no skill catalog** — bring your
-> own skills, the engine loads them. See the
-> [product requirements](docs/PRD.md) for the full specification and the
-> [decision records](docs/decisions/) for how each phase was built.
-
 ## Why RustySec?
 
 Most AI security agents burn tokens three ways: they load every instruction
