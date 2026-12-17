@@ -86,6 +86,35 @@ pub struct GuidedToolCall {
 /// `None` (benchmark/mock/default) leaves envelopes untouched.
 pub type FindingSink = std::sync::Arc<std::sync::Mutex<dyn FnMut(&mut CompactToolResult) + Send>>;
 
+pub const ENGAGE_TOOLS: &[&str] = &[
+    "http_request",
+    "http_probe_set",
+    "auth_login",
+    "httpx_probe",
+    "katana_crawl",
+    "ffuf_discover",
+    "nuclei_scan",
+    "whatweb_fingerprint",
+    "js_analyze",
+    "param_discover",
+    "reflection_triage",
+    "evidence_slice",
+    "idor_check",
+    "upload_probe",
+    "lfi_probe",
+    "sqli_probe",
+    "ssti_probe",
+    "jwt_probe",
+    "xss_probe",
+    "deser_probe",
+    "crypto_probe",
+    "smuggling_probe",
+    "ssrf_check",
+    "cmdi_probe",
+    "browser_visit",
+    "hypothesis_record",
+];
+
 pub struct AgentConfig {
     pub mode: Mode,
     pub autonomy: Autonomy,
@@ -128,6 +157,9 @@ pub struct AgentConfig {
     pub memory_context: Option<String>,
     /// Phase 6 findings upsert/ID-rewrite seam; see [`FindingSink`].
     pub finding_sink: Option<FindingSink>,
+    /// AX engage planner loop: slim tools/context, ledger summary.
+    pub engage: bool,
+    pub ledger_summary: Option<String>,
 }
 
 /// Per-task skill routing inputs (index snapshot + operator options).
@@ -933,6 +965,11 @@ impl<'a> Agent<'a> {
         } else {
             allowlist
         };
+        let allowlist = if self.config.engage {
+            Some(crate::ENGAGE_TOOLS.iter().map(|s| s.to_string()).collect())
+        } else {
+            allowlist
+        };
         let advertised = if guided {
             // Decision 0007: synthesis advertises no tools at all.
             Vec::new()
@@ -1000,6 +1037,10 @@ impl<'a> Agent<'a> {
                 "classify task".into(),
                 "gather evidence with typed tools".into(),
                 "answer with evidence IDs".into(),
+                self.config
+                    .ledger_summary
+                    .clone()
+                    .unwrap_or_else(|| "ledger: empty".into()),
             ],
             ..Default::default()
         };
@@ -2020,6 +2061,7 @@ mod tests {
                 rate_limit_global_per_minute: 0,
                 session_id: "sess_TEST".into(),
                 preapproved_classes: vec![],
+                lab_preapproved: false,
             },
             Box::new(MemoryAuditSink::default()),
             Box::new(MemoryAuditSink::default()),
@@ -2053,6 +2095,8 @@ mod tests {
             resume_context: None,
             memory_context: None,
             finding_sink: None,
+            engage: false,
+            ledger_summary: None,
         };
         (gate, config)
     }

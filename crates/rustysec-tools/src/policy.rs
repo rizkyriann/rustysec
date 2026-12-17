@@ -178,6 +178,8 @@ pub struct GateConfig {
     pub session_id: String,
     /// `--approve-class` pre-approvals for this run.
     pub preapproved_classes: Vec<RiskClass>,
+    /// AX-13 lab pre-approval: Lab mode + loopback target + scope only.
+    pub lab_preapproved: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -544,6 +546,22 @@ impl PolicyGate {
         }
         if self.session_approved(risk, target) {
             return Ok(Some("approved-session"));
+        }
+        // AX-13: lab pre-approval, code-enforced loopback+scope+Lab.
+        if self.config.lab_preapproved
+            && self.config.mode == Mode::Lab
+            && self.config.scope.is_some()
+            && rustysec_core::engage::lab_preapproval_allowed(
+                target
+                    .split("://")
+                    .nth(1)
+                    .unwrap_or(target)
+                    .split(['/', ':'])
+                    .next()
+                    .unwrap_or(""),
+            )
+        {
+            return Ok(Some("approved-lab-preapproved"));
         }
         let auto = match self.config.autonomy {
             Autonomy::Manual => false,
@@ -1674,6 +1692,7 @@ mod tests {
                 rate_limit_global_per_minute: 0,
                 session_id: "sess_TEST".into(),
                 preapproved_classes: vec![],
+                lab_preapproved: false,
             },
             Box::new(MemoryAuditSink::default()),
             Box::new(MemoryAuditSink::default()),
@@ -2056,6 +2075,7 @@ mod tests {
                 rate_limit_global_per_minute: 0,
                 session_id: "sess_TEST".into(),
                 preapproved_classes: vec![],
+                lab_preapproved: false,
             },
             Box::new(sink),
             Box::new(MemoryAuditSink::default()),

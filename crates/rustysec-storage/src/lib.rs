@@ -26,6 +26,7 @@
 
 pub mod capture;
 pub mod discipline;
+pub mod engage_ledger;
 pub mod graph;
 pub mod phase6;
 pub mod triage;
@@ -43,7 +44,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 11;
+pub const CURRENT_SCHEMA_VERSION: i64 = 12;
 
 /// `prev_hash` of the first hash-chained audit event (Phase 6 plan
 /// §7.1/§8.3): pre-0004 events are unchained and reported honestly as
@@ -1868,6 +1869,35 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), StorageError> {
                 },
             )?;
         }
+        tx.commit()?;
+    }
+    if from < 12 {
+        // AX-8 hypothesis ledger + request dedupe + proof binding.
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS hypotheses(
+                 id TEXT PRIMARY KEY, engagement TEXT NOT NULL,
+                 vuln_class TEXT NOT NULL, target TEXT NOT NULL,
+                 statement TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open',
+                 evidence_for_json TEXT NOT NULL DEFAULT '[]',
+                 evidence_against_json TEXT NOT NULL DEFAULT '[]',
+                 probes INTEGER NOT NULL DEFAULT 0,
+                 tokens INTEGER NOT NULL DEFAULT 0,
+                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS idx_hypotheses_engagement
+                 ON hypotheses(engagement, status);
+             CREATE TABLE IF NOT EXISTS engage_requests(
+                 hash TEXT PRIMARY KEY, engagement TEXT NOT NULL,
+                 created_at TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS engage_proofs(
+                 id TEXT PRIMARY KEY, engagement TEXT NOT NULL,
+                 hypothesis_id TEXT, evidence_id TEXT NOT NULL,
+                 proof_redacted TEXT NOT NULL, created_at TEXT NOT NULL);",
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (12, ?1)",
+            params![rustysec_core::now_rfc3339()],
+        )?;
         tx.commit()?;
     }
     Ok(())

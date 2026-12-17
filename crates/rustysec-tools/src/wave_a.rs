@@ -1786,6 +1786,7 @@ mod tests {
                 rate_limit_global_per_minute: 6000,
                 session_id: "sess_test".into(),
                 preapproved_classes: vec![],
+                lab_preapproved: false,
             },
             Box::new(MemoryAuditSink::default()),
             Box::new(MemoryAuditSink::default()),

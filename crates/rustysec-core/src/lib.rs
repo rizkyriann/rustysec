@@ -4,6 +4,7 @@
 pub mod config;
 pub mod coverage;
 pub mod discipline;
+pub mod engage;
 pub mod methodology;
 pub mod redact;
 pub mod triage;

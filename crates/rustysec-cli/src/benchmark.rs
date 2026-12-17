@@ -527,6 +527,7 @@ fn make_gate(repo: &Path, config: BenchConfig) -> Result<PolicyGate, String> {
             rate_limit_global_per_minute: 0,
             session_id: "sess_BENCH".into(),
             preapproved_classes: vec![],
+            lab_preapproved: false,
         },
         Box::new(MemoryAuditSink::default()),
         Box::new(MemoryAuditSink::default()),

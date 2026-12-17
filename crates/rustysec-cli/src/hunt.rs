@@ -2418,6 +2418,7 @@ pub fn execute_intent(ctx: &WorkerContext, worker: &str, intent: &IntentRow) {
             rate_limit_global_per_minute: ctx.rate_per_second * 60,
             session_id: ctx.session_id.clone(),
             preapproved_classes: ctx.preapproved.clone(),
+            lab_preapproved: false,
         },
         Box::new(StoreAuditSink {
             store: ctx.store.clone(),

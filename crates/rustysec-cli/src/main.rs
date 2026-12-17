@@ -91,6 +91,8 @@ pub(crate) struct ChatOptions {
     /// Phase 11 Wave A engagement id/name (`--engagement`): binds
     /// graph writes + finding links; scope hash must match.
     pub(crate) engagement: Option<String>,
+    pub(crate) engage: bool,
+    pub(crate) lab_preapprove: bool,
 }
 
 #[derive(Parser, Debug)]
@@ -259,6 +261,9 @@ enum Command {
     },
     /// Autonomous lab engagement loop (AX-3; requires --scope, lab mode)
     Engage {
+        /// AX-13 lab pre-approval (loopback scope only, audited)
+        #[arg(long = "lab-preapprove")]
+        lab_preapprove: bool,
         /// Prompt, e.g. "Target: http://127.0.0.1:8080 find the flag"
         prompt: Vec<String>,
     },
@@ -864,6 +869,8 @@ fn run(cli: &Cli) -> CliResult<u8> {
                 auth_profile: auth.clone(),
                 auth_b_profile: auth_b.clone(),
                 engagement: engagement.clone(),
+                engage: false,
+                lab_preapprove: false,
             },
         ),
         Some(Command::Tools { action }) => tools_command(cli, action),
@@ -893,7 +900,10 @@ fn run(cli: &Cli) -> CliResult<u8> {
         Some(Command::Config { action }) => config_command(cli, action),
         Some(Command::Provider { action }) => provider_command(cli, action),
         Some(Command::Usage { session, since }) => usage_command(cli, session, since),
-        Some(Command::Engage { prompt }) => chat_command(
+        Some(Command::Engage {
+            prompt,
+            lab_preapprove,
+        }) => chat_command(
             cli,
             prompt,
             &ChatOptions {
@@ -917,6 +927,8 @@ fn run(cli: &Cli) -> CliResult<u8> {
                 auth_profile: None,
                 auth_b_profile: None,
                 engagement: None,
+                engage: true,
+                lab_preapprove: *lab_preapprove,
             },
         ),
         Some(Command::Chat {
@@ -962,6 +974,8 @@ fn run(cli: &Cli) -> CliResult<u8> {
                 auth_profile: auth.clone(),
                 auth_b_profile: auth_b.clone(),
                 engagement: engagement.clone(),
+                engage: false,
+                lab_preapprove: false,
             },
         ),
         Some(Command::Audit {
@@ -1038,6 +1052,8 @@ fn run(cli: &Cli) -> CliResult<u8> {
                     auth_profile: None,
                     auth_b_profile: None,
                     engagement: engagement.clone(),
+                    engage: false,
+                    lab_preapprove: false,
                 },
             )
         }
@@ -4808,6 +4824,7 @@ pub(crate) fn prepare_chat(
                 rate_limit_global_per_minute: cfg.tools.rate_limit_global_per_minute,
                 session_id: session_id.clone(),
                 preapproved_classes: preapproved,
+                lab_preapproved: options.lab_preapprove,
             },
             Box::new(StoreAuditSink {
                 store: store.clone(),
@@ -5303,6 +5320,8 @@ fn run_agent_task(
                 )
             }),
         )),
+        engage: ctx.options.engage,
+        ledger_summary: None,
     };
     let session_tokens = ctx
         .store

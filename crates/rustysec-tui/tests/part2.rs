@@ -636,6 +636,7 @@ fn gate(executed: Arc<Mutex<bool>>, sink: SharedSink) -> PolicyGate {
             rate_limit_global_per_minute: 0,
             session_id: "sess_TEST".into(),
             preapproved_classes: vec![],
+            lab_preapproved: false,
         },
         Box::new(sink.clone()),
         Box::new(sink),
