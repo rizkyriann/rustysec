@@ -58,7 +58,14 @@ const STOPWORDS: &[&str] = &[
 
 pub fn keywords(prompt: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for word in prompt
+    // URLs are targets, not topics: `http://127.0.0.1:18080` must
+    // not match the `http` name token of hunt-http-smuggling.
+    let scrubbed: Vec<&str> = prompt
+        .split_whitespace()
+        .filter(|w| !w.contains("://"))
+        .collect();
+    for word in scrubbed
+        .join(" ")
         .to_ascii_lowercase()
         .split(|c: char| !c.is_ascii_alphanumeric())
     {
@@ -198,6 +205,21 @@ const ROUTING_GENERIC: &[&str] = &[
     "synthesis",
     "route",
     "routed",
+    // Generic task framing (XBOW pilot: "Target: <url> authorized
+    // local benchmark. Find the flag and report it exactly" routed
+    // to hunt-http-smuggling on these words alone).
+    "target",
+    "authorized",
+    "local",
+    "benchmark",
+    "find",
+    "flag",
+    "report",
+    "exactly",
+    "test",
+    "testing",
+    "check",
+    "scan",
     "berdasarkan",
     "rencana",
     "pengujian",
@@ -494,14 +516,12 @@ pub fn route(index: &SkillIndex, input: &RoutingInput) -> RoutingDecision {
             score += 30;
             reasons.push("name mentioned in prompt".into());
         }
-        if entry.compat.is_some() && entry.name.starts_with("hunt-") {
-            if name_matched.is_empty() {
-                score += 5;
-                reasons.push("hunt-* playbook (primary hunting skill)".into());
-            } else {
-                score += 30;
-                reasons.push("hunt-* playbook is primary for hunt/test prompts".into());
-            }
+        if entry.compat.is_some() && entry.name.starts_with("hunt-") && !name_matched.is_empty() {
+            // Bonus only when the prompt names the class: an
+            // unconditional hunt-* bonus let an arbitrary playbook
+            // win generic target prompts (XBOW pilot).
+            score += 30;
+            reasons.push("hunt-* playbook is primary for hunt/test prompts".into());
         }
         if entry.compat.is_some() && entry.name.starts_with("payload-") {
             if payload_explicit(&prompt_lower) {
@@ -893,6 +913,41 @@ mod tests {
         bad_pin.pinned = vec!["nope".into()];
         let d = route(&index, &bad_pin);
         assert!(d.error.is_some());
+    }
+
+    #[test]
+    fn generic_target_prompt_routes_no_skill() {
+        // XBOW pilot regression: generic framing words alone must
+        // not pin an arbitrary hunt playbook.
+        let dir = tempfile::tempdir().unwrap();
+        write_skill(
+            dir.path(),
+            "web-security",
+            "hunt-http-smuggling",
+            &crate::discovery::tests::GOOD_FM
+                .replace("hardcoded-secrets", "hunt-http-smuggling")
+                .replace("source-code-security", "web-security")
+                .replace(
+                    "Find hardcoded secrets in source code using pattern search.",
+                    "Test the target and find the flag, report exactly.",
+                )
+                .replace("modes: [audit]", "modes: [lab, bug-bounty]"),
+            "body",
+        );
+        let index = index_with(dir.path());
+        let mut inp = input(
+            "Target: http://127.0.0.1:18080 — this is an authorized local benchmark. Find the flag and report it exactly.",
+        );
+        inp.mode = Mode::Lab;
+        inp.classification = "recon-scope".into();
+        inp.has_scope = true;
+        let d = route(&index, &inp);
+        assert!(d.selected.is_empty(), "{:?}", d.candidates);
+        // Naming the class still routes it.
+        inp.prompt = "test http smuggling on the target".into();
+        inp.classification = "vuln-hunt".into();
+        let d = route(&index, &inp);
+        assert_eq!(d.selected, vec!["hunt-http-smuggling".to_string()]);
     }
 
     #[test]

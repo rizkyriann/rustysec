@@ -70,11 +70,22 @@ pub struct ToolCallProposal {
     pub arguments: String,
 }
 
+/// How strongly the model must use advertised tools. `Required`
+/// is for action steps where a text-only reply cannot progress the
+/// task (XBOW pilot: models narrated approval instead of calling).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ToolChoice {
+    #[default]
+    Auto,
+    Required,
+}
+
 #[derive(Debug, Clone)]
 pub struct CompletionRequest {
     pub model: String,
     pub messages: Vec<Message>,
     pub tools: Vec<ToolSchema>,
+    pub tool_choice: ToolChoice,
     pub temperature: Option<f32>,
     pub max_output_tokens: Option<u32>,
 }
@@ -84,6 +95,7 @@ impl CompletionRequest {
             model: model.into(),
             messages,
             tools: Vec::new(),
+            tool_choice: ToolChoice::Auto,
             temperature: None,
             max_output_tokens: None,
         }
@@ -830,7 +842,10 @@ pub fn build_request_body(
                 })
                 .collect(),
         );
-        body["tool_choice"] = json!("auto");
+        body["tool_choice"] = json!(match request.tool_choice {
+            ToolChoice::Auto => "auto",
+            ToolChoice::Required => "required",
+        });
         body["parallel_tool_calls"] = json!(false);
     }
     body
@@ -1125,6 +1140,9 @@ mod tests {
         }];
         let body = build_request_body(&req, true, true);
         assert_eq!(body["tool_choice"], "auto");
+        req.tool_choice = ToolChoice::Required;
+        let body = build_request_body(&req, true, true);
+        assert_eq!(body["tool_choice"], "required");
         assert_eq!(body["parallel_tool_calls"], false);
         assert_eq!(
             body["messages"][2]["tool_calls"][0]["function"]["name"],

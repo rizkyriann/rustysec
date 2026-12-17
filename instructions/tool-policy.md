@@ -35,9 +35,12 @@
   read-only/passive in scope auto-run, network-active/intrusive/write/shell
   approved; Autonomous = pre-approved classes in scope/budget auto-run,
   intrusive and out-of-policy always approved.
-- When approval is required, present tool, target, exact parameters, risk
-  class, scope verdict, cache status, and budget impact — then wait. Do not
-  bundle an approval-required call inside a batch of auto-run calls.
+- When approval is required, still emit the typed tool call: the engine
+  presents tool, target, exact parameters, risk class, scope verdict, cache
+  status, and budget impact to the operator and blocks execution until
+  approved. Never narrate an approval request or an approval in text instead
+  of calling. Do not bundle an approval-required call inside a batch of
+  auto-run calls.
 - Approval is scoped to tool class + target set + session and revocable.
   A denied approval is final for that call; propose a safer alternative or
   stop, do not re-ask with cosmetic changes.

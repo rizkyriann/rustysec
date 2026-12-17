@@ -140,11 +140,22 @@ impl Default for ExternalSettings {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Availability {
     BuiltIn,
-    Available { version: String, path: PathBuf },
+    Available {
+        version: String,
+        path: PathBuf,
+    },
     Missing,
-    TooOld { found: String, minimum: String },
+    TooOld {
+        found: String,
+        minimum: String,
+    },
     Disabled,
     ProbeFailed(String),
+    /// Binary present but a required operator configuration (e.g.
+    /// ffuf wordlist) is missing: not advertised, so the model
+    /// picks a tool that can actually run instead of burning steps
+    /// on a guaranteed block (XBOW pilot).
+    NotConfigured(String),
 }
 impl Availability {
     pub fn is_available(&self) -> bool {
@@ -162,6 +173,7 @@ impl Availability {
             }
             Availability::Disabled => "disabled by config".into(),
             Availability::ProbeFailed(e) => format!("probe failed: {e}"),
+            Availability::NotConfigured(e) => format!("not configured: {e}"),
         }
     }
 }

@@ -930,6 +930,7 @@ fn run_narrative(
                 Message::user(user),
             ],
             tools: Vec::new(),
+            tool_choice: Default::default(),
             temperature: Some(0.2),
             max_output_tokens: Some(1024),
         };

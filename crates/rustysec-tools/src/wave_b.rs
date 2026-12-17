@@ -45,6 +45,24 @@ const FFUF_MAXTIME_CAP_SECONDS: u64 = 600;
 const FFUF_MATCH_STATUS: &str = "200,204,301,302,307,401,403,405,500";
 const FFUF_MODES: &[&str] = &["discover", "param", "body", "header", "vhost"];
 
+/// Well-known operator-installed wordlist locations (Kali/Debian
+/// dirb + SecLists). Discovery only: the file must already exist
+/// locally; RustySec never downloads wordlists (DX-7). Explicit
+/// `tools.ffuf_wordlist` config always wins over discovery.
+pub const DEFAULT_WORDLIST_PATHS: &[&str] = &[
+    "/usr/share/wordlists/dirb/common.txt",
+    "/usr/share/seclists/Discovery/Web-Content/common.txt",
+    "/usr/share/wordlists/seclists/Discovery/Web-Content/common.txt",
+    "/usr/share/dirb/wordlists/common.txt",
+];
+
+pub fn discover_default_wordlist() -> Option<PathBuf> {
+    DEFAULT_WORDLIST_PATHS
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+}
+
 /// Bounded pre-flight over the operator wordlist (DX-7): entry
 /// count, byte size, and content hash, computed before approval so
 /// the volume estimate is part of what the operator approves.
@@ -504,7 +522,7 @@ impl Tool for FfufDiscover {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "ffuf_discover",
-            description: "Content discovery with ffuf over an operator wordlist (GET default; param/body/header/vhost fuzzing intrusive).",
+            description: "ffuf content discovery over operator wordlist. Example target http://host/FUZZ mode discover: exactly one FUZZ in URL path (param: ?name=FUZZ). Other modes intrusive.",
             parameters: json!({"type":"object","properties":{
                 "target":{"type":"string"},
                 "mode":{"type":"string","enum":["discover","param","body","header","vhost"],"default":"discover"},
@@ -523,10 +541,20 @@ impl Tool for FfufDiscover {
         }
     }
     fn availability(&self) -> Availability {
+        // No operator wordlist = guaranteed block; do not advertise
+        // (XBOW pilot burned steps on ffuf that could never run).
+        if self.0.settings.ffuf_wordlist.is_none() {
+            return Availability::NotConfigured(
+                "ffuf wordlist not configured: set tools.ffuf_wordlist to a local wordlist file"
+                    .into(),
+            );
+        }
         self.0.availability.clone()
     }
     fn external_descriptor(&self) -> Option<ExternalDescriptor> {
-        Some(descriptor(&self.0))
+        let mut d = descriptor(&self.0);
+        d.availability = self.availability();
+        Some(d)
     }
     fn prepare(&self, args: &Value) -> Result<PreparedCall, ToolError> {
         let a: FfufArgs = serde_json::from_value(args.clone())
@@ -2657,6 +2685,20 @@ mod tests {
     }
 
     #[test]
+    fn ffuf_not_advertised_without_wordlist() {
+        // XBOW pilot: ffuf advertised without a wordlist burned
+        // steps on a guaranteed block.
+        let settings = ExternalSettings::default();
+        let tool = FfufDiscover(Adapter::new("ffuf_discover", &settings));
+        assert!(matches!(
+            tool.availability(),
+            Availability::NotConfigured(_)
+        ));
+        assert!(!tool.availability().is_available());
+        assert!(tool.spec().description.contains("http://host/FUZZ"));
+    }
+
+    #[test]
     fn ffuf_parser_golden_post_filter_and_secrecy() {
         let out = parse_ffuf(&fixture("ffuf", "results.jsonl"), &scope()).unwrap();
         // admin (deduped), .git/config, old, login = 4; evil out.
@@ -3231,9 +3273,17 @@ mod tests {
             ("trivy_scan", r#"{"profile":"config","scanners":["vuln"]}"#),
         ] {
             let out = gate.process(tool, args, &mut approve, 0);
+            // ffuf without a wordlist is not-configured (not
+            // advertised) and blocks as tool-missing before arg
+            // validation; the rest are validation errors.
+            let expected = if tool == "ffuf_discover" {
+                ErrorCode::ToolMissing
+            } else {
+                ErrorCode::Validation
+            };
             assert_eq!(
                 out.envelope.error_code,
-                Some(ErrorCode::Validation),
+                Some(expected),
                 "{tool} {args}: {}",
                 out.envelope.summary
             );

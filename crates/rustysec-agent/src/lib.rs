@@ -22,7 +22,7 @@ pub use rustysec_context::{ContextAssembler, TranscriptEntry};
 use rustysec_core::{Autonomy, Mode, Tier};
 use rustysec_providers::{
     CompletionOutcome, CompletionRequest, LlmProvider, Message, ProviderError, ToolCallProposal,
-    ToolSchema,
+    ToolChoice, ToolSchema,
 };
 use rustysec_token::{
     BudgetEvent, BudgetExceeded, BudgetLimits, BudgetPhase, BudgetSummary, BudgetTracker, Role,
@@ -317,6 +317,54 @@ fn emit(on_event: &EventHandler, event: &AgentEvent) {
 
 fn estimate_tokens(text: &str) -> u64 {
     estimate_text_tokens(text)
+}
+
+/// XBOW pilot regression: some models narrate an approval request (or
+/// invent an approval) in plain text instead of emitting the tool
+/// call, so the engine approval gate never fires and the task ends
+/// with zero tool executions. Detect that shape deterministically;
+/// the loop answers with a corrective nudge + `tool_choice=required`
+/// instead of accepting the narration as a final answer. Narrated
+/// approval is never treated as approval (SEC-5).
+fn narrates_approval(content: &str) -> bool {
+    let lower = content.to_ascii_lowercase();
+    [
+        "awaiting approval",
+        "approval needed",
+        "approval required",
+        "please approve",
+        "please confirm approval",
+        "requesting approval",
+        "need your approval",
+        "needs approval",
+        "approved. proceed",
+        "approval granted",
+        "proceed with the described",
+        "proceed with the proposed",
+        "menunggu approval",
+        "perlu approval",
+        "minta approval",
+        "silakan approve",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+}
+
+/// A prompt that names a concrete target to act on (URL/host/path)
+/// in a work mode: a text-only first reply cannot progress it, so
+/// the first step requires a tool call. Pure explanation prompts
+/// (learn classification / no target) stay `auto`.
+fn action_shaped(prompt: &str, classification: &Classification) -> bool {
+    if !classification.needs_tools || classification.category == "learn" {
+        return false;
+    }
+    let lower = prompt.to_ascii_lowercase();
+    lower.contains("http://")
+        || lower.contains("https://")
+        || prompt.split_whitespace().any(|w| {
+            let w = w.trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';'));
+            w.starts_with("./") || w.starts_with("../") || w.starts_with('/')
+        })
 }
 
 fn estimate_request_tokens(messages: &[Message], tools: &[ToolSchema]) -> u64 {
@@ -623,6 +671,7 @@ impl<'a> Agent<'a> {
                     Message::user(prompt),
                 ],
                 tools: Vec::new(),
+                tool_choice: Default::default(),
                 temperature: Some(0.0),
                 max_output_tokens: Some(200),
             };
@@ -723,6 +772,7 @@ impl<'a> Agent<'a> {
                         prompt,
                     ))],
                     tools: Vec::new(),
+                    tool_choice: Default::default(),
                     temperature: Some(0.0),
                     max_output_tokens: Some(200),
                 };
@@ -949,6 +999,10 @@ impl<'a> Agent<'a> {
         let mut termination = TerminationReason::Completed;
         let mut cache_hits = 0u64;
         let mut final_only = guided;
+        // Approval-narration corrective retries (bounded, TOK-LOOP).
+        let mut narration_nudges = 0u64;
+        let mut pending_nudge: Option<String> = None;
+        let action_task = !guided && action_shaped(prompt, &classification);
         // Deterministic hard-stop detail (budget/context), if any.
         let mut stop_detail: Option<String> = None;
         let mut guided_envelopes: Vec<CompactToolResult> = Vec::new();
@@ -1260,6 +1314,16 @@ impl<'a> Agent<'a> {
                     "Budget reserve reached: do not call tools. Give the final answer now from the evidence already gathered, citing evidence IDs and stating any uncertainty.",
                 ));
             }
+            if let Some(nudge) = pending_nudge.take() {
+                messages.push(rustysec_providers::Message::user(nudge));
+            }
+            // First action step and post-narration retries require a
+            // tool call; later steps stay auto so the model can
+            // answer from evidence.
+            let require_tool = !final_only
+                && !tool_schemas.is_empty()
+                && (narration_nudges > 0 && tool_calls == 0
+                    || action_task && steps == 1 && tool_calls == 0);
             let request = CompletionRequest {
                 model: self.config.model.clone(),
                 messages,
@@ -1267,6 +1331,11 @@ impl<'a> Agent<'a> {
                     Vec::new()
                 } else {
                     tool_schemas.clone()
+                },
+                tool_choice: if require_tool {
+                    ToolChoice::Required
+                } else {
+                    ToolChoice::Auto
                 },
                 temperature: None,
                 max_output_tokens: Some(if final_only { 1024 } else { 1536 }),
@@ -1395,6 +1464,29 @@ impl<'a> Agent<'a> {
                     "final-answer reserve reached and model still proposed tools; deterministic summary follows".into(),
                 );
                 break 'outer;
+            }
+            if outcome.tool_calls.is_empty()
+                && !final_only
+                && !tool_schemas.is_empty()
+                && narration_nudges < 2
+                && narrates_approval(&outcome.content)
+            {
+                // Approval narration is not a final answer and never
+                // an approval: correct once/twice with a required
+                // tool call. The engine gate presents real approvals
+                // when the call is emitted.
+                narration_nudges += 1;
+                memory.ledger.push(
+                    "model narrated approval without a tool call; corrective nudge sent".into(),
+                );
+                transcript.push(TranscriptEntry::Assistant {
+                    text: outcome.content.clone(),
+                    tool_calls: Vec::new(),
+                });
+                pending_nudge = Some(
+                    "You described an approval instead of emitting a tool call. Approvals are handled by the RustySec engine: emit the typed tool call now and the operator will be asked through the approval gate if one is required. Never ask for, wait for, or invent approval in text.".into(),
+                );
+                continue 'outer;
             }
             if outcome.tool_calls.is_empty() {
                 // The answer already produced is preserved, but a
@@ -2584,6 +2676,67 @@ mod tests {
             .await;
         assert_eq!(out.termination, TerminationReason::Completed);
         assert_eq!(out.blocked_calls, 0);
+    }
+
+    #[tokio::test]
+    async fn approval_narration_gets_nudge_not_final_answer() {
+        // XBOW pilot regression: model narrates approval, engine
+        // must nudge toward a real tool call instead of ending.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+        let (mut gate, config) = setup(dir.path(), 24);
+        let provider = MockProvider {
+            script: Mutex::new(Script::Queue(VecDeque::from(vec![
+                outcome(
+                    "Approval needed to list files. Please approve the fs_list call.",
+                    vec![],
+                ),
+                outcome("", vec![call("call_1", "fs_list", "{}")]),
+                outcome("Listed a.txt.", vec![]),
+            ]))),
+            classify_reply: None,
+            captured: Default::default(),
+        };
+        let mut agent = Agent::new(config, &mut gate);
+        let mut recorder = TestRecorder::default();
+        let mut deny = DenyAll;
+        let out = agent
+            .run_task(
+                &provider,
+                "audit this directory",
+                &[],
+                &mut deny,
+                &mut recorder,
+                &events(),
+                0,
+            )
+            .await;
+        assert_eq!(out.termination, TerminationReason::Completed);
+        assert_eq!(out.tool_calls, 1, "nudge must lead to a tool call");
+        assert!(out.final_text.contains("Listed a.txt"));
+        let captured = provider.captured.lock().unwrap();
+        assert!(
+            captured[1]
+                .0
+                .contains("Approvals are handled by the RustySec engine"),
+            "second request carries the corrective nudge"
+        );
+    }
+
+    #[test]
+    fn narration_and_action_detection() {
+        assert!(narrates_approval("Awaiting approval to run ffuf"));
+        assert!(narrates_approval(
+            "Approved. Proceed with the described call"
+        ));
+        assert!(!narrates_approval("The scope was approved by the program."));
+        let c = classify_rules("Target: http://127.0.0.1:18080 find the flag", Mode::Lab);
+        assert!(action_shaped(
+            "Target: http://127.0.0.1:18080 find the flag",
+            &c
+        ));
+        let c = classify_rules("explain SSRF", Mode::Learn);
+        assert!(!action_shaped("explain SSRF", &c));
     }
 
     #[tokio::test]

@@ -1504,7 +1504,10 @@ pub(crate) fn external_settings_from_config(cfg: &rustysec_core::Config) -> Exte
         .tools
         .ffuf_wordlist
         .as_ref()
-        .map(|p| config_load::expand_home(p));
+        .map(|p| config_load::expand_home(p))
+        // Operator-installed default locations (dirb/SecLists);
+        // explicit config wins, nothing is ever downloaded.
+        .or_else(rustysec_tools::wave_b::discover_default_wordlist);
     settings.ffuf_max_wordlist_entries = cfg.tools.ffuf_max_wordlist_entries;
     settings.trivy_cache_dir = cfg
         .tools
@@ -2972,6 +2975,7 @@ fn skills_command(cli: &Cli, action: &SkillsAction) -> CliResult<u8> {
                         &decision, &index, &prompt,
                     ))],
                     tools: Vec::new(),
+                    tool_choice: Default::default(),
                     temperature: Some(0.0),
                     max_output_tokens: Some(200),
                 };
