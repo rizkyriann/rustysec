@@ -15,7 +15,12 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 const MODES: &[Mode] = &[Mode::Lab, Mode::BugBounty, Mode::Audit];
-fn spec(name: &'static str, desc: &'static str, params: Value, risk: RiskClass) -> ToolSpec {
+pub(crate) fn spec(
+    name: &'static str,
+    desc: &'static str,
+    params: Value,
+    risk: RiskClass,
+) -> ToolSpec {
     ToolSpec {
         name,
         description: desc,
@@ -27,7 +32,7 @@ fn spec(name: &'static str, desc: &'static str, params: Value, risk: RiskClass) 
         rate_limit_class: RateLimitClass::PerTarget,
     }
 }
-fn prepared(
+pub(crate) fn prepared(
     tool: &str,
     risk: RiskClass,
     url: String,
@@ -53,30 +58,30 @@ fn prepared(
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct HttpArgs {
-    method: String,
-    url: String,
+pub(crate) struct HttpArgs {
+    pub(crate) method: String,
+    pub(crate) url: String,
     #[serde(default)]
-    headers: BTreeMap<String, String>,
+    pub(crate) headers: BTreeMap<String, String>,
     #[serde(default)]
-    body: Option<String>,
+    pub(crate) body: Option<String>,
     #[serde(default)]
-    form: Option<BTreeMap<String, String>>,
+    pub(crate) form: Option<BTreeMap<String, String>>,
     #[serde(default)]
-    json: Option<Value>,
+    pub(crate) json: Option<Value>,
     #[serde(default)]
-    session: Option<String>,
+    pub(crate) session: Option<String>,
     #[serde(default = "default_true")]
-    follow_redirects: bool,
+    pub(crate) follow_redirects: bool,
     #[serde(default)]
-    timeout_ms: Option<u64>,
+    pub(crate) timeout_ms: Option<u64>,
     #[serde(default)]
-    max_response_bytes: Option<usize>,
+    pub(crate) max_response_bytes: Option<usize>,
 }
 fn default_true() -> bool {
     true
 }
-fn validate_url(u: &str) -> Result<(), ToolError> {
+pub(crate) fn validate_url(u: &str) -> Result<(), ToolError> {
     let p = parse_url(u)
         .ok_or_else(|| ToolError::validation("url must be http(s)://host[:port]/path"))?;
     if p.host.is_empty() {
@@ -84,7 +89,7 @@ fn validate_url(u: &str) -> Result<(), ToolError> {
     }
     Ok(())
 }
-fn validate_session(s: &Option<String>) -> Result<(), ToolError> {
+pub(crate) fn validate_session(s: &Option<String>) -> Result<(), ToolError> {
     if let Some(s) = s {
         if s.is_empty()
             || s.len() > 64
@@ -156,13 +161,13 @@ impl serde::Serialize for HttpArgs {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProbeArgs {
-    method: String,
+    pub(crate) method: String,
     url_template: String,
     #[serde(default)]
     body_template: Option<String>,
     payloads: Vec<String>,
     #[serde(default)]
-    session: Option<String>,
+    pub(crate) session: Option<String>,
     #[serde(default)]
     marker: Option<String>,
 }
@@ -211,8 +216,8 @@ impl Tool for HttpProbeSet {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LoginArgs {
-    url: String,
-    session: String,
+    pub(crate) url: String,
+    pub(crate) session: String,
     username_field: String,
     password_field: String,
     username_env: String,
@@ -256,13 +261,13 @@ impl Tool for AuthLogin {
 }
 
 #[derive(Clone)]
-struct Parsed {
-    scheme: String,
-    host: String,
-    port: u16,
-    path: String,
+pub(crate) struct Parsed {
+    pub(crate) scheme: String,
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) path: String,
 }
-fn parse_url(u: &str) -> Option<Parsed> {
+pub(crate) fn parse_url(u: &str) -> Option<Parsed> {
     let (scheme, rest) = u.split_once("://")?;
     if scheme != "http" && scheme != "https" {
         return None;
@@ -313,7 +318,7 @@ fn resolve_redirect(base: &Parsed, loc: &str) -> Option<String> {
         None
     }
 }
-fn url_encode(s: &str) -> String {
+pub(crate) fn url_encode(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
@@ -355,12 +360,12 @@ fn save_cookies(name: &str, cookies: &BTreeMap<String, String>) {
     }
 }
 
-struct Resp {
-    status: u16,
-    headers: BTreeMap<String, String>,
-    set_cookies: Vec<String>,
-    body: Vec<u8>,
-    truncated: bool,
+pub(crate) struct Resp {
+    pub(crate) status: u16,
+    pub(crate) headers: BTreeMap<String, String>,
+    pub(crate) set_cookies: Vec<String>,
+    pub(crate) body: Vec<u8>,
+    pub(crate) truncated: bool,
 }
 fn single_request(ctx: &ToolContext, a: &HttpArgs, url: &str) -> Result<Resp, String> {
     let scope = ctx
@@ -555,7 +560,7 @@ fn decode_chunked(data: &[u8]) -> Vec<u8> {
     out
 }
 
-fn do_http(ctx: &ToolContext, a: &HttpArgs) -> Result<(Resp, String, usize), String> {
+pub(crate) fn do_http(ctx: &ToolContext, a: &HttpArgs) -> Result<(Resp, String, usize), String> {
     let mut url = a.url.clone();
     let mut hops = 0usize;
     loop {
