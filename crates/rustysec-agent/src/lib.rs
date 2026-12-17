@@ -923,6 +923,16 @@ impl<'a> Agent<'a> {
             ),
             _ => None,
         };
+        // AX-9 dynamic advertisement: a URL-target task never needs
+        // filesystem/shell schemas; dropping them cuts context/step.
+        let allowlist = if prompt.contains("http://") || prompt.contains("https://") {
+            allowlist.map(|mut set| {
+                set.retain(|n| !n.starts_with("fs_") && n != "shell_template");
+                set
+            })
+        } else {
+            allowlist
+        };
         let advertised = if guided {
             // Decision 0007: synthesis advertises no tools at all.
             Vec::new()

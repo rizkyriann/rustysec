@@ -108,6 +108,7 @@ impl Registry {
 /// never advertised).
 pub fn phase5_registry(settings: &crate::external::ExternalSettings) -> Registry {
     let mut registry = phase2_registry();
+    crate::http_tools::register(&mut registry);
     crate::external::register_adapters(&mut registry, settings);
     registry
 }

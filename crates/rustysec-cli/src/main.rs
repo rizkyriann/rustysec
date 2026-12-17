@@ -257,6 +257,11 @@ enum Command {
         #[arg(long = "no-transcript")]
         no_transcript: bool,
     },
+    /// Autonomous lab engagement loop (AX-3; requires --scope, lab mode)
+    Engage {
+        /// Prompt, e.g. "Target: http://127.0.0.1:8080 find the flag"
+        prompt: Vec<String>,
+    },
     /// Inspect and manage configuration (offline, no API key needed)
     Config {
         #[command(subcommand)]
@@ -888,6 +893,32 @@ fn run(cli: &Cli) -> CliResult<u8> {
         Some(Command::Config { action }) => config_command(cli, action),
         Some(Command::Provider { action }) => provider_command(cli, action),
         Some(Command::Usage { session, since }) => usage_command(cli, session, since),
+        Some(Command::Engage { prompt }) => chat_command(
+            cli,
+            prompt,
+            &ChatOptions {
+                no_tools: false,
+                roots: Vec::new(),
+                approve_class: Vec::new(),
+                audit_path: None,
+                mode_override: Some(Mode::Lab),
+                pinned_skills: Vec::new(),
+                no_skills: false,
+                skills_dirs: Vec::new(),
+                skills_compat_dirs: Vec::new(),
+                trust_project_skills: false,
+                allow_missing_tools: false,
+                forced_references: Vec::new(),
+                guided_tools: Vec::new(),
+                session: None,
+                title: Some("engage".into()),
+                transcript_mode: None,
+                require_scope: true,
+                auth_profile: None,
+                auth_b_profile: None,
+                engagement: None,
+            },
+        ),
         Some(Command::Chat {
             prompt,
             no_tools,

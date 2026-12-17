@@ -52,6 +52,8 @@ default_tier = "standard" # cheap | standard | strong
 # USD per 1M tokens, user-maintained. Cost figures are always labeled
 # estimates; provider billing is authoritative (PRD assumption A-8).
 # Leave at 0.0 to disable cost estimation (token counts still tracked).
+# Example (Groq, verify current pricing): gpt-oss-20b 0.075/0.30,
+# gpt-oss-120b 0.15/0.60 USD per 1M input/output tokens.
 [models.pricing]
 cheap_input = 0.0
 cheap_output = 0.0

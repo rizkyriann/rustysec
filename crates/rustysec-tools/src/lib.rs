@@ -15,6 +15,7 @@ pub mod envelope;
 pub mod evidence;
 pub mod external;
 pub mod fs_tools;
+pub mod http_tools;
 pub mod methodology_tools;
 pub mod observations;
 pub mod output_export;

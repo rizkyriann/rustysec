@@ -841,6 +841,9 @@ pub const CORE_TOOLS: &[&str] = &[
     "ssti_probe",
     "sqlmap_detect",
     "idor_probe",
+    "http_request",
+    "http_probe_set",
+    "auth_login",
 ];
 
 pub fn advertised_allowlist(index: &SkillIndex, selected: &[String]) -> Option<HashSet<String>> {

@@ -230,6 +230,10 @@ struct FfufArgs {
     extensions: Vec<String>,
     #[serde(default)]
     revalidate: bool,
+    /// AX-16: first pass capped at 500 estimated requests unless
+    /// the operator/model explicitly opts into a large pass.
+    #[serde(default)]
+    allow_large: bool,
 }
 fn discover_mode() -> String {
     "discover".into()
@@ -531,7 +535,7 @@ impl Tool for FfufDiscover {
                 "header_name":{"type":"string"},
                 "vhost_domain":{"type":"string"},
                 "extensions":{"type":"array","items":{"type":"string"},"maxItems":8},
-                "revalidate":{"type":"boolean","default":false}},
+                "revalidate":{"type":"boolean","default":false},"allow_large":{"type":"boolean","default":false}},
                 "required":["target"],"additionalProperties":false}),
             risk_class: RiskClass::NetworkActive,
             allowed_modes: &[Mode::Lab, Mode::BugBounty],
@@ -575,6 +579,11 @@ impl Tool for FfufDiscover {
         let rate_cap = adapter.settings.rate_per_second.clamp(1, 10);
         let volume = ffuf_volume_estimate(preflight.entries, validated.extensions.len(), rate_cap);
         let estimated = volume["estimated_requests"].as_u64().unwrap_or(0);
+        if estimated > 500 && !validated.args.allow_large {
+            return Err(ToolError::validation(format!(
+                "ffuf first-pass cap: {estimated} estimated requests > 500 (AX-16); use a smaller wordlist or set allow_large=true with a ledger reason"
+            )));
+        }
         if estimated > FFUF_MAX_REQUESTS {
             return Err(ToolError::validation(format!(
                 "ffuf volume estimate {estimated} requests exceeds the {FFUF_MAX_REQUESTS}-request cap (entries x extensions, DX-7); use a smaller wordlist or fewer extensions"
@@ -1489,7 +1498,7 @@ impl Tool for WhatwebFingerprint {
                 "target":{"type":"string"},
                 "aggression":{"type":"integer","enum":[1,3],"default":1},
                 "plugins":{"type":"array","items":{"type":"string"},"maxItems":20},
-                "revalidate":{"type":"boolean","default":false}},
+                "revalidate":{"type":"boolean","default":false},"allow_large":{"type":"boolean","default":false}},
                 "required":["target"],"additionalProperties":false}),
             risk_class: RiskClass::NetworkActive,
             allowed_modes: &[Mode::Lab, Mode::BugBounty],
@@ -2057,7 +2066,7 @@ impl Tool for TrivyScan {
                 "scanners":{"type":"array","items":{"type":"string","enum":["vuln","misconfig","secret","license"]},"default":["vuln","misconfig"]},
                 "severity":{"type":"array","items":{"type":"string","enum":["UNKNOWN","LOW","MEDIUM","HIGH","CRITICAL"]}},
                 "ignore_unfixed":{"type":"boolean","default":false},
-                "revalidate":{"type":"boolean","default":false}},
+                "revalidate":{"type":"boolean","default":false},"allow_large":{"type":"boolean","default":false}},
                 "additionalProperties":false}),
             risk_class: RiskClass::ReadOnly,
             allowed_modes: &[Mode::Lab, Mode::BugBounty, Mode::Audit],
