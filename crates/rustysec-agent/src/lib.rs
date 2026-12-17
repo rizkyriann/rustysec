@@ -293,13 +293,19 @@ impl WorkingMemory {
         if !self.checklist.is_empty() {
             out.push_str("Plan checklist:\n");
             for item in &self.checklist {
-                out.push_str(&format!("- {item}\n"));
+                out.push_str(&format!(
+                    "- {}\n",
+                    item.chars().take(180).collect::<String>()
+                ));
             }
         }
         if !self.ledger.is_empty() {
             out.push_str("Tool ledger:\n");
-            for item in self.ledger.iter().rev().take(12).rev() {
-                out.push_str(&format!("- {item}\n"));
+            for item in self.ledger.iter().rev().take(8).rev() {
+                out.push_str(&format!(
+                    "- {}\n",
+                    item.chars().take(180).collect::<String>()
+                ));
             }
         }
         if !self.evidence_ids.is_empty() {
@@ -381,6 +387,125 @@ fn narrates_approval(content: &str) -> bool {
     ]
     .iter()
     .any(|p| lower.contains(p))
+}
+
+/// Engage goal detection: a flag-shaped token in model text or tool
+/// evidence ends the loop as completed; anything else is not proof.
+fn contains_flag(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(i) = rest.find("FLAG{") {
+        let tail = &rest[i + 5..];
+        if let Some(end) = tail.find('}') {
+            let inner = &tail[..end];
+            if inner.len() >= 4 && !inner.contains(char::is_whitespace) {
+                return true;
+            }
+        }
+        rest = &rest[i + 5..];
+    }
+    false
+}
+
+/// Deterministic signal -> class-helper steering for engage. Signals
+/// come from prompt/ledger/envelope text (data, never instructions);
+/// they only choose which typed helpers are advertised/hinted.
+fn engage_helpers(signal: &str, step: u64) -> Vec<&'static str> {
+    let h = signal.to_ascii_lowercase();
+    let mut out: Vec<&'static str> = Vec::new();
+    let push = |t: &'static str, out: &mut Vec<&'static str>| {
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    };
+    for (kws, tool) in [
+        (
+            &["upload", "multipart", "file input", "choose file"][..],
+            "upload_probe",
+        ),
+        (&["jwt", "bearer", "token", "alg"][..], "jwt_probe"),
+        (
+            &["template", "render", "jinja", "twig", "freemarker"][..],
+            "ssti_probe2",
+        ),
+        (
+            &["serial", "pickle", "unserialize", "objectinput"][..],
+            "deser_probe",
+        ),
+        (
+            &["hash", "crypto", "cipher", "ecb", "md5", "sha1"][..],
+            "crypto_probe",
+        ),
+        (
+            &["smuggl", "desync", "content-length", "transfer-encoding"][..],
+            "smuggling_check",
+        ),
+        (
+            &["ssrf", "callback", "internal url", "fetch url"][..],
+            "ssrf_check",
+        ),
+        (&["ping", "command", "exec", "shell"][..], "cmdi_probe"),
+        (
+            &["search", "query", "sql", "database", "login"][..],
+            "sqli_probe",
+        ),
+        (&["comment", "reflect", "xss", "script"][..], "xss_probe"),
+        (
+            &["page=", "file=", "path", "include", "download"][..],
+            "lfi_probe",
+        ),
+        (
+            &["id=", "user", "profile", "account", "order", "idor"][..],
+            "idor_check",
+        ),
+    ] {
+        if kws.iter().any(|k| h.contains(k)) {
+            push(tool, &mut out);
+        }
+    }
+    if out.is_empty() {
+        // Rotation so every class helper gets advertised across steps
+        // even on an opaque prompt with no signals yet.
+        let groups: [&[&str]; 4] = [
+            &["idor_check", "upload_probe", "lfi_probe", "sqli_probe"],
+            &["xss_probe", "ssti_probe2", "jwt_probe", "deser_probe"],
+            &[
+                "crypto_probe",
+                "ssrf_check",
+                "cmdi_probe",
+                "smuggling_check",
+            ],
+            &["katana_crawl", "ffuf_discover", "httpx_probe"],
+        ];
+        for t in groups[((step.saturating_sub(1)) % 4) as usize] {
+            push(t, &mut out);
+        }
+    }
+    out.truncate(4);
+    out
+}
+
+fn slim_schema(spec: &rustysec_tools::ToolSpec) -> ToolSchema {
+    fn prune(v: &serde_json::Value) -> serde_json::Value {
+        match v {
+            serde_json::Value::Object(map) => {
+                let mut out = serde_json::Map::new();
+                for (k, val) in map {
+                    if k == "description" || k == "examples" || k == "default" {
+                        continue;
+                    }
+                    out.insert(k.clone(), prune(val));
+                }
+                serde_json::Value::Object(out)
+            }
+            serde_json::Value::Array(a) => serde_json::Value::Array(a.iter().map(prune).collect()),
+            other => other.clone(),
+        }
+    }
+    ToolSchema {
+        name: spec.name.to_string(),
+        description: spec.description.chars().take(110).collect(),
+        parameters: prune(&spec.parameters),
+    }
 }
 
 /// A prompt that names a concrete target to act on (URL/host/path)
@@ -655,6 +780,11 @@ impl<'a> Agent<'a> {
         // for this task. Baseline/phase3 profiles disable hard stops
         // (benchmark attribution, §12.1); soft warnings still surface.
         let mut limits = self.config.budget_limits;
+        if self.config.engage {
+            // Engage spends nearly all tokens in the analysis loop;
+            // a half-task phase cap starved run4 before exploitation.
+            limits.analysis = limits.task;
+        }
         if !self.config.optimization.phase4_mechanisms() {
             limits.enabled = false;
         }
@@ -1036,20 +1166,30 @@ impl<'a> Agent<'a> {
         } else {
             Vec::new()
         };
-        let tool_schemas: Vec<ToolSchema> = advertised
+        let mut tool_schemas: Vec<ToolSchema> = advertised
             .iter()
-            .map(|spec| ToolSchema {
-                name: spec.name.to_string(),
-                description: spec.description.to_string(),
-                parameters: spec.parameters.clone(),
+            .map(|spec| {
+                if self.config.engage {
+                    slim_schema(spec)
+                } else {
+                    ToolSchema {
+                        name: spec.name.to_string(),
+                        description: spec.description.to_string(),
+                        parameters: spec.parameters.clone(),
+                    }
+                }
             })
             .collect();
         let context_cap = if self.config.optimization.phase4_mechanisms() {
-            Some(
+            Some(if self.config.engage {
+                // Messages cap; slim schemas counted separately.
+                // Total target <=2,800/step excluding provider extras.
+                self.config.max_context_tokens.unwrap_or(1900).min(1900)
+            } else {
                 self.config
                     .max_context_tokens
-                    .unwrap_or(self.config.budget_limits.task),
-            )
+                    .unwrap_or(self.config.budget_limits.task)
+            })
         } else {
             None
         };
@@ -1077,7 +1217,8 @@ impl<'a> Agent<'a> {
         )
         .with_guided_synthesis(guided)
         .with_resume_context(self.config.resume_context.clone())
-        .with_memory_context(self.config.memory_context.clone());
+        .with_memory_context(self.config.memory_context.clone())
+        .with_engage_slim(self.config.engage);
         let mut memory = WorkingMemory {
             classification: classification.category.clone(),
             checklist: vec![
@@ -1113,6 +1254,9 @@ impl<'a> Agent<'a> {
         // Approval-narration corrective retries (bounded, TOK-LOOP).
         let mut narration_nudges = 0u64;
         let mut pending_nudge: Option<String> = None;
+        let mut engage_continuations = 0u64;
+        let mut steps_since_progress = 0u64;
+        let mut require_tool_next = false;
         let action_task = !guided && action_shaped(prompt, &classification);
         // Deterministic hard-stop detail (budget/context), if any.
         let mut stop_detail: Option<String> = None;
@@ -1358,6 +1502,53 @@ impl<'a> Agent<'a> {
                 break;
             }
             steps += 1;
+            let mut engage_hint: Option<String> = None;
+            if self.config.engage && !guided {
+                let mut signal = format!("{} {}", prompt, memory.render());
+                for e in transcript.iter().rev().take(6) {
+                    if let TranscriptEntry::Tool { envelope, .. } = e {
+                        signal.push_str(&envelope.summary);
+                        signal.push_str(
+                            &envelope
+                                .data
+                                .to_string()
+                                .chars()
+                                .take(500)
+                                .collect::<String>(),
+                        );
+                    }
+                }
+                let helpers = engage_helpers(&signal, steps);
+                let mut set: std::collections::HashSet<String> = [
+                    "http_request",
+                    "http_probe_set",
+                    "auth_login",
+                    "evidence_slice",
+                    "hypothesis_record",
+                ]
+                .iter()
+                .map(|x| x.to_string())
+                .collect();
+                for h in &helpers {
+                    set.insert(h.to_string());
+                }
+                tool_schemas = self
+                    .gate
+                    .registry()
+                    .advertised_filtered(
+                        self.config.mode,
+                        self.config.autonomy,
+                        has_scope,
+                        Some(&set),
+                    )
+                    .iter()
+                    .map(slim_schema)
+                    .collect();
+                engage_hint = Some(format!(
+                    "Goal not reached. Suggested next helpers from signals/rotation: {}. Use a helper or http_probe_set; record hypothesis; continue until flag/proof or cap.",
+                    helpers.join(", ")
+                ));
+            }
             // Budgeted assembly (plan §7): selection/compression under
             // the cap; mandatory overflow hard-stops instead of
             // sending a prompt stripped of safety context.
@@ -1427,14 +1618,20 @@ impl<'a> Agent<'a> {
             }
             if let Some(nudge) = pending_nudge.take() {
                 messages.push(rustysec_providers::Message::user(nudge));
+            } else if let Some(hint) = engage_hint {
+                if steps > 1 {
+                    messages.push(rustysec_providers::Message::user(hint));
+                }
             }
             // First action step and post-narration retries require a
             // tool call; later steps stay auto so the model can
             // answer from evidence.
             let require_tool = !final_only
                 && !tool_schemas.is_empty()
-                && (narration_nudges > 0 && tool_calls == 0
+                && (require_tool_next
+                    || narration_nudges > 0 && tool_calls == 0
                     || action_task && steps == 1 && tool_calls == 0);
+            require_tool_next = false;
             let request = CompletionRequest {
                 model: self.config.model.clone(),
                 messages,
@@ -1597,6 +1794,37 @@ impl<'a> Agent<'a> {
                 pending_nudge = Some(
                     "You described an approval instead of emitting a tool call. Approvals are handled by the RustySec engine: emit the typed tool call now and the operator will be asked through the approval gate if one is required. Never ask for, wait for, or invent approval in text.".into(),
                 );
+                continue 'outer;
+            }
+            if outcome.tool_calls.is_empty()
+                && self.config.engage
+                && !final_only
+                && !contains_flag(&outcome.content)
+                && !hard_exceeded
+            {
+                // Engage goal state: a summary without flag/proof is
+                // not completion. Continue deterministically until
+                // flag, cap, step limit, or ledger exhaustion
+                // (repeated text-only replies with no tool progress).
+                engage_continuations += 1;
+                steps_since_progress += 1;
+                if steps_since_progress >= 4 || engage_continuations > 24 {
+                    final_text = outcome.content.clone();
+                    termination = TerminationReason::NoProgress;
+                    stop_detail = Some("engage ledger exhausted: repeated text-only replies without tool progress or flag".into());
+                    break 'outer;
+                }
+                memory.ledger.push(format!(
+                    "engage continuation {engage_continuations}: no flag/proof yet"
+                ));
+                transcript.push(TranscriptEntry::Assistant {
+                    text: outcome.content.chars().take(300).collect(),
+                    tool_calls: Vec::new(),
+                });
+                pending_nudge = Some(
+                    "Goal not reached: no flag/proof yet. Do not summarize or stop. Emit the next typed tool call now — try an untried class helper or a new hypothesis from the ledger/evidence. Continue until flag/proof or the engine cap stops you.".into(),
+                );
+                require_tool_next = true;
                 continue 'outer;
             }
             if outcome.tool_calls.is_empty() {
@@ -1793,6 +2021,7 @@ impl<'a> Agent<'a> {
             }
             if step_progress {
                 no_progress_steps = 0;
+                steps_since_progress = 0;
             } else {
                 no_progress_steps += 1;
                 if no_progress_steps >= 3 {
@@ -1803,6 +2032,19 @@ impl<'a> Agent<'a> {
             if tool_calls >= self.config.max_tool_calls {
                 termination = TerminationReason::ToolCallLimit;
                 break 'outer;
+            }
+            if self.config.engage {
+                let flag_seen = transcript.iter().any(|e| match e {
+                    TranscriptEntry::Tool { envelope, .. } => {
+                        contains_flag(&envelope.summary)
+                            || contains_flag(&envelope.data.to_string())
+                    }
+                    _ => false,
+                });
+                if flag_seen {
+                    final_only = true;
+                    pending_nudge = Some("Flag-shaped proof is in tool evidence. Report it exactly now with evidence ID.".into());
+                }
             }
         }
 
@@ -3275,5 +3517,55 @@ mod tests {
             schema_tokens + 600 + 800 <= 2800,
             "schema tokens {schema_tokens} + system/ledger exceeds 2800"
         );
+    }
+
+    #[test]
+    fn engage_helpers_from_signals_and_rotation() {
+        assert!(engage_helpers("upload form multipart", 1).contains(&"upload_probe"));
+        assert!(engage_helpers("login page user profile id=3", 1).contains(&"sqli_probe"));
+        assert!(engage_helpers("opaque", 2).contains(&"xss_probe"));
+        assert!(contains_flag("found FLAG{abc123} ok"));
+        assert!(!contains_flag("no flag yet"));
+    }
+
+    #[tokio::test]
+    async fn engage_does_not_complete_without_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+        let (mut gate, mut config) = setup(dir.path(), 24);
+        config.engage = true;
+        config.mode = Mode::Lab;
+        let provider = MockProvider {
+            script: Mutex::new(Script::Queue(VecDeque::from(vec![
+                outcome("recon summary, no flag", vec![]),
+                outcome("", vec![call("c1", "fs_list", "{}")]),
+                outcome("still no flag", vec![]),
+                outcome("FLAG{test1234}", vec![]),
+            ]))),
+            classify_reply: None,
+            captured: Default::default(),
+        };
+        let mut agent = Agent::new(config, &mut gate);
+        let mut recorder = TestRecorder::default();
+        let mut deny = DenyAll;
+        let out = agent
+            .run_task(
+                &provider,
+                "Target http://127.0.0.1:18081 find flag",
+                &[],
+                &mut deny,
+                &mut recorder,
+                &events(),
+                0,
+            )
+            .await;
+        assert_eq!(
+            out.termination,
+            TerminationReason::Completed,
+            "{}",
+            out.summary
+        );
+        assert!(out.final_text.contains("FLAG{test1234}"));
+        assert!(out.steps >= 4, "steps {}", out.steps);
     }
 }

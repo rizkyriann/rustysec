@@ -5269,8 +5269,16 @@ fn run_agent_task(
         cheap_model: cheap_model.clone(),
         cheap_tier: Tier::Cheap,
         routing_reason: ctx.routing_reason.clone(),
-        max_steps: cfg.agent.max_steps_per_task,
-        max_tool_calls: cfg.agent.max_tool_calls_per_task,
+        max_steps: if ctx.options.engage {
+            cfg.agent.max_steps_per_task.max(40)
+        } else {
+            cfg.agent.max_steps_per_task
+        },
+        max_tool_calls: if ctx.options.engage {
+            cfg.agent.max_tool_calls_per_task.max(120)
+        } else {
+            cfg.agent.max_tool_calls_per_task
+        },
         max_retries_per_failure: cfg.agent.max_retries_per_failure,
         task_timeout: Duration::from_secs(cfg.agent.task_timeout_seconds),
         recent_turns: cfg.context.recent_turns as usize,
