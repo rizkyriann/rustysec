@@ -966,7 +966,60 @@ impl<'a> Agent<'a> {
             allowlist
         };
         let allowlist = if self.config.engage {
-            Some(crate::ENGAGE_TOOLS.iter().map(|s| s.to_string()).collect())
+            // AX-9 dynamic advertisement: core recon/HTTP set always,
+            // per-class helpers only when prompt/ledger names the class.
+            let hay = format!(
+                "{} {}",
+                prompt.to_lowercase(),
+                self.config
+                    .ledger_summary
+                    .clone()
+                    .unwrap_or_default()
+                    .to_lowercase()
+            );
+            let mut set: std::collections::HashSet<String> = [
+                "http_request",
+                "http_probe_set",
+                "auth_login",
+                "httpx_probe",
+                "katana_crawl",
+                "ffuf_discover",
+                "evidence_slice",
+                "hypothesis_record",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+            for (kw, tool) in [
+                ("idor", "idor_check"),
+                ("upload", "upload_probe"),
+                ("lfi", "lfi_probe"),
+                ("traversal", "lfi_probe"),
+                ("sqli", "sqli_probe"),
+                ("sql injection", "sqli_probe"),
+                ("ssti", "ssti_probe2"),
+                ("template", "ssti_probe2"),
+                ("jwt", "jwt_probe"),
+                ("xss", "xss_probe"),
+                ("deserial", "deser_probe"),
+                ("crypto", "crypto_probe"),
+                ("smuggl", "smuggling_check"),
+                ("ssrf", "ssrf_check"),
+                ("command injection", "cmdi_probe"),
+                ("browser", "browser_visit"),
+            ] {
+                if hay.contains(kw) {
+                    set.insert(tool.to_string());
+                }
+            }
+            // Generic flag hunt: advertise the six pilot-class helpers
+            // in rotation via ledger; default adds idor/upload/lfi/sqli.
+            if hay.contains("flag") && set.len() <= 9 {
+                for t in ["idor_check", "upload_probe", "lfi_probe", "sqli_probe"] {
+                    set.insert(t.to_string());
+                }
+            }
+            Some(set)
         } else {
             allowlist
         };
@@ -3185,6 +3238,42 @@ mod tests {
         assert!(
             requests[0].0.contains("missing.txt") || requests[0].0.contains("does not exist"),
             "error envelope disclosed to synthesis"
+        );
+    }
+    #[test]
+    fn engage_tool_schemas_fit_context_budget() {
+        // AX-9 measurement: engage schemas + 600 system + 800 ledger
+        // must stay under the 2,800 token/step cap.
+        let registry = rustysec_tools::registry::phase5_registry(
+            &rustysec_tools::external::ExternalSettings::default(),
+        );
+        let mut chars = 0usize;
+        let mut present = 0;
+        for name in [
+            "http_request",
+            "http_probe_set",
+            "auth_login",
+            "httpx_probe",
+            "katana_crawl",
+            "ffuf_discover",
+            "evidence_slice",
+            "hypothesis_record",
+            "idor_check",
+            "upload_probe",
+            "lfi_probe",
+            "sqli_probe",
+        ] {
+            if let Some(spec) = registry.spec(name) {
+                present += 1;
+                chars +=
+                    spec.name.len() + spec.description.len() + spec.parameters.to_string().len();
+            }
+        }
+        let schema_tokens = chars / 4;
+        assert!(present >= 12, "engage tools present: {present}");
+        assert!(
+            schema_tokens + 600 + 800 <= 2800,
+            "schema tokens {schema_tokens} + system/ledger exceeds 2800"
         );
     }
 }
