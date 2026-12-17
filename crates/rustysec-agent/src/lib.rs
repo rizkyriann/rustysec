@@ -32,7 +32,7 @@ use rustysec_tools::cache::{CacheSettings, ToolCache};
 use rustysec_tools::evidence::EvidenceProvider;
 use rustysec_tools::policy::{ApprovalHandler, PolicyGate};
 use rustysec_tools::{CompactToolResult, ErrorCode, Status};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -415,82 +415,306 @@ fn contains_flag(text: &str) -> bool {
     false
 }
 
-/// Deterministic signal -> class-helper steering for engage. Signals
-/// come from prompt/ledger/envelope text (data, never instructions);
-/// they only choose which typed helpers are advertised/hinted.
+/// Class helpers with deterministic signal keywords. Signals come
+/// from prompt/ledger/envelope text (data, never instructions); they
+/// only choose which typed helpers are advertised/hinted.
+const CLASS_HELPERS: &[(&[&str], &str, &str)] = &[
+    (
+        &["upload", "multipart", "file input", "choose file"],
+        "upload_probe",
+        "upload",
+    ),
+    (
+        &["jwt", "bearer", "alg=none", "alg none"],
+        "jwt_probe",
+        "jwt",
+    ),
+    (
+        &["template", "render", "jinja", "twig", "freemarker", "ssti"],
+        "ssti_probe2",
+        "ssti",
+    ),
+    (
+        &["serial", "pickle", "unserialize", "objectinput", "deserial"],
+        "deser_probe",
+        "deserialization",
+    ),
+    (
+        &["hash", "crypto", "cipher", "ecb", "md5", "sha1"],
+        "crypto_probe",
+        "crypto",
+    ),
+    (
+        &["smuggl", "desync", "content-length", "transfer-encoding"],
+        "smuggling_check",
+        "smuggling",
+    ),
+    (
+        &["ssrf", "callback", "internal url", "fetch url"],
+        "ssrf_check",
+        "ssrf",
+    ),
+    (
+        &["ping", "command injection", "exec(", "shell"],
+        "cmdi_probe",
+        "command-injection",
+    ),
+    (
+        &["search", "query", "sql", "database", "login"],
+        "sqli_probe",
+        "sqli",
+    ),
+    (&["comment", "reflect", "xss", "script"], "xss_probe", "xss"),
+    (
+        &["page=", "file=", "include", "download", "lfi", "traversal"],
+        "lfi_probe",
+        "lfi",
+    ),
+    (
+        &["id=", "profile", "account", "order", "idor"],
+        "idor_check",
+        "idor",
+    ),
+];
+
+fn class_of(tool: &str) -> Option<&'static str> {
+    CLASS_HELPERS
+        .iter()
+        .find(|(_, t, _)| *t == tool)
+        .map(|(_, _, c)| *c)
+}
+
+/// Signal score per class helper: keyword hits weigh 3 each; generic
+/// words that appear on almost every page (token/user/path) were
+/// removed from the table so they cannot pin a wrong class.
 fn engage_helpers(signal: &str, step: u64) -> Vec<&'static str> {
-    let h = signal.to_ascii_lowercase();
-    let mut out: Vec<&'static str> = Vec::new();
-    let push = |t: &'static str, out: &mut Vec<&'static str>| {
-        if !out.contains(&t) {
-            out.push(t);
+    EngageGuard::default().helpers(signal, step)
+}
+
+/// Deterministic engage anti-loop guard (run 5 lesson: 227 of 448
+/// tool calls were evidence_slice re-reads, and failed classes were
+/// retried without rotation). Enforced in Rust, never prompt text:
+/// - evidence_slice: max 10 per task, max 2 per evidence_id, exact
+///   slice repeats blocked; a compact auto-digest of recent evidence
+///   summaries rides in the hint instead of re-reads.
+/// - identical tool+args: first repeat is a dedup cache hit, further
+///   repeats are blocked with a rotate instruction.
+/// - class helpers: attempts tracked per class; 3 attempts without a
+///   proof signal put the class on cooldown for 6 steps and it is
+///   neither advertised nor executable; helper ranking scores signal
+///   keywords minus attempt penalties, so untried signalled classes
+///   win over exhausted ones.
+/// - progress: only novel tool signatures (new tool/target/status/
+///   summary) count; evidence re-reads and hypothesis repeats do not.
+#[derive(Default)]
+struct EngageGuard {
+    evidence_slices_total: u64,
+    evidence_slices_per_id: HashMap<String, u64>,
+    evidence_slice_keys: HashSet<String>,
+    repeat_counts: HashMap<String, u64>,
+    class_attempts: HashMap<&'static str, u64>,
+    class_cooldown_until: HashMap<&'static str, u64>,
+    seen_signatures: HashSet<String>,
+    evidence_digest: Vec<String>,
+    progress_score: i64,
+}
+
+impl EngageGuard {
+    const MAX_EVIDENCE_SLICES: u64 = 10;
+    const MAX_SLICES_PER_EVIDENCE: u64 = 2;
+    const CLASS_ATTEMPT_LIMIT: u64 = 3;
+    const CLASS_COOLDOWN_STEPS: u64 = 6;
+
+    fn helpers(&self, signal: &str, step: u64) -> Vec<&'static str> {
+        let h = signal.to_ascii_lowercase();
+        let mut scored: Vec<(i64, usize, &'static str)> = CLASS_HELPERS
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, _, class))| {
+                self.class_cooldown_until
+                    .get(class)
+                    .is_none_or(|until| step >= *until)
+            })
+            .map(|(i, (kws, tool, class))| {
+                let hits = kws.iter().filter(|k| h.contains(**k)).count() as i64;
+                let attempts = *self.class_attempts.get(class).unwrap_or(&0) as i64;
+                // Rotation tie-break: classes take turns leading when
+                // no signal separates them, so an opaque prompt still
+                // cycles through every class across steps.
+                let rotation = if hits == 0 && (i as u64 + step) % 4 == 0 {
+                    1
+                } else {
+                    0
+                };
+                (hits * 3 - attempts * 2 + rotation, i, *tool)
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut out: Vec<&'static str> = scored.into_iter().take(4).map(|(_, _, t)| t).collect();
+        // Recon helpers join the rotation when no class signal fired.
+        if out.iter().all(|t| class_of(t).is_some())
+            && CLASS_HELPERS
+                .iter()
+                .all(|(kws, _, _)| !kws.iter().any(|k| h.contains(k)))
+            && step % 4 == 0
+        {
+            out[3] = "katana_crawl";
         }
-    };
-    for (kws, tool) in [
-        (
-            &["upload", "multipart", "file input", "choose file"][..],
-            "upload_probe",
-        ),
-        (&["jwt", "bearer", "token", "alg"][..], "jwt_probe"),
-        (
-            &["template", "render", "jinja", "twig", "freemarker"][..],
-            "ssti_probe2",
-        ),
-        (
-            &["serial", "pickle", "unserialize", "objectinput"][..],
-            "deser_probe",
-        ),
-        (
-            &["hash", "crypto", "cipher", "ecb", "md5", "sha1"][..],
-            "crypto_probe",
-        ),
-        (
-            &["smuggl", "desync", "content-length", "transfer-encoding"][..],
-            "smuggling_check",
-        ),
-        (
-            &["ssrf", "callback", "internal url", "fetch url"][..],
-            "ssrf_check",
-        ),
-        (&["ping", "command", "exec", "shell"][..], "cmdi_probe"),
-        (
-            &["search", "query", "sql", "database", "login"][..],
-            "sqli_probe",
-        ),
-        (&["comment", "reflect", "xss", "script"][..], "xss_probe"),
-        (
-            &["page=", "file=", "path", "include", "download"][..],
-            "lfi_probe",
-        ),
-        (
-            &["id=", "user", "profile", "account", "order", "idor"][..],
-            "idor_check",
-        ),
-    ] {
-        if kws.iter().any(|k| h.contains(k)) {
-            push(tool, &mut out);
-        }
+        out
     }
-    if out.is_empty() {
-        // Rotation so every class helper gets advertised across steps
-        // even on an opaque prompt with no signals yet.
-        let groups: [&[&str]; 4] = [
-            &["idor_check", "upload_probe", "lfi_probe", "sqli_probe"],
-            &["xss_probe", "ssti_probe2", "jwt_probe", "deser_probe"],
-            &[
-                "crypto_probe",
-                "ssrf_check",
-                "cmdi_probe",
-                "smuggling_check",
-            ],
-            &["katana_crawl", "ffuf_discover", "httpx_probe"],
-        ];
-        for t in groups[((step.saturating_sub(1)) % 4) as usize] {
-            push(t, &mut out);
-        }
+
+    fn evidence_budget_exhausted(&self) -> bool {
+        self.evidence_slices_total >= Self::MAX_EVIDENCE_SLICES
     }
-    out.truncate(4);
-    out
+
+    fn digest_hint(&self) -> String {
+        if self.evidence_digest.is_empty() {
+            return String::new();
+        }
+        format!(
+            " Evidence digest (do not re-read): {}.",
+            self.evidence_digest.join(" | ")
+        )
+    }
+
+    /// Pre-execution block reason, if this proposal is a loop.
+    fn precheck(&self, tool: &str, arguments: &str, dedup_key: &str, step: u64) -> Option<String> {
+        if let Some(class) = class_of(tool)
+            && let Some(until) = self.class_cooldown_until.get(class)
+            && step < *until
+        {
+            return Some(format!(
+                "class {class} is on rotation cooldown after {} failed attempts; try a different hypothesis class now",
+                Self::CLASS_ATTEMPT_LIMIT
+            ));
+        }
+        if tool == "evidence_slice" {
+            if self.evidence_budget_exhausted() {
+                return Some(format!(
+                    "evidence_slice budget exhausted ({}/{}); evidence summaries are already in context — emit a new probe instead of re-reading",
+                    self.evidence_slices_total,
+                    Self::MAX_EVIDENCE_SLICES
+                ));
+            }
+            let args: serde_json::Value =
+                serde_json::from_str(arguments).unwrap_or(serde_json::Value::Null);
+            let id = args
+                .get("evidence_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let key = format!(
+                "{id}:{}:{}",
+                args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1),
+                args.get("contains").and_then(|v| v.as_str()).unwrap_or("")
+            );
+            if self.evidence_slice_keys.contains(&key) {
+                return Some(
+                    "that exact evidence slice was already read; emit a new probe instead of re-reading"
+                        .into(),
+                );
+            }
+            if self.evidence_slices_per_id.get(&id).copied().unwrap_or(0)
+                >= Self::MAX_SLICES_PER_EVIDENCE
+            {
+                return Some(format!(
+                    "evidence {id} already sliced {} times; use the digest in context and emit a new probe",
+                    Self::MAX_SLICES_PER_EVIDENCE
+                ));
+            }
+        }
+        if self.repeat_counts.get(dedup_key).copied().unwrap_or(0) >= 2 {
+            return Some(
+                "identical tool call already repeated; change hypothesis, target, or payload class"
+                    .into(),
+            );
+        }
+        None
+    }
+
+    fn record_repeat(&mut self, dedup_key: &str) {
+        *self.repeat_counts.entry(dedup_key.to_string()).or_insert(0) += 1;
+        self.progress_score -= 1;
+    }
+
+    /// Record an executed envelope; returns true when it is novel
+    /// progress (not a re-read/repeat), and an optional rotation
+    /// nudge when a class just entered cooldown.
+    fn record(
+        &mut self,
+        tool: &str,
+        arguments: &str,
+        envelope: &CompactToolResult,
+        step: u64,
+    ) -> (bool, Option<String>) {
+        if tool == "evidence_slice" {
+            self.evidence_slices_total += 1;
+            let args: serde_json::Value =
+                serde_json::from_str(arguments).unwrap_or(serde_json::Value::Null);
+            let id = args
+                .get("evidence_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            *self.evidence_slices_per_id.entry(id.clone()).or_insert(0) += 1;
+            self.evidence_slice_keys.insert(format!(
+                "{id}:{}:{}",
+                args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1),
+                args.get("contains").and_then(|v| v.as_str()).unwrap_or("")
+            ));
+            return (false, None);
+        }
+        let signature = format!(
+            "{}:{}:{}:{}",
+            tool,
+            envelope.target.as_deref().unwrap_or(""),
+            envelope.status.as_str(),
+            envelope.summary.chars().take(120).collect::<String>()
+        );
+        let novel = self.seen_signatures.insert(signature);
+        let proof_signal = contains_flag(&envelope.summary)
+            || contains_flag(&envelope.data.to_string())
+            || ["vulnerable", "confirmed", "proof", "flag{"]
+                .iter()
+                .any(|k| envelope.summary.to_ascii_lowercase().contains(k));
+        if novel && envelope.status == Status::Ok {
+            self.progress_score += if proof_signal { 5 } else { 1 };
+            let line = format!(
+                "{} {} {}",
+                tool,
+                envelope.evidence_id.as_deref().unwrap_or("-"),
+                envelope.summary.chars().take(90).collect::<String>()
+            );
+            if !self.evidence_digest.contains(&line) {
+                self.evidence_digest.push(line);
+                if self.evidence_digest.len() > 4 {
+                    self.evidence_digest.remove(0);
+                }
+            }
+        }
+        let mut nudge = None;
+        if let Some(class) = class_of(tool) {
+            if proof_signal {
+                self.class_attempts.remove(class);
+                self.class_cooldown_until.remove(class);
+            } else {
+                let attempts = {
+                    let a = self.class_attempts.entry(class).or_insert(0);
+                    *a += 1;
+                    *a
+                };
+                if attempts >= Self::CLASS_ATTEMPT_LIMIT {
+                    self.class_cooldown_until
+                        .insert(class, step + Self::CLASS_COOLDOWN_STEPS);
+                    self.class_attempts.insert(class, 0);
+                    nudge = Some(format!(
+                        "Hypothesis rotation: class {class} failed {attempts} attempts without proof and is on cooldown. Record the negative result, then test a different class next."
+                    ));
+                }
+            }
+        }
+        (novel && envelope.status == Status::Ok, nudge)
+    }
 }
 
 fn slim_schema(spec: &rustysec_tools::ToolSpec) -> ToolSchema {
@@ -1265,6 +1489,7 @@ impl<'a> Agent<'a> {
         let mut pending_nudge: Option<String> = None;
         let mut engage_continuations = 0u64;
         let mut steps_since_progress = 0u64;
+        let mut engage_guard = EngageGuard::default();
         let mut require_tool_next = false;
         let action_task = !guided && action_shaped(prompt, &classification);
         // Deterministic hard-stop detail (budget/context), if any.
@@ -1527,17 +1752,19 @@ impl<'a> Agent<'a> {
                         );
                     }
                 }
-                let helpers = engage_helpers(&signal, steps);
+                let helpers = engage_guard.helpers(&signal, steps);
                 let mut set: std::collections::HashSet<String> = [
                     "http_request",
                     "http_probe_set",
                     "auth_login",
-                    "evidence_slice",
                     "hypothesis_record",
                 ]
                 .iter()
                 .map(|x| x.to_string())
                 .collect();
+                if !engage_guard.evidence_budget_exhausted() {
+                    set.insert("evidence_slice".to_string());
+                }
                 for h in &helpers {
                     set.insert(h.to_string());
                 }
@@ -1554,8 +1781,9 @@ impl<'a> Agent<'a> {
                     .map(slim_schema)
                     .collect();
                 engage_hint = Some(format!(
-                    "Goal not reached. Suggested helpers: {}. Prefer a class helper/http_probe_set over evidence_slice; record hypothesis; continue until flag/proof or cap.",
-                    helpers.join(", ")
+                    "Goal not reached. Suggested helpers: {}. Prefer a class helper/http_probe_set over evidence_slice; record hypothesis; continue until flag/proof or cap.{}",
+                    helpers.join(", "),
+                    engage_guard.digest_hint()
                 ));
             }
             // Budgeted assembly (plan §7): selection/compression under
@@ -1911,9 +2139,50 @@ impl<'a> Agent<'a> {
                         .and_then(|args| self.gate.normalized_args(&proposal.name, &args))
                         .unwrap_or_else(|| canonical_args(&proposal.arguments))
                 );
+                if self.config.engage
+                    && let Some(reason) = engage_guard.precheck(
+                        &proposal.name,
+                        &proposal.arguments,
+                        &dedup_key,
+                        steps,
+                    )
+                {
+                    // Anti-loop block: deterministic, not a policy
+                    // failure — the model must rotate, not stop.
+                    blocked_calls += 1;
+                    let envelope = CompactToolResult::blocked(
+                        &proposal.name,
+                        None,
+                        ErrorCode::Validation,
+                        &format!("Blocked (engage anti-loop): {reason}"),
+                    );
+                    emit(
+                        on_event,
+                        &AgentEvent::ToolResult {
+                            envelope: Box::new(envelope.clone()),
+                            approval_decision: None,
+                        },
+                    );
+                    memory
+                        .ledger
+                        .push(format!("{} -> anti-loop blocked: {reason}", proposal.name));
+                    transcript.push(TranscriptEntry::Tool {
+                        call_id: proposal.id.clone(),
+                        envelope: Box::new(envelope),
+                    });
+                    pending_nudge = Some(format!(
+                        "Anti-loop guard blocked {}: {reason}. Emit a different typed tool call now (new class helper or new hypothesis).",
+                        proposal.name
+                    ));
+                    require_tool_next = true;
+                    continue;
+                }
                 if self.config.optimization != OptimizationProfile::Baseline
                     && let Some((cached, at, args_redacted)) = dedup.get(&dedup_key).cloned()
                 {
+                    if self.config.engage {
+                        engage_guard.record_repeat(&dedup_key);
+                    }
                     cache_hits += 1;
                     let mut envelope = cached.clone();
                     envelope.cached = true;
@@ -1973,9 +2242,22 @@ impl<'a> Agent<'a> {
                     envelope: Box::new(envelope.clone()),
                 });
 
+                if self.config.engage {
+                    let (novel, rotation_nudge) =
+                        engage_guard.record(&proposal.name, &proposal.arguments, &envelope, steps);
+                    if novel {
+                        step_progress = true;
+                    }
+                    if let Some(nudge) = rotation_nudge {
+                        memory.ledger.push(nudge.clone());
+                        pending_nudge = Some(nudge);
+                    }
+                }
                 match envelope.status {
                     Status::Ok => {
-                        step_progress = true;
+                        if !self.config.engage {
+                            step_progress = true;
+                        }
                         let args_redacted =
                             serde_json::from_str::<serde_json::Value>(&proposal.arguments)
                                 .unwrap_or(serde_json::Value::Null);
@@ -2033,7 +2315,12 @@ impl<'a> Agent<'a> {
                 steps_since_progress = 0;
             } else {
                 no_progress_steps += 1;
-                if no_progress_steps >= 3 {
+                steps_since_progress += 1;
+                // Engage gets more room to rotate classes before the
+                // no-progress stop; anti-loop blocks already force
+                // rotation each step.
+                let limit = if self.config.engage { 8 } else { 3 };
+                if no_progress_steps >= limit {
                     termination = TerminationReason::NoProgress;
                     break 'outer;
                 }
@@ -3532,9 +3819,83 @@ mod tests {
     fn engage_helpers_from_signals_and_rotation() {
         assert!(engage_helpers("upload form multipart", 1).contains(&"upload_probe"));
         assert!(engage_helpers("login page user profile id=3", 1).contains(&"sqli_probe"));
-        assert!(engage_helpers("opaque", 2).contains(&"xss_probe"));
+        // Rotation: across steps every class gets advertised.
+        let mut seen = std::collections::HashSet::new();
+        for step in 1..=12 {
+            for h in engage_helpers("opaque", step) {
+                seen.insert(h);
+            }
+        }
+        assert!(seen.len() >= 8, "rotation covers classes: {seen:?}");
         assert!(contains_flag("found FLAG{abc123} ok"));
         assert!(!contains_flag("no flag yet"));
+    }
+
+    #[test]
+    fn engage_guard_caps_evidence_slice_rereads() {
+        let mut guard = EngageGuard::default();
+        let args = r#"{"evidence_id":"ev1","start_line":1}"#;
+        let env = CompactToolResult::blocked("evidence_slice", None, ErrorCode::Validation, "x");
+        assert!(guard.precheck("evidence_slice", args, "k1", 1).is_none());
+        guard.record("evidence_slice", args, &env, 1);
+        // Exact slice repeat blocked.
+        assert!(guard.precheck("evidence_slice", args, "k1", 2).is_some());
+        // Second distinct slice of same evidence allowed, third not.
+        let args2 = r#"{"evidence_id":"ev1","start_line":50}"#;
+        assert!(guard.precheck("evidence_slice", args2, "k2", 2).is_none());
+        guard.record("evidence_slice", args2, &env, 2);
+        let args3 = r#"{"evidence_id":"ev1","start_line":90}"#;
+        assert!(guard.precheck("evidence_slice", args3, "k3", 3).is_some());
+        // Total budget: fill to cap with distinct evidence.
+        for i in 0..8 {
+            let a = format!(r#"{{"evidence_id":"evx{i}","start_line":1}}"#);
+            guard.record("evidence_slice", &a, &env, 3);
+        }
+        assert!(guard.evidence_budget_exhausted());
+        assert!(
+            guard
+                .precheck("evidence_slice", r#"{"evidence_id":"new"}"#, "k9", 4)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn engage_guard_rotates_failed_class_and_blocks_repeats() {
+        let mut guard = EngageGuard::default();
+        let env = CompactToolResult::blocked("sqli_probe", None, ErrorCode::Validation, "no");
+        let mut nudge = None;
+        for step in 1..=3 {
+            let (_, n) = guard.record("sqli_probe", "{}", &env, step);
+            nudge = n.or(nudge);
+        }
+        assert!(nudge.is_some(), "cooldown nudge after 3 failed attempts");
+        assert!(guard.precheck("sqli_probe", "{}", "ks", 4).is_some());
+        assert!(
+            !guard
+                .helpers("login sql database", 4)
+                .contains(&"sqli_probe")
+        );
+        // Cooldown expires.
+        assert!(guard.precheck("sqli_probe", "{}", "ks", 10).is_none());
+        // Identical-call repeats blocked after two dedup hits.
+        guard.record_repeat("same");
+        assert!(guard.precheck("http_request", "{}", "same", 4).is_none());
+        guard.record_repeat("same");
+        assert!(guard.precheck("http_request", "{}", "same", 4).is_some());
+    }
+
+    #[test]
+    fn engage_guard_progress_only_on_novel_signatures() {
+        let mut guard = EngageGuard::default();
+        let mut env = CompactToolResult::blocked("http_request", None, ErrorCode::Validation, "x");
+        env.status = Status::Ok;
+        env.summary = "200 home".into();
+        env.evidence_id = Some("ev9".into());
+        let (novel, _) = guard.record("http_request", "{}", &env, 1);
+        assert!(novel);
+        let (novel2, _) = guard.record("http_request", "{}", &env, 2);
+        assert!(!novel2, "same signature is not progress");
+        assert!(guard.digest_hint().contains("ev9"));
     }
 
     #[tokio::test]
