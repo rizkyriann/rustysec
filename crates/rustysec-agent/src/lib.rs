@@ -309,7 +309,16 @@ impl WorkingMemory {
             }
         }
         if !self.evidence_ids.is_empty() {
-            out.push_str(&format!("Evidence: {}\n", self.evidence_ids.join(", ")));
+            out.push_str(&format!(
+                "Evidence: {}\n",
+                self.evidence_ids
+                    .iter()
+                    .rev()
+                    .take(6)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
         }
         if out.is_empty() {
             out.push_str("(empty)");
@@ -1545,7 +1554,7 @@ impl<'a> Agent<'a> {
                     .map(slim_schema)
                     .collect();
                 engage_hint = Some(format!(
-                    "Goal not reached. Suggested next helpers from signals/rotation: {}. Use a helper or http_probe_set; record hypothesis; continue until flag/proof or cap.",
+                    "Goal not reached. Suggested helpers: {}. Prefer a class helper/http_probe_set over evidence_slice; record hypothesis; continue until flag/proof or cap.",
                     helpers.join(", ")
                 ));
             }

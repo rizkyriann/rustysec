@@ -1023,7 +1023,7 @@ fn collapsed_envelope_line(envelope: &CompactToolResult) -> String {
         "[earlier tool result] {} {} {} evidence={}",
         envelope.tool,
         envelope.status.as_str(),
-        envelope.summary,
+        envelope.summary.chars().take(140).collect::<String>(),
         envelope.evidence_id.as_deref().unwrap_or("none")
     )
 }
@@ -1040,9 +1040,18 @@ fn transcript_messages(
         .iter()
         .filter(|e| matches!(e, TranscriptEntry::Tool { .. }))
         .count();
-    let mut tool_seen = 0usize;
     let mut messages = Vec::new();
-    for entry in transcript {
+    let visible: &[TranscriptEntry] = if slim && transcript.len() > 10 {
+        &transcript[transcript.len() - 10..]
+    } else {
+        transcript
+    };
+    // tool_seen must count from the full transcript for recency.
+    let mut tool_seen = transcript[..transcript.len() - visible.len()]
+        .iter()
+        .filter(|e| matches!(e, TranscriptEntry::Tool { .. }))
+        .count();
+    for entry in visible {
         match entry {
             TranscriptEntry::Assistant { text, tool_calls } => {
                 let text = if slim {
@@ -1050,7 +1059,19 @@ fn transcript_messages(
                 } else {
                     text.clone()
                 };
-                messages.push(Message::assistant_tool_calls(text, tool_calls.clone()));
+                let calls = if slim {
+                    tool_calls
+                        .iter()
+                        .map(|c| rustysec_providers::ToolCallProposal {
+                            id: c.id.clone(),
+                            name: c.name.clone(),
+                            arguments: c.arguments.chars().take(220).collect(),
+                        })
+                        .collect()
+                } else {
+                    tool_calls.clone()
+                };
+                messages.push(Message::assistant_tool_calls(text, calls));
             }
             TranscriptEntry::Tool { call_id, envelope } => {
                 tool_seen += 1;
