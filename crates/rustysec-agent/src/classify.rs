@@ -16,8 +16,10 @@ pub struct Classification {
 fn looks_like_path(prompt: &str) -> bool {
     prompt.split_whitespace().any(|word| {
         let w = word.trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';'));
-        (w.starts_with("./") || w.starts_with("../") || w.starts_with('/'))
-            || (w.contains('/') && w.contains('.'))
+        // URLs are network targets, not filesystem paths.
+        !w.contains("://")
+            && ((w.starts_with("./") || w.starts_with("../") || w.starts_with('/'))
+                || (w.contains('/') && w.contains('.')))
     })
 }
 

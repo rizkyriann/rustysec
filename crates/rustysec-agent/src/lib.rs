@@ -333,6 +333,7 @@ fn narrates_approval(content: &str) -> bool {
         "approval needed",
         "approval required",
         "please approve",
+        "do you approve",
         "please confirm approval",
         "requesting approval",
         "need your approval",
