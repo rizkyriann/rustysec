@@ -605,25 +605,32 @@ impl Tool for SmugglingProbe {
                 {
                     return ToolOutcome::error(ErrorCode::Scope, "out of scope");
                 }
+                // SS-6: required research headers ride every raw
+                // variant head (framing lines unchanged).
+                let required_lines: String = ctx
+                    .effective_required_headers()
+                    .iter()
+                    .map(|h| format!("{}: {}\r\n", h.name, h.value))
+                    .collect();
                 let probes = [
                     (
                         "baseline",
                         format!(
-                            "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                            "GET {} HTTP/1.1\r\nHost: {}\r\n{required_lines}Connection: close\r\n\r\n",
                             p.path, p.host
                         ),
                     ),
                     (
                         "cl.te",
                         format!(
-                            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Length: 13\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\nSMUGGLED",
+                            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Length: 13\r\nTransfer-Encoding: chunked\r\n{required_lines}Connection: close\r\n\r\n0\r\n\r\nSMUGGLED",
                             p.path, p.host
                         ),
                     ),
                     (
                         "te.cl",
                         format!(
-                            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n8\r\nSMUGGLED\r\n0\r\n\r\n",
+                            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n{required_lines}Connection: close\r\n\r\n8\r\nSMUGGLED\r\n0\r\n\r\n",
                             p.path, p.host
                         ),
                     ),

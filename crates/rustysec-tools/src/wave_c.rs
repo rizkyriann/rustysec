@@ -635,19 +635,29 @@ fn run_dalfox(adapter: &Adapter, validated: &ValidatedDalfox, ctx: &ToolContext)
             argv.push(exclusion.clone());
         }
     }
-    // DX-13 argv injection (disclosed in approval + envelope).
-    if let Some(material) = &adapter.settings.auth {
-        for (name, value) in material.header_pairs() {
+    // DX-13 argv injection (disclosed in approval + envelope),
+    // merged with SS-6 required research headers (required wins).
+    {
+        let required = ctx.effective_required_headers();
+        let auth_pairs: Vec<(&str, &str)> = adapter
+            .settings
+            .auth
+            .as_ref()
+            .map(|m| m.header_pairs())
+            .unwrap_or_default();
+        for (name, value) in crate::required_headers::merged_pairs(auth_pairs, &required) {
             if name.eq_ignore_ascii_case("cookie") {
                 argv.push("--cookies".into());
-                argv.push(value.to_string());
+                argv.push(value);
             } else {
                 argv.push("-H".into());
                 argv.push(format!("{name}: {value}"));
             }
         }
-        argv.push("--on-session-loss".into());
-        argv.push("abort".into());
+        if adapter.settings.auth.is_some() {
+            argv.push("--on-session-loss".into());
+            argv.push("abort".into());
+        }
     }
     let argv_refs: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
     let out = match run_argv(

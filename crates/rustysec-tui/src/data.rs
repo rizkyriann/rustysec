@@ -197,10 +197,72 @@ pub struct ScopeData {
     pub exclusions: Vec<String>,
     pub allowed_risk_classes: Vec<String>,
     pub rate_limit_per_target_per_minute: Option<u64>,
+    pub engagement_type: Option<String>,
+    pub platform: Option<String>,
+    /// Required research headers (name, value). Values are the
+    /// operator's own research identity, needed to prefill the
+    /// Scope Setup form; panels render names only.
+    pub required_headers: Vec<(String, String)>,
+    pub required_user_agent: Option<String>,
     pub hash: String,
     /// The matcher itself: the scope-test input calls
     /// `NetworkScope::verdict`, the same code the gate uses.
     pub scope: NetworkScope,
+}
+
+impl ScopeData {
+    pub fn from_scope(scope: &NetworkScope, source: Option<String>) -> ScopeData {
+        let program = scope.program.as_ref();
+        ScopeData {
+            name: scope.name.clone(),
+            source,
+            allowlist: scope.allowlist_raw().to_vec(),
+            exclusions: scope.exclusions_raw().to_vec(),
+            allowed_risk_classes: scope
+                .allowed_risk_classes
+                .iter()
+                .map(|c| c.as_str().to_string())
+                .collect(),
+            rate_limit_per_target_per_minute: scope.rate_limit_per_target_per_minute,
+            engagement_type: scope.engagement_type.clone(),
+            platform: program.and_then(|p| p.platform.clone()),
+            required_headers: program
+                .map(|p| {
+                    p.required_headers
+                        .iter()
+                        .map(|h| (h.name.clone(), h.value.clone()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            required_user_agent: program.and_then(|p| p.required_user_agent.clone()),
+            hash: scope.hash.clone(),
+            scope: scope.clone(),
+        }
+    }
+}
+
+/// Scope Setup step-5 preview from the backend (Phase A
+/// `preview_scope`): rendered TOML + semantic diff (header names
+/// only in the diff). The rendered TOML is the operator's own
+/// file content, shown for explicit confirmation before save.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ScopePreviewData {
+    pub path: String,
+    pub rendered: String,
+    pub diff_text: String,
+    pub hash: String,
+    pub warnings: Vec<String>,
+}
+
+impl std::fmt::Debug for ScopePreviewData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Rendered TOML may carry required-header values.
+        f.debug_struct("ScopePreviewData")
+            .field("path", &self.path)
+            .field("rendered", &"[redacted]")
+            .field("hash", &self.hash)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -318,20 +380,9 @@ impl Loader {
     }
 
     pub fn scope_data(&self) -> Option<ScopeData> {
-        self.scope.as_ref().map(|scope| ScopeData {
-            name: scope.name.clone(),
-            source: self.scope_source.clone(),
-            allowlist: scope.allowlist_raw().to_vec(),
-            exclusions: scope.exclusions_raw().to_vec(),
-            allowed_risk_classes: scope
-                .allowed_risk_classes
-                .iter()
-                .map(|c| c.as_str().to_string())
-                .collect(),
-            rate_limit_per_target_per_minute: scope.rate_limit_per_target_per_minute,
-            hash: scope.hash.clone(),
-            scope: scope.clone(),
-        })
+        self.scope
+            .as_ref()
+            .map(|scope| ScopeData::from_scope(scope, self.scope_source.clone()))
     }
 
     pub fn load_dashboard(&self) -> Result<DashboardData, String> {

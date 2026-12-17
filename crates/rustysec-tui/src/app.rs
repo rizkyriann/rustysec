@@ -8,7 +8,8 @@
 use crate::bridge::{AgentUiEvent, SubmitRequest};
 use crate::data::{
     AuthRow, DashboardData, DataPatch, EngagementData, ProofView, ProviderModelList,
-    ProviderSetupData, ReportPreview, ScopeData, SessionDetail, Snapshot, ToolRow,
+    ProviderSetupData, ReportPreview, ScopeData, ScopePreviewData, SessionDetail, Snapshot,
+    ToolRow,
 };
 use crate::keys::{Action, Keymap, approval};
 use crate::sanitize::{sanitize_delta, sanitize_line, sanitize_text};
@@ -326,6 +327,17 @@ pub enum ActionRequest {
     /// Dashboard Provider Setup: delete the credential file
     /// (destructive confirm; env override is unaffected).
     ProviderRemoveKey,
+    /// Dashboard Scope Setup step 5: Phase A preview (rendered
+    /// TOML + semantic diff) for the form draft. Nothing written.
+    ScopePreview {
+        draft: ScopeSetupDraft,
+    },
+    /// Dashboard Scope Setup step 5 Enter: confirmed save via the
+    /// Phase A writer (backup + atomic 0600). The saved scope
+    /// becomes active for the next TUI submit without restart.
+    ScopeSave {
+        draft: ScopeSetupDraft,
+    },
 }
 
 impl std::fmt::Debug for ActionRequest {
@@ -347,6 +359,15 @@ impl std::fmt::Debug for ActionRequest {
                 .field("base_url", base_url)
                 .field("api_key", &api_key.as_ref().map(|_| "[REDACTED]"))
                 .finish(),
+            // Required-header values never reach Debug output.
+            ActionRequest::ScopePreview { draft } => f
+                .debug_struct("ScopePreview")
+                .field("draft", &draft.redacted_debug())
+                .finish(),
+            ActionRequest::ScopeSave { draft } => f
+                .debug_struct("ScopeSave")
+                .field("draft", &draft.redacted_debug())
+                .finish(),
             other => {
                 let name = match other {
                     ActionRequest::SessionResume { .. } => "SessionResume",
@@ -366,7 +387,9 @@ impl std::fmt::Debug for ActionRequest {
                     ActionRequest::DeepCoverage { .. } => "DeepCoverage",
                     ActionRequest::ProviderRemoveKey => "ProviderRemoveKey",
                     ActionRequest::ProviderSave { .. }
-                    | ActionRequest::ProviderFetchModels { .. } => {
+                    | ActionRequest::ProviderFetchModels { .. }
+                    | ActionRequest::ScopePreview { .. }
+                    | ActionRequest::ScopeSave { .. } => {
                         unreachable!()
                     }
                 };
@@ -503,6 +526,269 @@ impl ProviderForm {
     }
 }
 
+/// Scope Setup draft transported to the backend (SS-8). Flat
+/// strings/vecs so `ActionRequest` stays `Eq`; the backend turns
+/// it into the Phase A `ScopeDraft` (merging program fields the
+/// form does not expose) and runs preview/write there. Empty
+/// string = unset for name/platform/type/user-agent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScopeSetupDraft {
+    pub name: String,
+    pub platform: String,
+    pub engagement_type: String,
+    pub allowlist: Vec<String>,
+    pub exclusions: Vec<String>,
+    pub rate_limit_per_target_per_minute: Option<u64>,
+    pub allowed_risk_classes: Vec<String>,
+    /// (name, value) required research headers.
+    pub required_headers: Vec<(String, String)>,
+    pub required_user_agent: String,
+}
+
+impl ScopeSetupDraft {
+    fn redacted_debug(&self) -> String {
+        format!(
+            "ScopeSetupDraft {{ name: {:?}, allowlist: {:?}, headers: {:?} }}",
+            self.name,
+            self.allowlist,
+            self.required_headers
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .collect::<Vec<_>>()
+        )
+    }
+
+    /// The Phase A model this draft represents (form-side live
+    /// validation; the backend re-derives and merges on save).
+    pub fn to_scope_draft(&self) -> rustysec_tools::scope_writer::ScopeDraft {
+        use rustysec_core::methodology::{ProgramRules, RequiredHeader};
+        let opt = |s: &str| {
+            let s = s.trim().to_string();
+            (!s.is_empty()).then_some(s)
+        };
+        let platform = opt(&self.platform).map(|p| p.to_ascii_lowercase().replace(' ', "-"));
+        let user_agent = opt(&self.required_user_agent);
+        let program =
+            if platform.is_some() || !self.required_headers.is_empty() || user_agent.is_some() {
+                Some(ProgramRules {
+                    platform,
+                    required_headers: self
+                        .required_headers
+                        .iter()
+                        .map(|(name, value)| RequiredHeader {
+                            name: name.clone(),
+                            value: value.clone(),
+                        })
+                        .collect(),
+                    required_user_agent: user_agent,
+                    ..Default::default()
+                })
+            } else {
+                None
+            };
+        rustysec_tools::scope_writer::ScopeDraft {
+            name: opt(&self.name),
+            allowlist: self.allowlist.clone(),
+            exclusions: self.exclusions.clone(),
+            allowed_risk_classes: self.allowed_risk_classes.clone(),
+            rate_limit_per_target_per_minute: self.rate_limit_per_target_per_minute,
+            engagement_type: opt(&self.engagement_type),
+            program,
+        }
+    }
+
+    /// SS-13: broad entries only in explicit lab mode.
+    pub fn validate_options(&self) -> rustysec_tools::scope_writer::ValidateOptions {
+        rustysec_tools::scope_writer::ValidateOptions {
+            allow_broad_lab_entries: self.engagement_type.trim() == "lab",
+        }
+    }
+}
+
+pub const SCOPE_ENGAGEMENT_TYPES: [&str; 6] = [
+    "bug-bounty",
+    "red-team",
+    "pentest",
+    "internal-audit",
+    "lab",
+    "learn",
+];
+
+pub const SCOPE_RISK_CLASSES: [&str; 6] = [
+    "read-only",
+    "network-passive",
+    "network-active",
+    "intrusive",
+    "filesystem-write",
+    "shell-template",
+];
+
+/// Dashboard Scope Setup form (SS-8), five steps mirroring
+/// Provider Setup: (1) name/platform/engagement type,
+/// (2) allowlist/exclusions one entry per line with live
+/// validation, (3) rate + risk classes, (4) required research
+/// headers + User-Agent, (5) preview TOML + diff, Enter saves.
+/// Debug redacts header text (values are research identity).
+#[derive(Clone)]
+pub struct ScopeForm {
+    /// 1..=5.
+    pub step: u8,
+    /// Focused field within the step.
+    pub field: usize,
+    pub name: String,
+    pub platform: String,
+    pub engagement_type: String,
+    pub allowlist_text: String,
+    pub exclusions_text: String,
+    pub rate_text: String,
+    /// (risk class, selected); none selected = all classes.
+    pub risk: Vec<(String, bool)>,
+    pub risk_idx: usize,
+    /// One `Name: value` per line.
+    pub headers_text: String,
+    pub user_agent: String,
+    pub message: Option<String>,
+    pub preview: Option<ScopePreviewData>,
+    pub preview_scroll: usize,
+}
+
+impl std::fmt::Debug for ScopeForm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScopeForm")
+            .field("step", &self.step)
+            .field("name", &self.name)
+            .field("allowlist_text", &self.allowlist_text)
+            .field("headers_text", &"[redacted]")
+            .finish_non_exhaustive()
+    }
+}
+
+fn text_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+impl ScopeForm {
+    pub fn field_count(&self) -> usize {
+        match self.step {
+            1 => 3,
+            2..=4 => 2,
+            _ => 0,
+        }
+    }
+
+    /// Parse the form into a transport draft. Header/rate parse
+    /// errors are returned per line so the form can show them
+    /// live instead of failing at save.
+    pub fn to_draft(&self) -> Result<ScopeSetupDraft, Vec<String>> {
+        let mut errors = Vec::new();
+        let rate = if self.rate_text.trim().is_empty() {
+            None
+        } else {
+            match self.rate_text.trim().parse::<u64>() {
+                Ok(rate) => Some(rate),
+                Err(_) => {
+                    errors.push(format!(
+                        "rate '{}' is not a positive integer (requests/minute)",
+                        self.rate_text.trim()
+                    ));
+                    None
+                }
+            }
+        };
+        let mut headers = Vec::new();
+        for (i, line) in self.headers_text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            match line.split_once(':') {
+                Some((name, value)) if !name.trim().is_empty() && !value.trim().is_empty() => {
+                    headers.push((name.trim().to_string(), value.trim().to_string()));
+                }
+                _ => errors.push(format!(
+                    "header line {} '{line}': expected \"Name: value\"",
+                    i + 1
+                )),
+            }
+        }
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        Ok(ScopeSetupDraft {
+            name: self.name.trim().to_string(),
+            platform: self.platform.trim().to_string(),
+            engagement_type: self.engagement_type.trim().to_string(),
+            allowlist: text_lines(&self.allowlist_text),
+            exclusions: text_lines(&self.exclusions_text),
+            rate_limit_per_target_per_minute: rate,
+            allowed_risk_classes: self
+                .risk
+                .iter()
+                .filter(|(_, on)| *on)
+                .map(|(class, _)| class.clone())
+                .collect(),
+            required_headers: headers,
+            required_user_agent: self.user_agent.trim().to_string(),
+        })
+    }
+
+    /// Full live validation: parse errors plus the Phase A
+    /// validator (same entry parser as the gate, SS-4).
+    pub fn validation(&self) -> rustysec_tools::scope_writer::ScopeValidation {
+        match self.to_draft() {
+            Err(errors) => rustysec_tools::scope_writer::ScopeValidation {
+                errors,
+                warnings: Vec::new(),
+            },
+            Ok(draft) => draft.to_scope_draft().validate(draft.validate_options()),
+        }
+    }
+
+    /// Errors that block leaving `step` (other steps' problems
+    /// are shown when reached; step 5 requires everything valid).
+    pub fn step_errors(&self, step: u8) -> Vec<String> {
+        let validation = self.validation();
+        let prefixes: &[&str] = match step {
+            1 => &["engagement_type", "program: invalid platform"],
+            2 => &["allowlist", "exclusions"],
+            3 => &["rate", "allowed_risk_classes"],
+            4 => &["header line", "program"],
+            _ => &[],
+        };
+        if step >= 5 {
+            return validation.errors;
+        }
+        validation
+            .errors
+            .into_iter()
+            .filter(|e| {
+                prefixes.iter().any(|p| e.starts_with(p)) || (step == 1 && e.contains("platform"))
+            })
+            .collect()
+    }
+
+    fn field_value_mut(&mut self) -> Option<&mut String> {
+        match (self.step, self.field) {
+            (1, 0) => Some(&mut self.name),
+            (1, 1) => Some(&mut self.platform),
+            (1, _) => Some(&mut self.engagement_type),
+            (2, 0) => Some(&mut self.allowlist_text),
+            (2, _) => Some(&mut self.exclusions_text),
+            (3, 0) => Some(&mut self.rate_text),
+            (4, 0) => Some(&mut self.headers_text),
+            (4, _) => Some(&mut self.user_agent),
+            _ => None,
+        }
+    }
+
+    fn is_multiline(&self) -> bool {
+        matches!((self.step, self.field), (2, _) | (4, 0))
+    }
+}
+
 /// Destructive-action confirm (§7.4): same discipline as the
 /// approval modal — default Deny, 300 ms arming, Enter/Space and
 /// paste/mouse can never confirm.
@@ -589,6 +875,11 @@ pub enum UiEvent {
         session_id: Option<String>,
         provider: Option<ProviderSetupData>,
         provider_models: Option<ProviderModelList>,
+        /// Scope Setup step-5 preview (preview action only).
+        scope_preview: Option<Box<ScopePreviewData>>,
+        /// Freshly saved scope (save action only): replaces the
+        /// read-only Scope panel + header without restart.
+        scope: Option<Box<ScopeData>>,
         is_error: bool,
     },
 }
@@ -622,6 +913,7 @@ enum InputMode {
     ScopeTest,
     Form,
     ProviderSetup,
+    ScopeSetup,
 }
 
 pub struct App {
@@ -676,6 +968,10 @@ pub struct App {
     pub confirm: Option<ConfirmPrompt>,
     pub form: Option<Form>,
     pub provider_form: Option<ProviderForm>,
+    pub scope_form: Option<ScopeForm>,
+    /// Where Scope Setup saves: the loaded scope's source, else
+    /// `./scope.toml` (SS-11). Updated after a save.
+    pub scope_path: String,
     /// Live budget gauges for the running/last task (part 2).
     pub agent_task_used: u64,
     pub agent_session_used: u64,
@@ -720,6 +1016,11 @@ impl App {
         report_format: String,
         snapshot: Snapshot,
     ) -> App {
+        let scope_path = snapshot
+            .scope
+            .as_ref()
+            .and_then(|s| s.source.clone())
+            .unwrap_or_else(|| "./scope.toml".to_string());
         App {
             screen: Screen::Dashboard,
             header,
@@ -765,6 +1066,8 @@ impl App {
             confirm: None,
             form: None,
             provider_form: None,
+            scope_form: None,
+            scope_path,
             agent_task_used: 0,
             agent_session_used: 0,
             classification_line: None,
@@ -793,6 +1096,13 @@ impl App {
 
     pub fn input_active(&self) -> bool {
         self.input_mode != InputMode::Normal
+    }
+
+    /// SS-8: bug-bounty/lab without a scope is ACTION NEEDED on
+    /// the Dashboard Scope Setup panel (network work is blocked
+    /// until a scope exists).
+    pub fn scope_setup_needed(&self) -> bool {
+        self.scope.is_none() && matches!(self.header.mode.as_str(), "bug-bounty" | "lab")
     }
 
     /// True only while the Agent chat box has keyboard focus
@@ -1028,6 +1338,7 @@ impl App {
                 }
                 self.confirm = None;
                 self.provider_form = None;
+                self.scope_form = None;
                 self.stop_activity();
                 if self.agent_running {
                     effects.push(Effect::CancelTask);
@@ -1053,6 +1364,8 @@ impl App {
                 session_id,
                 provider,
                 provider_models,
+                scope_preview,
+                scope,
                 is_error,
             } => {
                 if self.activity.as_ref().is_some_and(|a| a.is_action) {
@@ -1080,6 +1393,32 @@ impl App {
                         // cleared on dispatch.
                         self.provider_form = None;
                         self.input_mode = InputMode::Normal;
+                    }
+                }
+                if let Some(preview) = scope_preview {
+                    if let Some(form) = &mut self.scope_form {
+                        form.preview = Some(*preview);
+                        form.preview_scroll = 0;
+                        form.message = None;
+                    }
+                } else if let Some(saved) = scope {
+                    // Saved scope is active immediately: read-only
+                    // panel, header, and save path all update; the
+                    // backend binds the next submit to it.
+                    self.header.scope_label =
+                        saved.name.clone().unwrap_or_else(|| "scope".to_string());
+                    if let Some(source) = &saved.source {
+                        self.scope_path = source.clone();
+                    }
+                    self.scope = Some(*saved);
+                    self.scope_verdict = None;
+                    self.scope_form = None;
+                    self.input_mode = InputMode::Normal;
+                } else if self.scope_form.is_some() && is_error {
+                    // Preview/save failed: stay in the form, error
+                    // shown in-form; nothing was written.
+                    if let Some(form) = &mut self.scope_form {
+                        form.message = Some(sanitize_text(&notice));
                     }
                 }
                 if let Some(id) = session_id {
@@ -1404,6 +1743,21 @@ impl App {
                     form.input.push_str(flat.trim());
                 }
             }
+            InputMode::ScopeSetup => {
+                if let Some(form) = &mut self.scope_form {
+                    // Multiline fields keep line breaks (one entry
+                    // per line); single-line fields flatten.
+                    let raw: String = sanitize_text(text).chars().take(8_000).collect();
+                    if form.is_multiline() {
+                        if let Some(value) = form.field_value_mut() {
+                            value.push_str(raw.trim());
+                        }
+                    } else if let Some(value) = form.field_value_mut() {
+                        value.push_str(flat.trim());
+                    }
+                    form.preview = None;
+                }
+            }
             InputMode::ProviderSetup => {
                 if let Some(form) = &mut self.provider_form {
                     let cleaned: String = flat
@@ -1522,6 +1876,7 @@ impl App {
             InputMode::ScopeTest => self.on_scope_key(key),
             InputMode::Form => self.on_form_key(key),
             InputMode::ProviderSetup => self.on_provider_key(key),
+            InputMode::ScopeSetup => self.on_scope_setup_key(key),
             InputMode::Normal => self.on_normal_key(key),
         }
     }
@@ -1888,6 +2243,9 @@ impl App {
                 match (self.screen, c) {
                     (Screen::Dashboard, 'p') => {
                         self.open_provider_form();
+                    }
+                    (Screen::Dashboard, 's') | (Screen::Scope, 's') => {
+                        self.open_scope_form();
                     }
                     (Screen::Report, 'f') => {
                         const FORMATS: [&str; 5] = ["md", "json", "html", "csv", "sarif"];
@@ -2515,6 +2873,349 @@ impl App {
         self.request_action(action, self.last_now_ms)
     }
 
+    fn open_scope_form(&mut self) {
+        let existing = self.scope.as_ref();
+        let engagement_type = existing
+            .and_then(|s| s.engagement_type.clone())
+            .unwrap_or_else(|| match self.header.mode.as_str() {
+                "lab" => "lab".to_string(),
+                "audit" => "internal-audit".to_string(),
+                "learn" => "learn".to_string(),
+                _ => "bug-bounty".to_string(),
+            });
+        let selected_risk: Vec<String> = existing
+            .map(|s| s.allowed_risk_classes.clone())
+            .unwrap_or_default();
+        self.scope_form = Some(ScopeForm {
+            step: 1,
+            field: 0,
+            name: existing.and_then(|s| s.name.clone()).unwrap_or_default(),
+            platform: existing
+                .and_then(|s| s.platform.clone())
+                .unwrap_or_default(),
+            engagement_type,
+            allowlist_text: existing.map(|s| s.allowlist.join("\n")).unwrap_or_default(),
+            exclusions_text: existing
+                .map(|s| s.exclusions.join("\n"))
+                .unwrap_or_default(),
+            rate_text: existing
+                .and_then(|s| s.rate_limit_per_target_per_minute)
+                .map(|r| r.to_string())
+                .unwrap_or_default(),
+            risk: SCOPE_RISK_CLASSES
+                .iter()
+                .map(|class| (class.to_string(), selected_risk.iter().any(|c| c == class)))
+                .collect(),
+            risk_idx: 0,
+            headers_text: existing
+                .map(|s| {
+                    s.required_headers
+                        .iter()
+                        .map(|(n, v)| format!("{n}: {v}"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default(),
+            user_agent: existing
+                .and_then(|s| s.required_user_agent.clone())
+                .unwrap_or_default(),
+            message: None,
+            preview: None,
+            preview_scroll: 0,
+        });
+        self.input_mode = InputMode::ScopeSetup;
+    }
+
+    /// Advance one step if the current step validates; entering
+    /// step 5 dispatches the backend preview (worker + spinner).
+    fn scope_advance(&mut self) -> Vec<Effect> {
+        let Some(form) = &mut self.scope_form else {
+            return Vec::new();
+        };
+        if form.step >= 5 {
+            return Vec::new();
+        }
+        let errors = form.step_errors(form.step);
+        if !errors.is_empty() {
+            form.message = Some(errors.join("\n"));
+            return Vec::new();
+        }
+        form.message = None;
+        form.step += 1;
+        form.field = 0;
+        if form.step == 5 {
+            return self.dispatch_scope_preview();
+        }
+        Vec::new()
+    }
+
+    fn dispatch_scope_preview(&mut self) -> Vec<Effect> {
+        let Some(form) = &mut self.scope_form else {
+            return Vec::new();
+        };
+        let errors = form.step_errors(5);
+        if !errors.is_empty() {
+            form.message = Some(errors.join("\n"));
+            form.step = 4;
+            form.field = 0;
+            return Vec::new();
+        }
+        match form.to_draft() {
+            Ok(draft) => {
+                form.message = Some("building preview (diff vs current file)…".to_string());
+                self.request_action(ActionRequest::ScopePreview { draft }, self.last_now_ms)
+            }
+            Err(errors) => {
+                form.message = Some(errors.join("\n"));
+                Vec::new()
+            }
+        }
+    }
+
+    fn dispatch_scope_save(&mut self) -> Vec<Effect> {
+        let Some(form) = &mut self.scope_form else {
+            return Vec::new();
+        };
+        if form.preview.is_none() {
+            form.message =
+                Some("preview not loaded yet — wait for the diff, then Enter saves".to_string());
+            return Vec::new();
+        }
+        match form.to_draft() {
+            Ok(draft) => {
+                form.message = Some("saving scope (backup + atomic write)…".to_string());
+                self.request_action(ActionRequest::ScopeSave { draft }, self.last_now_ms)
+            }
+            Err(errors) => {
+                form.message = Some(errors.join("\n"));
+                Vec::new()
+            }
+        }
+    }
+
+    fn on_scope_setup_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let step = self.scope_form.as_ref().map(|f| f.step).unwrap_or(1);
+        match key.code {
+            KeyCode::Esc => {
+                if step > 1 {
+                    if let Some(form) = &mut self.scope_form {
+                        form.step -= 1;
+                        form.field = 0;
+                        form.preview = None;
+                        form.message = None;
+                    }
+                } else {
+                    // Cancel: nothing written, file untouched.
+                    self.scope_form = None;
+                    self.input_mode = InputMode::Normal;
+                    self.status_msg = Some("scope setup cancelled (nothing written)".to_string());
+                }
+                Vec::new()
+            }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.scope_form = None;
+                self.input_mode = InputMode::Normal;
+                self.cancel_or_quit()
+            }
+            KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.scope_advance()
+            }
+            KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(form) = &mut self.scope_form
+                    && form.step > 1
+                {
+                    form.step -= 1;
+                    form.field = 0;
+                    form.preview = None;
+                }
+                Vec::new()
+            }
+            KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if step == 5 {
+                    self.dispatch_scope_save()
+                } else {
+                    // Jump to preview when everything validates.
+                    let valid = self
+                        .scope_form
+                        .as_ref()
+                        .is_some_and(|f| f.step_errors(5).is_empty());
+                    if valid {
+                        if let Some(form) = &mut self.scope_form {
+                            form.step = 5;
+                            form.field = 0;
+                        }
+                        self.dispatch_scope_preview()
+                    } else if let Some(form) = &mut self.scope_form {
+                        form.message = Some(form.step_errors(5).join("\n"));
+                        Vec::new()
+                    } else {
+                        Vec::new()
+                    }
+                }
+            }
+            KeyCode::Tab => {
+                let advance = match &mut self.scope_form {
+                    Some(form) if form.step < 5 && form.field + 1 < form.field_count() => {
+                        form.field += 1;
+                        false
+                    }
+                    Some(form) => form.step < 5,
+                    None => false,
+                };
+                if advance {
+                    self.scope_advance()
+                } else {
+                    Vec::new()
+                }
+            }
+            KeyCode::BackTab => {
+                if let Some(form) = &mut self.scope_form {
+                    if form.field > 0 {
+                        form.field -= 1;
+                    } else if form.step > 1 {
+                        form.step -= 1;
+                        form.field = form.field_count().saturating_sub(1);
+                        form.preview = None;
+                    }
+                }
+                Vec::new()
+            }
+            KeyCode::Enter => {
+                let multiline = self.scope_form.as_ref().is_some_and(|f| f.is_multiline());
+                if step == 5 {
+                    self.dispatch_scope_save()
+                } else if multiline {
+                    if let Some(form) = &mut self.scope_form
+                        && let Some(value) = form.field_value_mut()
+                    {
+                        value.push('\n');
+                    }
+                    Vec::new()
+                } else {
+                    // Single-line field: next field, else next step.
+                    let advance = match &mut self.scope_form {
+                        Some(form) if form.field + 1 < form.field_count() => {
+                            form.field += 1;
+                            false
+                        }
+                        Some(_) => true,
+                        None => false,
+                    };
+                    if advance {
+                        self.scope_advance()
+                    } else {
+                        Vec::new()
+                    }
+                }
+            }
+            KeyCode::Down | KeyCode::Up => {
+                if let Some(form) = &mut self.scope_form {
+                    if form.step == 5 {
+                        form.preview_scroll = if key.code == KeyCode::Down {
+                            form.preview_scroll.saturating_add(1)
+                        } else {
+                            form.preview_scroll.saturating_sub(1)
+                        };
+                    } else if form.step == 3 && form.field == 1 {
+                        form.risk_idx = if key.code == KeyCode::Down {
+                            (form.risk_idx + 1).min(form.risk.len().saturating_sub(1))
+                        } else {
+                            form.risk_idx.saturating_sub(1)
+                        };
+                    } else if form.field_count() > 0 {
+                        form.field = if key.code == KeyCode::Down {
+                            (form.field + 1).min(form.field_count() - 1)
+                        } else {
+                            form.field.saturating_sub(1)
+                        };
+                    }
+                }
+                Vec::new()
+            }
+            KeyCode::PageDown | KeyCode::PageUp if step == 5 => {
+                if let Some(form) = &mut self.scope_form {
+                    form.preview_scroll = if key.code == KeyCode::PageDown {
+                        form.preview_scroll.saturating_add(10)
+                    } else {
+                        form.preview_scroll.saturating_sub(10)
+                    };
+                }
+                Vec::new()
+            }
+            KeyCode::Left | KeyCode::Right
+                if step == 1 && self.scope_form.as_ref().is_some_and(|f| f.field == 2) =>
+            {
+                if let Some(form) = &mut self.scope_form {
+                    let cur = SCOPE_ENGAGEMENT_TYPES
+                        .iter()
+                        .position(|t| *t == form.engagement_type.trim())
+                        .unwrap_or(0);
+                    let next = if key.code == KeyCode::Right {
+                        (cur + 1) % SCOPE_ENGAGEMENT_TYPES.len()
+                    } else {
+                        (cur + SCOPE_ENGAGEMENT_TYPES.len() - 1) % SCOPE_ENGAGEMENT_TYPES.len()
+                    };
+                    form.engagement_type = SCOPE_ENGAGEMENT_TYPES[next].to_string();
+                }
+                Vec::new()
+            }
+            KeyCode::Char(' ')
+                if step == 3 && self.scope_form.as_ref().is_some_and(|f| f.field == 1) =>
+            {
+                if let Some(form) = &mut self.scope_form
+                    && let Some((_, on)) = form.risk.get_mut(form.risk_idx)
+                {
+                    *on = !*on;
+                }
+                Vec::new()
+            }
+            KeyCode::Char('j') | KeyCode::Char('k') if step == 5 => {
+                if let Some(form) = &mut self.scope_form {
+                    form.preview_scroll = if key.code == KeyCode::Char('j') {
+                        form.preview_scroll.saturating_add(1)
+                    } else {
+                        form.preview_scroll.saturating_sub(1)
+                    };
+                }
+                Vec::new()
+            }
+            KeyCode::Backspace => {
+                if let Some(form) = &mut self.scope_form
+                    && let Some(value) = form.field_value_mut()
+                {
+                    value.pop();
+                    form.preview = None;
+                }
+                Vec::new()
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(form) = &mut self.scope_form
+                    && let Some(value) = form.field_value_mut()
+                {
+                    value.clear();
+                    form.preview = None;
+                }
+                Vec::new()
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                if let Some(form) = &mut self.scope_form
+                    && !c.is_control()
+                    && let Some(value) = form.field_value_mut()
+                    && value.chars().count() < 8_000
+                {
+                    value.push(c);
+                    form.preview = None;
+                }
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
     fn open_form(&mut self, form: Form) {
         self.form = Some(form);
         self.input_mode = InputMode::Form;
@@ -2539,6 +3240,8 @@ impl App {
             ActionRequest::ProviderFetchModels { .. } => "fetching models from provider",
             ActionRequest::ProviderSave { .. } => "saving provider setup",
             ActionRequest::ProviderRemoveKey => "removing saved API key",
+            ActionRequest::ScopePreview { .. } => "building scope preview",
+            ActionRequest::ScopeSave { .. } => "saving scope setup",
             ActionRequest::FindingValidate { .. } => "validating finding",
             ActionRequest::SessionResume { .. } => "resuming session",
             ActionRequest::ReportExport { .. } | ActionRequest::FindingExport { .. } => {

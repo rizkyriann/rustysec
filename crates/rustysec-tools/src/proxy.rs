@@ -1214,6 +1214,15 @@ fn exchange_upstream(
         headers.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
         headers.push((name.clone(), value.clone()));
     }
+    // SS-6: required research headers are engine-injected on
+    // in-scope forwarded/replayed requests and win collisions
+    // with browser/recorded/auth values.
+    if shared.config.scope.verdict(&req.url).allowed() {
+        for h in crate::required_headers::pairs(shared.config.scope.program.as_ref()) {
+            headers.retain(|(n, _)| !n.eq_ignore_ascii_case(&h.name));
+            headers.push((h.name, h.value));
+        }
+    }
     write_message(
         &mut stream,
         &format!("{} {} HTTP/1.1", req.method, req.path_query),
@@ -1295,12 +1304,33 @@ fn handle_request<W: Write>(
         authority_display(&req.host, req.port, &req.scheme),
         req.path_query
     );
+    // RH-5: required-header values never persist in captures.
+    let required_secrets: Vec<String> =
+        crate::required_headers::pairs(shared.config.scope.program.as_ref())
+            .into_iter()
+            .map(|h| h.value)
+            .collect();
+    let recorded_headers: Vec<(String, String)> = req
+        .head
+        .headers
+        .iter()
+        .map(|(n, v)| {
+            if crate::required_headers::is_required_name(
+                &crate::required_headers::pairs(shared.config.scope.program.as_ref()),
+                n,
+            ) {
+                (n.clone(), "[REDACTED]".to_string())
+            } else {
+                (n.clone(), v.clone())
+            }
+        })
+        .collect();
     let (request_redacted, request_truncated) = redact_message(
         &format!("{} {} HTTP/1.1", req.method, redact_url(&url)),
-        &req.head.headers,
+        &recorded_headers,
         &req.body,
         shared.config.record_cap,
-        &[],
+        &required_secrets,
     );
     let finish = |shared: &Shared,
                   status: u16,
@@ -1314,7 +1344,7 @@ fn handle_request<W: Write>(
             &resp_head.1,
             &resp_head.2,
             shared.config.record_cap,
-            &[],
+            &required_secrets,
         );
         shared.record(CaptureRecord {
             method: req.method.clone(),
@@ -1913,19 +1943,23 @@ pub fn replay(
     };
     let started = Instant::now();
     let up = exchange_upstream(&shared, &parsed, &extra_headers).map_err(|e| e.to_string())?;
+    let required_secrets: Vec<String> = crate::required_headers::pairs(scope.program.as_ref())
+        .into_iter()
+        .map(|h| h.value)
+        .collect();
     let (request_redacted, request_truncated) = redact_message(
         &format!("{} {} HTTP/1.1", req.method, redact_url(&req.url)),
         &req.headers,
         &req.body,
         record_cap,
-        &[],
+        &required_secrets,
     );
     let (response_redacted, response_truncated) = redact_message(
         &up.head.start_line,
         &up.head.headers,
         &up.body,
         record_cap,
-        &[],
+        &required_secrets,
     );
     let capture = CaptureRecord {
         method: req.method.clone(),

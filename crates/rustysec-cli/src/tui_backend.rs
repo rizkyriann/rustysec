@@ -42,7 +42,9 @@ struct BackendState {
 }
 
 pub(crate) struct CliBackend {
-    cli: Arc<Cli>,
+    /// Mutex so Scope Setup save can bind the saved scope path
+    /// for subsequent submits without restarting the TUI (SS-8).
+    cli: Arc<Mutex<Cli>>,
     state: Arc<Mutex<BackendState>>,
     cancel: CancelToken,
     gate_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
@@ -52,7 +54,7 @@ pub(crate) struct CliBackend {
 impl CliBackend {
     pub(crate) fn new(cli: Cli) -> Self {
         CliBackend {
-            cli: Arc::new(cli),
+            cli: Arc::new(Mutex::new(cli)),
             state: Arc::new(Mutex::new(BackendState::default())),
             cancel: CancelToken::new(),
             gate_cancel: Arc::new(Mutex::new(None)),
@@ -183,6 +185,9 @@ impl Backend for CliBackend {
         let running = self.running.clone();
         std::thread::spawn(move || {
             crate::SUPPRESS_STDERR_NOTICES.with(|q| q.set(true));
+            // Snapshot the CLI flags (incl. any scope saved via
+            // Scope Setup) for this submit.
+            let cli = cli.lock().unwrap().for_tui_backend();
             let result = run_submit(
                 &cli,
                 &state,
@@ -231,7 +236,8 @@ impl CliBackend {
         if self.running.load(Ordering::SeqCst) {
             return Err("task running; actions are available when it finishes".to_string());
         }
-        let cli = &self.cli;
+        let mut cli_guard = self.cli.lock().unwrap();
+        let cli = &mut *cli_guard;
         let err = |e: crate::CliError| format!("{} (exit {})", e.message, e.code);
         match action {
             ActionRequest::SessionResume { id } => {
@@ -281,6 +287,8 @@ impl CliBackend {
                     session_id: Some(session.id),
                     provider: None,
                     provider_models: None,
+                    scope_preview: None,
+                    scope: None,
                 })
             }
             ActionRequest::SessionRename { id, title } => {
@@ -291,6 +299,8 @@ impl CliBackend {
                     session_id: None,
                     provider: None,
                     provider_models: None,
+                    scope_preview: None,
+                    scope: None,
                 })
             }
             ActionRequest::SessionArchive { id, archived } => {
@@ -301,6 +311,8 @@ impl CliBackend {
                     session_id: None,
                     provider: None,
                     provider_models: None,
+                    scope_preview: None,
+                    scope: None,
                 })
             }
             ActionRequest::SessionDelete { id, with_findings } => {
@@ -324,6 +336,8 @@ impl CliBackend {
                     session_id: None,
                     provider: None,
                     provider_models: None,
+                    scope_preview: None,
+                    scope: None,
                 })
             }
             ActionRequest::SessionExport { id, out } => {
@@ -334,6 +348,8 @@ impl CliBackend {
                     session_id: None,
                     provider: None,
                     provider_models: None,
+                    scope_preview: None,
+                    scope: None,
                 })
             }
             ActionRequest::FindingStatus {
@@ -356,6 +372,8 @@ impl CliBackend {
                     session_id: None,
                     provider: None,
                     provider_models: None,
+                    scope_preview: None,
+                    scope: None,
                 })
             }
             ActionRequest::FindingExport { format, out } => {
@@ -366,6 +384,8 @@ impl CliBackend {
                     session_id: None,
                     provider: None,
                     provider_models: None,
+                    scope_preview: None,
+                    scope: None,
                 })
             }
             ActionRequest::FindingValidate { id } => {
@@ -379,6 +399,8 @@ impl CliBackend {
                     session_id: None,
                     provider: None,
                     provider_models: None,
+                    scope_preview: None,
+                    scope: None,
                 })
             }
             ActionRequest::AuthForget { label } => {
@@ -391,6 +413,8 @@ impl CliBackend {
                     session_id: None,
                     provider: None,
                     provider_models: None,
+                    scope_preview: None,
+                    scope: None,
                 })
             }
             ActionRequest::IntentApprove { id } => {
@@ -407,6 +431,8 @@ impl CliBackend {
                     session_id: None,
                     provider: None,
                     provider_models: None,
+                    scope_preview: None,
+                    scope: None,
                 })
             }
             ActionRequest::IntentSkip { id } => {
@@ -420,6 +446,8 @@ impl CliBackend {
                     session_id: None,
                     provider: None,
                     provider_models: None,
+                    scope_preview: None,
+                    scope: None,
                 })
             }
             ActionRequest::InterestPauseDecision {
@@ -443,6 +471,8 @@ impl CliBackend {
                     session_id: None,
                     provider: None,
                     provider_models: None,
+                    scope_preview: None,
+                    scope: None,
                 })
             }
             ActionRequest::PushbackPlan { engagement } => {
@@ -465,6 +495,8 @@ impl CliBackend {
                     session_id: None,
                     provider: None,
                     provider_models: None,
+                    scope_preview: None,
+                    scope: None,
                 })
             }
             ActionRequest::DeepCoverage {
@@ -493,6 +525,8 @@ impl CliBackend {
                     session_id: None,
                     provider: None,
                     provider_models: None,
+                    scope_preview: None,
+                    scope: None,
                 })
             }
             ActionRequest::ProviderSave {
@@ -542,6 +576,8 @@ impl CliBackend {
                     session_id: None,
                     provider: Some(crate::provider_setup_data(&status, &reloaded)),
                     provider_models: None,
+                    scope_preview: None,
+                    scope: None,
                 })
             }
             ActionRequest::ProviderFetchModels { base_url, api_key } => {
@@ -590,6 +626,8 @@ impl CliBackend {
                     session_id: None,
                     provider: Some(crate::provider_setup_data(&status, &loaded)),
                     provider_models: Some(provider_models),
+                    scope_preview: None,
+                    scope: None,
                 })
             }
             ActionRequest::ProviderRemoveKey => {
@@ -613,6 +651,82 @@ impl CliBackend {
                     session_id: None,
                     provider: Some(crate::provider_setup_data(&status, &loaded)),
                     provider_models: None,
+                    scope_preview: None,
+                    scope: None,
+                })
+            }
+            ActionRequest::ScopePreview { draft } => {
+                let draft = draft.to_scope_draft();
+                let (path, preview) = crate::scope_cli::tui_scope_preview(cli, &draft)?;
+                Ok(ActionOutcome {
+                    notice: format!(
+                        "scope preview ready for {} (hash {}) · Enter saves",
+                        path.display(),
+                        &preview.hash[..12.min(preview.hash.len())]
+                    ),
+                    refresh: None,
+                    session_id: None,
+                    provider: None,
+                    provider_models: None,
+                    scope_preview: Some(Box::new(rustysec_tui::ScopePreviewData {
+                        path: path.display().to_string(),
+                        rendered: preview.rendered,
+                        diff_text: preview.diff.render_text(),
+                        hash: preview.hash,
+                        warnings: preview.diff.warnings,
+                    })),
+                    scope: None,
+                })
+            }
+            ActionRequest::ScopeSave { draft } => {
+                let draft = draft.to_scope_draft();
+                let saved = crate::scope_cli::tui_scope_save(cli, &draft)?;
+                // Active for subsequent submits without restart:
+                // bind the path and drop the prepared context so
+                // the next submit re-prepares under the new scope
+                // (fresh session; the old one stays in storage and
+                // its scope-hash binding is untouched, SS-14).
+                cli.scope = Some(saved.path.clone());
+                {
+                    let mut state = self.state.lock().unwrap();
+                    if let Some(ctx) = state.ctx.take() {
+                        finish_chat_session(&ctx, &Ok(0));
+                    }
+                    state.profile = None;
+                    state.pending_session = None;
+                    state.current_session = None;
+                }
+                Ok(ActionOutcome {
+                    notice: format!(
+                        "scope {} {} (hash {} -> {}){} · active for the next submit (new session, no restart){}",
+                        if saved.changed { "saved" } else { "unchanged" },
+                        saved.path.display(),
+                        saved
+                            .old_hash
+                            .as_deref()
+                            .map(|h| &h[..12.min(h.len())])
+                            .unwrap_or("(new)"),
+                        &saved.new_hash[..12.min(saved.new_hash.len())],
+                        saved
+                            .backup
+                            .as_ref()
+                            .map(|b| format!(" · backup {}", b.display()))
+                            .unwrap_or_default(),
+                        saved
+                            .audit_warning
+                            .as_ref()
+                            .map(|w| format!(" · warning: {w}"))
+                            .unwrap_or_default()
+                    ),
+                    refresh: None,
+                    session_id: None,
+                    provider: None,
+                    provider_models: None,
+                    scope_preview: None,
+                    scope: Some(Box::new(rustysec_tui::ScopeData::from_scope(
+                        &saved.scope,
+                        Some(saved.path.display().to_string()),
+                    ))),
                 })
             }
             ActionRequest::ReportExport {
@@ -626,6 +740,8 @@ impl CliBackend {
                 session_id: None,
                 provider: None,
                 provider_models: None,
+                scope_preview: None,
+                scope: None,
             }),
         }
     }
@@ -672,6 +788,36 @@ fn run_submit(
     };
 
     let mut state = state.lock().unwrap();
+    // SS-12: first-submit scope guidance before provider
+    // construction (zero LLM tokens, works without an API key).
+    // Once a context exists, run_agent_task applies the same
+    // guidance with session checkpointing.
+    if profile == Profile::Chat
+        && state.ctx.is_none()
+        && let Ok(Some(text)) = crate::scope_cli::early_scope_guidance(cli, None, &prompt)
+    {
+        let session_id = state
+            .current_session
+            .clone()
+            .unwrap_or_else(|| "scope-guidance".to_string());
+        sink.send(AgentUiEvent::Started {
+            session_id: session_id.clone(),
+            notice: "[deterministic scope guidance · zero LLM tokens]".to_string(),
+        });
+        sink.send(AgentUiEvent::AssistantDelta(text));
+        sink.send(AgentUiEvent::Finished {
+            summary: "deterministic scope guidance (zero LLM tokens)".to_string(),
+            termination: "scope_guidance".to_string(),
+            exit_code: 3,
+            session_id,
+            task_used: 0,
+            session_used: 0,
+            tool_calls: 0,
+            blocked_calls: 0,
+            cache_hits: 0,
+        });
+        return Ok(());
+    }
     let need_prepare = state.ctx.is_none()
         || state.profile.as_ref() != Some(&profile)
         || state
@@ -1150,5 +1296,101 @@ mod tests {
         let types = store.audit_event_types(&session_id).unwrap();
         assert!(types.iter().any(|t| t == "session_renamed"), "{types:?}");
         assert!(types.iter().any(|t| t == "session_exported"), "{types:?}");
+    }
+
+    /// Phase C (SS-8): Scope Setup preview diff names headers
+    /// only, save goes through the Phase A writer (backup +
+    /// atomic), preserves program fields the form does not
+    /// expose, and binds the path for subsequent submits.
+    #[test]
+    fn scope_setup_preview_save_backup_and_active_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = write_config(
+            dir.path(),
+            "http://127.0.0.1:9/v1",
+            "RUSTYSEC_TUI_MISSING_KEY_XYZ",
+        );
+        let scope_path = dir.path().join("scope.toml");
+        let original = "# operator comment\nname = \"old\"\nallowlist = [\"example.com\"]\n\
+            [program]\nplatform = \"hackerone\"\nineligible_classes = [\"open-redirect\"]\n";
+        std::fs::write(&scope_path, original).unwrap();
+        let cli = Cli::try_parse_from([
+            "rustysec",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--scope",
+            scope_path.to_str().unwrap(),
+            "tui",
+        ])
+        .unwrap();
+        let mut backend = CliBackend::new(cli.for_tui_backend());
+        let draft = rustysec_tui::ScopeSetupDraft {
+            name: "example-program".into(),
+            platform: "hackerone".into(),
+            engagement_type: "bug-bounty".into(),
+            allowlist: vec!["*.example.com".into(), "example.com".into()],
+            exclusions: vec!["admin.example.com".into()],
+            rate_limit_per_target_per_minute: Some(30),
+            allowed_risk_classes: vec!["network-active".into()],
+            required_headers: vec![("X-HackerOne-Research".into(), "researcher-97".into())],
+            required_user_agent: "researcher-agent".into(),
+        };
+        // Preview: diff shows header name only; TOML preview is
+        // the operator's own file; nothing written yet.
+        let out = backend
+            .action(ActionRequest::ScopePreview {
+                draft: draft.clone(),
+            })
+            .unwrap();
+        let preview = out.scope_preview.expect("preview");
+        assert!(
+            preview
+                .diff_text
+                .contains("+ required header x-hackerone-research"),
+            "{}",
+            preview.diff_text
+        );
+        assert!(!preview.diff_text.contains("researcher-97"));
+        assert!(preview.rendered.contains("ineligible_classes"));
+        assert_eq!(std::fs::read_to_string(&scope_path).unwrap(), original);
+
+        // Save: backup + atomic write + active binding.
+        let out = backend.action(ActionRequest::ScopeSave { draft }).unwrap();
+        assert!(
+            out.notice.contains("active for the next submit"),
+            "{}",
+            out.notice
+        );
+        let saved = out.scope.expect("saved scope");
+        let on_disk = std::fs::read_to_string(&scope_path).unwrap();
+        let parsed = rustysec_tools::scope::NetworkScope::parse(&on_disk).unwrap();
+        assert_eq!(saved.hash, parsed.hash);
+        assert_eq!(saved.name.as_deref(), Some("example-program"));
+        assert!(
+            on_disk.contains("open-redirect"),
+            "program extras preserved"
+        );
+        let backup = dir.path().join("scope.toml.bak");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&scope_path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert_eq!(
+            backend.cli.lock().unwrap().scope.as_deref(),
+            Some(scope_path.as_path()),
+            "saved scope bound for subsequent submits"
+        );
+        // Audit recorded (SS-14; header names only by writer).
+        assert!(
+            !out.notice.contains("audit record failed"),
+            "{}",
+            out.notice
+        );
+        let db = dir.path().join("data/rustysec.db");
+        let store = rustysec_storage::Store::open(&db).unwrap();
+        assert!(store.audit_event_count().unwrap() >= 1);
     }
 }

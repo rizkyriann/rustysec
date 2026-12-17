@@ -21,13 +21,15 @@ pub mod theme;
 
 pub use app::{
     ActionRequest, Activity, ActivityPhase, App, ApprovalPrompt, ConfirmPrompt, Effect, Form,
-    FormKind, Header, ProviderForm, Screen, UiEvent, update,
+    FormKind, Header, ProviderForm, ScopeForm, ScopeSetupDraft, Screen, UiEvent, update,
 };
 pub use bridge::{
     ActionOutcome, AgentUiEvent, ApprovalBridge, Backend, BridgeControl, EventBridge, NoBackend,
     SubmitRequest, TuiApprovalHandler, coalesce,
 };
-pub use data::{DataPatch, Loader, ProviderModelList, ProviderSetupData, Snapshot};
+pub use data::{
+    DataPatch, Loader, ProviderModelList, ProviderSetupData, ScopeData, ScopePreviewData, Snapshot,
+};
 pub use keys::Keymap;
 pub use theme::{Theme, ThemeKind};
 
@@ -413,6 +415,8 @@ async fn event_loop(
                                     session_id: outcome.session_id,
                                     provider: outcome.provider,
                                     provider_models: outcome.provider_models,
+                                    scope_preview: outcome.scope_preview,
+                                    scope: outcome.scope,
                                     is_error: false,
                                 },
                                 Err(e) => UiEvent::ActionDone {
@@ -421,6 +425,8 @@ async fn event_loop(
                                     session_id: None,
                                     provider: None,
                                     provider_models: None,
+                                    scope_preview: None,
+                                    scope: None,
                                     is_error: true,
                                 },
                             };
@@ -476,10 +482,12 @@ fn refresh_patch(loader: &Loader, app: &App, screen: Screen) -> DataPatch {
             DataPatch::Dashboard(Box::new(loader.load_dashboard().unwrap_or_default()))
         }
         Screen::Scope => {
-            // Scope file is operator-authored; reload is a no-op
-            // (restart to pick up edits, like config).
+            // External scope-file edits are not reloaded live;
+            // Scope Setup (s) saves through the writer and updates
+            // the panel + next submit without restart.
             DataPatch::Notice(
-                "scope is read at startup; restart to pick up scope file edits".to_string(),
+                "scope shown is the active one; press s for Scope Setup (external file edits need a restart)"
+                    .to_string(),
             )
         }
     }

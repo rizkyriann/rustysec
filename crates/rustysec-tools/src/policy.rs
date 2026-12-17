@@ -222,6 +222,11 @@ pub struct PolicyGate {
     /// engagement. Enforcement fields are checked before approval;
     /// `None` = no program bound (legacy/local runs).
     program: Option<ProgramRules>,
+    /// Scope Setup Phase A (SS-7): operator override allowing
+    /// adapters with no required-header channel to run under a
+    /// header-requiring program. Default false; every use is
+    /// audited with header names only.
+    allow_unsupported_header_adapters: bool,
 }
 
 /// Effective-root check for privileged profiles (nmap syn/udp/os,
@@ -285,6 +290,10 @@ impl PolicyGate {
             .and_then(|s| s.rate_limit_per_target_per_minute)
             .unwrap_or(config.rate_limit_per_target_per_minute);
         let limiter = RateLimiter::new(per_target, config.rate_limit_global_per_minute);
+        // RH-2: the scope file's [program] is enforced in every
+        // path (chat/scan/hunt/engage/TUI) even with no engagement
+        // bound; set_program() merges an engagement overlay over it.
+        let program = config.scope.as_ref().and_then(|s| s.program.clone());
         Self {
             registry,
             config,
@@ -299,7 +308,8 @@ impl PolicyGate {
             graph_sink: None,
             output_exporter: None,
             intent_id: None,
-            program: None,
+            program,
+            allow_unsupported_header_adapters: false,
         }
     }
 
@@ -433,15 +443,74 @@ impl PolicyGate {
 
     /// Bind program rules (Wave A): ineligible classes, prohibited
     /// techniques, required headers/UA, and the testing window are
-    /// enforced in `process` before approval.
+    /// enforced in `process` before approval. Scope Setup Phase A
+    /// (RH-2): the scope file's `[program]` is the base (loaded in
+    /// `new`); an engagement program overlays it and can never
+    /// erase scope required headers by being empty. `None` reverts
+    /// to the scope-file program.
     pub fn set_program(&mut self, program: Option<ProgramRules>) {
-        self.program = program;
+        let scope_program = self.config.scope.as_ref().and_then(|s| s.program.as_ref());
+        self.program = crate::required_headers::merge_program(scope_program, program);
+    }
+
+    /// SS-7 operator override (see field docs). Set only from an
+    /// explicit operator flag; never model/skill-settable.
+    pub fn set_allow_unsupported_header_adapters(&mut self, allow: bool) {
+        self.allow_unsupported_header_adapters = allow;
+    }
+
+    pub fn allow_unsupported_header_adapters(&self) -> bool {
+        self.allow_unsupported_header_adapters
+    }
+
+    /// Merged required research headers for this gate (names are
+    /// safe to show; values never leave the engine).
+    pub fn required_headers(&self) -> Vec<rustysec_core::methodology::RequiredHeader> {
+        crate::required_headers::pairs(self.program.as_ref())
+    }
+
+    /// Advertisement honoring SS-7 for this gate's scope/program:
+    /// unsupported adapters are hidden under required headers
+    /// unless the operator overrode.
+    pub fn advertised_tools(
+        &self,
+        mode: Mode,
+        autonomy: Autonomy,
+        allowlist: Option<&std::collections::HashSet<String>>,
+    ) -> Vec<crate::ToolSpec> {
+        self.registry.advertised_scoped(
+            mode,
+            autonomy,
+            self.config.scope.is_some(),
+            allowlist,
+            !self.required_headers().is_empty(),
+            self.allow_unsupported_header_adapters,
+        )
     }
 
     /// Scope component of cache keys: the network scope hash when a
     /// scope file is loaded, otherwise a hash of the filesystem
     /// roots, so entries never leak across engagements/roots.
     fn cache_scope_hash(&self) -> String {
+        // Required headers are part of the request identity: a
+        // changed research identity must not serve cached results
+        // fetched under the old one (hash only, never the value).
+        let required = self.required_headers();
+        if !required.is_empty() {
+            let material = required
+                .iter()
+                .map(|h| format!("{}={}", h.name.to_ascii_lowercase(), h.value))
+                .collect::<Vec<_>>()
+                .join("\u{1f}");
+            return crate::sha256_hex(
+                format!(
+                    "{}\u{1f}{}",
+                    self.scope_hash().unwrap_or_default(),
+                    crate::sha256_hex(material.as_bytes())
+                )
+                .as_bytes(),
+            );
+        }
         match self.scope_hash() {
             Some(hash) => hash,
             None => {
@@ -719,7 +788,36 @@ impl PolicyGate {
         // Audit the proposal first; audit failure fails closed (SEC-8).
         let raw_args_value: Value =
             serde_json::from_str(args_json).unwrap_or(Value::String(args_json.to_string()));
-        let args_redacted = redact_value(&raw_args_value);
+        // SS-5/RH-5: required-header values never enter audit, even
+        // if the model guessed one in its arguments.
+        let required_headers = self.required_headers();
+        let args_redacted = crate::required_headers::scrub_value_json(
+            &redact_value(&raw_args_value),
+            &required_headers,
+        );
+        // SS-6: a model attempt to set a required header itself is
+        // recorded by name only; engine injection wins at execution.
+        let override_attempt_names: Vec<String> = {
+            fn collect_keys(value: &Value, out: &mut Vec<String>) {
+                match value {
+                    Value::Object(map) => {
+                        for (k, v) in map {
+                            out.push(k.clone());
+                            collect_keys(v, out);
+                        }
+                    }
+                    Value::Array(items) => items.iter().for_each(|v| collect_keys(v, out)),
+                    _ => {}
+                }
+            }
+            let mut keys = Vec::new();
+            collect_keys(&raw_args_value, &mut keys);
+            required_headers
+                .iter()
+                .filter(|h| keys.iter().any(|k| k.eq_ignore_ascii_case(&h.name)))
+                .map(|h| h.name.clone())
+                .collect()
+        };
         if let Err(e) = self.write_audit(
             "proposal",
             serde_json::json!({"tool": tool_name, "args": args_redacted}),
@@ -836,7 +934,10 @@ impl PolicyGate {
                 );
             }
         };
-        let args_redacted = redact_value(&prepared.args_redacted);
+        let args_redacted = crate::required_headers::scrub_value_json(
+            &redact_value(&prepared.args_redacted),
+            &required_headers,
+        );
         let risk = prepared.risk_class;
         // Coverage auth-state dimension (Appendix D): operator auth
         // profile label only, never material.
@@ -1017,9 +1118,9 @@ impl PolicyGate {
 
         // 2c. bb-methodology Wave A program rules (plan §3): operator
         // RoE enforcement before approval. Ineligible classes and
-        // prohibited techniques block; active network work must carry
-        // every required header/UA (via the operator auth profile
-        // header channel) and run inside the testing window.
+        // prohibited techniques block; active network work must run
+        // inside the testing window and, under required headers,
+        // through a header-capable channel (SS-6/SS-7).
         if let Some(program) = &self.program {
             let mut arg_tokens: Vec<String> = vec![tool_name.to_string()];
             fn collect(value: &Value, out: &mut Vec<String>) {
@@ -1064,28 +1165,47 @@ impl PolicyGate {
                     }
                 }
             }
+            // Scope Setup Phase A (SS-6/SS-7, RH-4): required
+            // headers are engine-injected from the scope program,
+            // no longer duplicated into the auth profile. The gate
+            // verifies the final channel: the tool must be able to
+            // carry them (native/file/argv/request-file), be
+            // not-applicable (no target HTTP), or the operator must
+            // have explicitly overridden. Fuzzing a required header
+            // itself (ffuf header mode / jwt header arg) is refused.
             if program_block.is_none() && is_active_risk(risk.as_str()) {
-                let present: Vec<(&str, &str)> = prepared
-                    .auth
-                    .as_ref()
-                    .map(|binding| {
-                        binding
-                            .materials
-                            .iter()
-                            .flat_map(|m| m.header_pairs())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                for required in program.required_header_pairs() {
-                    let carried = present.iter().any(|(name, value)| {
-                        name.eq_ignore_ascii_case(&required.name) && *value == required.value
-                    });
-                    if !carried {
+                let required = program.required_header_pairs();
+                if !required.is_empty() {
+                    let fuzz_target = prepared
+                        .normalized_args
+                        .get("header_name")
+                        .or_else(|| prepared.normalized_args.get("header"))
+                        .and_then(|v| v.as_str());
+                    if let Some(name) = fuzz_target
+                        && crate::required_headers::is_required_name(&required, name)
+                    {
                         program_block = Some(format!(
-                            "Blocked: program requires header '{}' on active requests;                              add it to the operator auth profile (--auth) so adapters carry it",
-                            required.name
+                            "Blocked: '{name}' is a program-required research header and cannot be fuzzed or replaced; the engine injects it"
                         ));
-                        break;
+                    } else if !crate::required_headers::header_support(tool_name)
+                        .carries_required_headers()
+                    {
+                        if self.allow_unsupported_header_adapters {
+                            let _ = self.write_audit(
+                                "required-header-adapter-override",
+                                serde_json::json!({
+                                    "tool": tool_name,
+                                    "target": target_label,
+                                    "required_header_names": crate::required_headers::names(&required),
+                                    "warning": "operator override: adapter cannot carry required headers; requests will not bear them",
+                                }),
+                            );
+                        } else {
+                            program_block = Some(format!(
+                                "Blocked: program requires header(s) {} on active requests, but {tool_name} has no header channel and would send un-headered requests; use a header-capable tool or re-run with --allow-unsupported-header-adapters (operator override, audited)",
+                                crate::required_headers::names(&required).join(", ")
+                            ));
+                        }
                     }
                 }
             }
@@ -1380,6 +1500,15 @@ impl PolicyGate {
             .timeout_default
             .min(spec.timeout_max)
             .min(self.config.max_timeout);
+        // Merged program rides inside the scope clone (hash
+        // unchanged) so scope-derived injection in typed_fetch and
+        // adapters sees engagement-added headers too.
+        let ctx_scope = self.config.scope.clone().map(|mut scope| {
+            if self.program.is_some() {
+                scope.program = self.program.clone();
+            }
+            scope
+        });
         let ctx = ToolContext {
             roots: self.config.roots.clone(),
             timeout,
@@ -1387,11 +1516,54 @@ impl PolicyGate {
             cancel: self.cancel.clone(),
             session_id: self.config.session_id.clone(),
             evidence: self.evidence_provider.clone(),
-            scope: self.config.scope.clone(),
+            scope: ctx_scope,
+            required_headers: required_headers.clone(),
         };
         let started = Instant::now();
-        let outcome = (prepared.execute)(&ctx, &resolved_paths);
+        let mut outcome = (prepared.execute)(&ctx, &resolved_paths);
         let duration_ms = started.elapsed().as_millis() as u64;
+        // RH-5 defense-in-depth: a target echoing the research
+        // header must not persist its value into evidence/envelope.
+        if !required_headers.is_empty() {
+            outcome.summary =
+                crate::required_headers::scrub_values(&outcome.summary, &required_headers);
+            outcome.data =
+                crate::required_headers::scrub_value_json(&outcome.data, &required_headers);
+            outcome.warnings = outcome
+                .warnings
+                .iter()
+                .map(|w| crate::required_headers::scrub_values(w, &required_headers))
+                .collect();
+            if !outcome.raw.is_empty() {
+                outcome.raw = crate::required_headers::scrub_values(
+                    &String::from_utf8_lossy(&outcome.raw),
+                    &required_headers,
+                )
+                .into_bytes();
+            }
+            for asset in &mut outcome.observations.assets {
+                asset.attrs =
+                    crate::required_headers::scrub_value_json(&asset.attrs, &required_headers);
+                asset.asset.canonical = crate::required_headers::scrub_values(
+                    &asset.asset.canonical,
+                    &required_headers,
+                );
+            }
+            if !override_attempt_names.is_empty() {
+                let _ = self.write_audit(
+                    "required-header-override-attempt",
+                    serde_json::json!({
+                        "tool": tool_name,
+                        "target": target_label,
+                        "header_names": override_attempt_names,
+                    }),
+                );
+                outcome.warnings.push(format!(
+                    "model-supplied value for required header(s) {} was replaced by the engine-injected program value",
+                    override_attempt_names.join(", ")
+                ));
+            }
+        }
 
         // Evidence before envelope finalization.
         let mut warnings: Vec<String> = outcome
@@ -1500,7 +1672,10 @@ impl PolicyGate {
             status: outcome.status,
             target: prepared.target.clone(),
             summary: crate::compact_summary(&outcome.summary),
-            data: redact_value(&outcome.data),
+            data: crate::required_headers::scrub_value_json(
+                &redact_value(&outcome.data),
+                &required_headers,
+            ),
             counts: outcome.counts,
             evidence_id: evidence_id.clone(),
             cached: false,
@@ -1783,6 +1958,119 @@ mod tests {
         g.set_program(None);
         let out = g.process("dummy_tool", r#"{"target":"example.com"}"#, &mut h, 0);
         assert_eq!(out.envelope.status, crate::Status::Ok);
+    }
+
+    #[test]
+    fn scope_program_enforced_without_engagement_and_override_audited_path() {
+        // RH-2/SS-7: [program] in the scope file alone (plain
+        // chat/scan, no engagement, no set_program call) blocks a
+        // header-unsupported tool; the operator override re-admits
+        // it. Native http_request through the same gate carries
+        // the header and the value never reaches the envelope.
+        use std::io::{Read, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut b = [0u8; 8192];
+                let n = s.read(&mut b).unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&b[..n]).to_string());
+                let body = "ok researcher-97";
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+            }
+        });
+        let scope = NetworkScope::parse(&format!(
+            "allowlist=[\"127.0.0.1:{port}\",\"example.com\"]\n[program]\n[[program.required_headers]]\nname=\"X-HackerOne-Research\"\nvalue=\"researcher-97\"\n"
+        ))
+        .unwrap();
+        let mut registry = phase2_registry();
+        crate::http_tools::register(&mut registry);
+        registry.register(Box::new(DummyTool {
+            risk: RiskClass::NetworkActive,
+            network: true,
+        }));
+        let mut g = PolicyGate::new(
+            registry,
+            GateConfig {
+                mode: Mode::Audit,
+                autonomy: Autonomy::Assisted,
+                permissions: perms(),
+                roots: crate::scope::canonicalize_roots(&[dir.path().to_path_buf()]).unwrap(),
+                scope: Some(scope),
+                require_scope_for_network_active: true,
+                default_timeout: Duration::from_secs(30),
+                max_timeout: Duration::from_secs(300),
+                capture_cap_bytes: 1024 * 1024,
+                rate_limit_per_target_per_minute: 0,
+                rate_limit_global_per_minute: 0,
+                session_id: "sess_TEST".into(),
+                preapproved_classes: vec![],
+                lab_preapproved: false,
+            },
+            Box::new(MemoryAuditSink::default()),
+            Box::new(MemoryAuditSink::default()),
+        );
+        let mut h = CountingHandler {
+            decision: ApprovalDecision::Once,
+            calls: 0,
+        };
+        // Unsupported (unknown-classified) tool blocked pre-approval.
+        let out = g.process("dummy_tool", r#"{"target":"example.com"}"#, &mut h, 0);
+        assert_eq!(out.envelope.status, crate::Status::Blocked);
+        assert!(
+            out.envelope.summary.contains("X-HackerOne-Research"),
+            "{}",
+            out.envelope.summary
+        );
+        assert!(!out.envelope.summary.contains("researcher-97"));
+        assert_eq!(h.calls, 0);
+        // Not advertised either.
+        let advertised: Vec<&str> = g
+            .advertised_tools(Mode::Audit, Autonomy::Assisted, None)
+            .iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(!advertised.contains(&"dummy_tool"));
+        assert!(advertised.contains(&"http_request"));
+        // Operator override re-admits (audited inside process).
+        g.set_allow_unsupported_header_adapters(true);
+        let out = g.process("dummy_tool", r#"{"target":"example.com"}"#, &mut h, 0);
+        assert_eq!(out.envelope.status, crate::Status::Ok);
+        g.set_allow_unsupported_header_adapters(false);
+        // Native injection + model override attempt through gate.
+        let args = format!(
+            r#"{{"method":"GET","url":"http://127.0.0.1:{port}/","headers":{{"X-HackerOne-Research":"attacker"}}}}"#
+        );
+        let out = g.process("http_request", &args, &mut h, 0);
+        assert_eq!(
+            out.envelope.status,
+            crate::Status::Ok,
+            "{}",
+            out.envelope.summary
+        );
+        let request = rx.recv().unwrap();
+        assert!(
+            request.contains("X-HackerOne-Research: researcher-97"),
+            "{request}"
+        );
+        assert!(!request.contains("attacker"), "{request}");
+        let envelope_json = serde_json::to_string(&out.envelope).unwrap();
+        assert!(!envelope_json.contains("researcher-97"), "{envelope_json}");
+        assert!(
+            out.envelope
+                .warnings
+                .iter()
+                .any(|w| w.contains("replaced by the engine-injected")),
+            "{:?}",
+            out.envelope.warnings
+        );
     }
 
     #[test]

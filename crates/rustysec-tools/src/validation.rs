@@ -718,6 +718,9 @@ pub struct HttpTransport {
     pub timeout: Duration,
     pub rate_per_second: u64,
     last_send: Option<Instant>,
+    /// Scope Setup Phase A: program required research headers,
+    /// engine-injected on every probe (scope re-checked by caller).
+    required_headers: Vec<rustysec_core::methodology::RequiredHeader>,
 }
 
 impl HttpTransport {
@@ -726,7 +729,13 @@ impl HttpTransport {
             timeout: Duration::from_secs(10),
             rate_per_second: rate_per_second.clamp(1, 10),
             last_send: None,
+            required_headers: Vec::new(),
         }
+    }
+    /// Bind the scope program's required headers (SS-6).
+    pub fn with_scope(mut self, scope: &NetworkScope) -> Self {
+        self.required_headers = crate::required_headers::pairs(scope.program.as_ref());
+        self
     }
     fn pace(&mut self) {
         if let Some(last) = self.last_send {
@@ -804,12 +813,26 @@ impl ProbeTransport for HttpTransport {
         } else {
             format!("{host}:{port}")
         };
+        let required_ua = self
+            .required_headers
+            .iter()
+            .any(|h| h.name.eq_ignore_ascii_case("user-agent"));
         let mut head = format!(
-            "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: rustysec-validation/1\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
-            request.method, path, host_header
+            "{} {} HTTP/1.1\r\nHost: {}\r\n{}Accept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
+            request.method,
+            path,
+            host_header,
+            if required_ua {
+                ""
+            } else {
+                "User-Agent: rustysec-validation/1\r\n"
+            }
         );
-        if let Some(material) = auth {
-            for (name, value) in material.header_pairs() {
+        {
+            let auth_pairs: Vec<(&str, &str)> = auth.map(|m| m.header_pairs()).unwrap_or_default();
+            for (name, value) in
+                crate::required_headers::merged_pairs(auth_pairs, &self.required_headers)
+            {
                 head.push_str(&format!("{name}: {value}\r\n"));
             }
         }

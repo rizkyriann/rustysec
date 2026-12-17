@@ -19,7 +19,7 @@ use crate::envelope::{Counts, ErrorCode};
 use crate::external::{
     Adapter, Availability, ExternalDescriptor, ExternalSettings, TempDir, add_auth_disclosure,
     cap_data, clean_field, descriptor, finding, parse_failed, parse_jsonl, run_argv,
-    timeout_or_failed, tool_failed, validate_target, with_auth_label,
+    timeout_or_failed, tool_failed, validate_target, with_auth_label, write_merged_header_file,
 };
 use crate::observations as obs;
 use crate::{
@@ -635,14 +635,14 @@ fn run_wafw00f(adapter: &Adapter, target: &str, find_all: bool, ctx: &ToolContex
     if find_all {
         argv.push("-a".into());
     }
-    if let Some(material) = &adapter.settings.auth {
-        match material.write_header_file(&temp.0) {
-            Ok(path) => {
-                argv.push("-H".into());
-                argv.push(path.to_string_lossy().to_string());
-            }
-            Err(e) => return ToolOutcome::error(ErrorCode::ToolFailed, e),
+    // SS-6: merged auth + required headers, one 0600 file.
+    match write_merged_header_file(adapter, ctx, &temp.0) {
+        Ok(Some(path)) => {
+            argv.push("-H".into());
+            argv.push(path.to_string_lossy().to_string());
         }
+        Ok(None) => {}
+        Err(e) => return ToolOutcome::error(ErrorCode::ToolFailed, e),
     }
     let refs: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
     // run_argv env allowlist strips proxy variables: wafw00f via an
@@ -1959,15 +1959,25 @@ fn run_arjun(
         output.to_string_lossy().to_string(),
         "-q".into(),
     ];
-    if let Some(material) = &adapter.settings.auth {
-        let headers = material
-            .header_pairs()
-            .iter()
-            .map(|(name, value)| format!("{name}: {value}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        argv.push("--headers".into());
-        argv.push(headers);
+    // SS-6: auth + required headers via arjun's argv channel
+    // (no header-file channel; required wins collisions).
+    {
+        let required = ctx.effective_required_headers();
+        let auth_pairs: Vec<(&str, &str)> = adapter
+            .settings
+            .auth
+            .as_ref()
+            .map(|m| m.header_pairs())
+            .unwrap_or_default();
+        if !auth_pairs.is_empty() || !required.is_empty() {
+            let headers = crate::required_headers::merged_pairs(auth_pairs, &required)
+                .iter()
+                .map(|(name, value)| format!("{name}: {value}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            argv.push("--headers".into());
+            argv.push(headers);
+        }
     }
     let refs: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
     let out = match run_argv(
@@ -2263,8 +2273,16 @@ fn run_nomore403(
         "--host-delay".into(),
         host_delay_ms.to_string(),
     ];
-    if let Some(material) = &adapter.settings.auth {
-        for (name, value) in material.header_pairs() {
+    // SS-6: auth + required headers via argv -H (required wins).
+    {
+        let required = ctx.effective_required_headers();
+        let auth_pairs: Vec<(&str, &str)> = adapter
+            .settings
+            .auth
+            .as_ref()
+            .map(|m| m.header_pairs())
+            .unwrap_or_default();
+        for (name, value) in crate::required_headers::merged_pairs(auth_pairs, &required) {
             argv.push("-H".into());
             argv.push(format!("{name}: {value}"));
         }

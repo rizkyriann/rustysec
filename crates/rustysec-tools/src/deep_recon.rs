@@ -295,20 +295,71 @@ fn typed_fetch_inner(
     } else {
         format!("{}:{}", parsed.host, parsed.port)
     };
+    // Scope Setup Phase A (SS-6/RH-5): required research headers
+    // are injected only when the URL itself is in scope — passive
+    // third-party fetches (crt.sh, scope: None) and out-of-scope
+    // redirect targets never receive them. Auth/extra/model
+    // headers colliding by name lose to the required value.
+    let required = match scope {
+        Some(scope) if scope.verdict(url).allowed() => {
+            crate::required_headers::pairs(scope.program.as_ref())
+        }
+        _ => Vec::new(),
+    };
+    let required_ua = required
+        .iter()
+        .any(|h| h.name.eq_ignore_ascii_case("user-agent"));
     let mut head = match raw_head {
-        Some(raw) => raw.to_string(),
+        Some(raw) => {
+            if required.is_empty() {
+                raw.to_string()
+            } else {
+                // Raw-head profiles (smuggling differentials) keep
+                // their intentional framing lines; colliding lines
+                // are replaced by the required headers.
+                let mut lines: Vec<String> = raw
+                    .split("\r\n")
+                    .filter(|line| {
+                        let name = line.split(':').next().unwrap_or("");
+                        !crate::required_headers::is_required_name(&required, name.trim())
+                    })
+                    .map(|l| l.to_string())
+                    .collect();
+                // Drop trailing empty lines (head terminator),
+                // re-added after injection.
+                while lines.last().is_some_and(|l| l.is_empty()) {
+                    lines.pop();
+                }
+                for h in &required {
+                    lines.push(format!("{}: {}", h.name, h.value));
+                }
+                format!("{}\r\n\r\n", lines.join("\r\n"))
+            }
+        }
         None => {
             let mut head = format!(
-                "{method} {} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: rustysec-deep-recon/1\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
-                parsed.path_query
+                "{method} {} HTTP/1.1\r\nHost: {host_header}\r\n{}Accept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
+                parsed.path_query,
+                if required_ua {
+                    ""
+                } else {
+                    "User-Agent: rustysec-deep-recon/1\r\n"
+                }
             );
             if let Some(material) = auth {
                 for (name, value) in material.header_pairs() {
-                    head.push_str(&format!("{name}: {value}\r\n"));
+                    if !crate::required_headers::is_required_name(&required, name) {
+                        head.push_str(&format!("{name}: {value}\r\n"));
+                    }
                 }
             }
             for (name, value) in extra_headers {
-                head.push_str(&format!("{name}: {value}\r\n"));
+                if !crate::required_headers::is_required_name(&required, name) {
+                    head.push_str(&format!("{name}: {value}\r\n"));
+                }
+            }
+            for h in &required {
+                head.push_str(&format!("{}: {}\r\n", h.name, h.value));
             }
             if let Some(body) = body {
                 head.push_str("Content-Type: application/x-www-form-urlencoded\r\n");

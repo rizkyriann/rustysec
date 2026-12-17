@@ -43,6 +43,15 @@ allowed_risk_classes = ["network-passive", "network-active"]
 # platform = "hackerone"
 # ineligible_classes = ["open-redirect"]
 # prohibited_techniques = ["sqlmap"]
+# Required research headers/UA are engine-injected on every
+# in-scope request (native HTTP, helpers, and header-capable
+# adapters via 0600 header file / argv / request file); the model
+# cannot override them and values never enter the prompt, tool
+# envelope, or audit (names only). Adapters with no header channel
+# (nmap, whatweb, naabu, browser) are not advertised and are
+# blocked under required headers unless the operator passes
+# --allow-unsupported-header-adapters (audited). See
+# `rustysec tools doctor` for the per-adapter header-support map.
 # required_user_agent = "researcher-agent"
 # [[program.required_headers]]
 # name = "X-Bug-Bounty"

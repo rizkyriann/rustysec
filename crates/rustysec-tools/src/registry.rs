@@ -78,9 +78,27 @@ impl Registry {
     pub fn advertised_filtered(
         &self,
         mode: Mode,
+        autonomy: Autonomy,
+        has_scope: bool,
+        allowlist: Option<&std::collections::HashSet<String>>,
+    ) -> Vec<ToolSpec> {
+        self.advertised_scoped(mode, autonomy, has_scope, allowlist, false, false)
+    }
+
+    /// Scope Setup Phase A (SS-7): when the program requires
+    /// research headers, adapters that cannot carry them to the
+    /// target are not advertised (the model must never pick a tool
+    /// that would leak an un-headered request), unless the operator
+    /// explicitly overrode for this engagement
+    /// (`allow_unsupported_header_adapters`, audited by the gate).
+    pub fn advertised_scoped(
+        &self,
+        mode: Mode,
         _autonomy: Autonomy,
         has_scope: bool,
         allowlist: Option<&std::collections::HashSet<String>>,
+        required_headers_present: bool,
+        allow_unsupported_header_adapters: bool,
     ) -> Vec<ToolSpec> {
         self.tools
             .values()
@@ -98,6 +116,11 @@ impl Registry {
                         spec.risk_class,
                         RiskClass::NetworkPassive | RiskClass::NetworkActive | RiskClass::Intrusive
                     )
+            })
+            .filter(|spec| {
+                !required_headers_present
+                    || allow_unsupported_header_adapters
+                    || crate::required_headers::header_support(spec.name).carries_required_headers()
             })
             .collect()
     }
@@ -131,6 +154,64 @@ pub fn phase2_registry() -> Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsupported_adapters_not_advertised_under_required_headers() {
+        // SS-7: nmap/whatweb/naabu/browser have no header channel;
+        // native + header-file/argv adapters stay. Built-in native
+        // probes are always available, so this is environment-proof
+        // for the "stays" side; the unsupported side is asserted via
+        // the support map + filter on any that happen to be present.
+        let settings = crate::external::ExternalSettings::default();
+        let registry = phase5_registry(&settings);
+        let with_headers: Vec<&str> = registry
+            .advertised_scoped(Mode::BugBounty, Autonomy::Assisted, true, None, true, false)
+            .iter()
+            .map(|s| s.name)
+            .collect();
+        for unsupported in [
+            "nmap_scan",
+            "whatweb_fingerprint",
+            "naabu_ports",
+            "browser_visit",
+        ] {
+            assert!(
+                !with_headers.contains(&unsupported),
+                "{unsupported} advertised under required headers"
+            );
+        }
+        for supported in [
+            "http_request",
+            "http_probe_set",
+            "js_analyze",
+            "param_discover",
+        ] {
+            assert!(with_headers.contains(&supported), "{supported} missing");
+        }
+        // Passive third-party sources stay (headers must not leak there).
+        assert!(with_headers.contains(&"cert_mining"));
+        // Operator override re-admits unsupported adapters.
+        let overridden: Vec<&str> = registry
+            .advertised_scoped(Mode::BugBounty, Autonomy::Assisted, true, None, true, true)
+            .iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(overridden.len() >= with_headers.len());
+        // No required headers: filter is inert.
+        let plain: Vec<&str> = registry
+            .advertised_scoped(
+                Mode::BugBounty,
+                Autonomy::Assisted,
+                true,
+                None,
+                false,
+                false,
+            )
+            .iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(plain, overridden);
+    }
 
     #[test]
     fn advertisement_filtering_by_mode() {

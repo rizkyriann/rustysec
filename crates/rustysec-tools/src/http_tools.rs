@@ -127,10 +127,21 @@ impl Tool for HttpRequest {
         if a.headers.len() > 32 {
             return Err(ToolError::validation("max 32 headers"));
         }
-        for k in a.headers.keys() {
+        for (k, v) in &a.headers {
             if k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("content-length") {
                 return Err(ToolError::validation(
                     "host/content-length headers are engine-controlled",
+                ));
+            }
+            // Header injection via model args is refused outright;
+            // required research headers are engine-injected and a
+            // colliding model value is replaced, never forwarded.
+            if k.is_empty()
+                || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                || v.chars().any(|c| c.is_control())
+            {
+                return Err(ToolError::validation(
+                    "header names must be HTTP tokens and values must not contain control characters",
                 ));
             }
         }
@@ -413,9 +424,24 @@ fn single_request(ctx: &ToolContext, a: &HttpArgs, url: &str) -> Result<Resp, St
     } else if let Some(b) = &a.body {
         body_bytes = b.clone().into_bytes();
     }
+    // Scope Setup Phase A (SS-6): required research headers are
+    // injected here, after the per-hop scope verdict above, so a
+    // redirect out of scope never carries them. Model headers
+    // colliding by name are dropped; the required value wins.
+    let required = ctx.effective_required_headers();
+    let required_ua = required
+        .iter()
+        .any(|h| h.name.eq_ignore_ascii_case("user-agent"));
     let mut req = format!(
-        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: rustysec/0.1.0\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
-        a.method, p.path, p.host
+        "{} {} HTTP/1.1\r\nHost: {}\r\n{}Accept-Encoding: identity\r\nConnection: close\r\n",
+        a.method,
+        p.path,
+        p.host,
+        if required_ua {
+            ""
+        } else {
+            "User-Agent: rustysec/0.1.0\r\n"
+        }
     );
     if let Some(s) = &a.session {
         let c = load_cookies(s);
@@ -430,10 +456,15 @@ fn single_request(ctx: &ToolContext, a: &HttpArgs, url: &str) -> Result<Resp, St
         }
     }
     for (k, v) in &a.headers {
-        if k.eq_ignore_ascii_case("cookie") {
+        if k.eq_ignore_ascii_case("cookie")
+            || crate::required_headers::is_required_name(&required, k)
+        {
             continue;
         }
         req += &format!("{k}: {v}\r\n");
+    }
+    for h in &required {
+        req += &format!("{}: {}\r\n", h.name, h.value);
     }
     if !body_bytes.is_empty() || matches!(a.method.as_str(), "POST" | "PUT" | "PATCH") {
         req += &format!("Content-Length: {}\r\n", body_bytes.len());
@@ -591,10 +622,18 @@ pub(crate) fn do_http(ctx: &ToolContext, a: &HttpArgs) -> Result<(Resp, String, 
 fn execute_http(ctx: &ToolContext, a: &HttpArgs) -> ToolOutcome {
     match do_http(ctx, a) {
         Ok((r, final_url, hops)) => {
-            let text = String::from_utf8_lossy(&r.body).to_string();
+            let required = ctx.effective_required_headers();
+            let text =
+                crate::required_headers::scrub_values(&String::from_utf8_lossy(&r.body), &required);
             let preview =
                 rustysec_core::redact::truncate(&rustysec_core::redact::redact(&text), 2000);
-            let data = json!({"status":r.status,"final_url":final_url,"redirect_hops":hops,"headers":r.headers.iter().filter(|(k,_)|matches!(k.as_str(),"content-type"|"location"|"server"|"x-powered-by")).collect::<BTreeMap<_,_>>(),"body_len":r.body.len(),"body_sha256":crate::sha256_hex(&r.body),"truncated":r.truncated,"body_preview":preview,"flag_pattern_present":text.contains("FLAG{")});
+            let overridden: Vec<String> = a
+                .headers
+                .keys()
+                .filter(|k| crate::required_headers::is_required_name(&required, k))
+                .cloned()
+                .collect();
+            let data = json!({"status":r.status,"final_url":final_url,"redirect_hops":hops,"headers":r.headers.iter().filter(|(k,_)|matches!(k.as_str(),"content-type"|"location"|"server"|"x-powered-by")).collect::<BTreeMap<_,_>>(),"body_len":r.body.len(),"body_sha256":crate::sha256_hex(&r.body),"truncated":r.truncated,"body_preview":preview,"flag_pattern_present":text.contains("FLAG{"),"required_header_names":crate::required_headers::names(&required),"overridden_header_names":overridden});
             ToolOutcome::ok(
                 format!("HTTP {} {} ({} bytes)", r.status, final_url, r.body.len()),
                 data,
@@ -776,6 +815,7 @@ mod live_tests {
             session_id: "t".into(),
             evidence: None,
             scope: Some(scope),
+            required_headers: vec![],
         };
         let a = HttpArgs {
             method: "GET".into(),
@@ -796,5 +836,98 @@ mod live_tests {
         bad.url = "http://127.0.0.1:9/".into();
         let out = execute_http(&ctx, &bad);
         assert_eq!(out.status, crate::Status::Error);
+    }
+
+    #[test]
+    fn required_headers_injected_and_model_cannot_override() {
+        // SS-6/RH-1/RH-3: scope [program] header + UA reach the
+        // server exactly; a model attempt to set the same header
+        // (or UA) loses; the value never appears in the outcome.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let mut b = [0u8; 8192];
+                    let n = s.read(&mut b).unwrap_or(0);
+                    let _ = tx.send(String::from_utf8_lossy(&b[..n]).to_string());
+                    // Echo the header back: outcome must scrub it.
+                    let body = "echo researcher-97";
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                }
+            }
+        });
+        let scope = crate::scope::NetworkScope::parse(&format!(
+            "allowlist=[\"127.0.0.1:{port}\"]\n[program]\nrequired_user_agent=\"researcher-agent\"\n[[program.required_headers]]\nname=\"X-HackerOne-Research\"\nvalue=\"researcher-97\"\n"
+        ))
+        .unwrap();
+        let ctx = ToolContext {
+            roots: vec![],
+            timeout: Duration::from_secs(5),
+            capture_cap_bytes: 65536,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            session_id: "t".into(),
+            evidence: None,
+            scope: Some(scope),
+            required_headers: vec![],
+        };
+        let mut headers = BTreeMap::new();
+        headers.insert("X-HackerOne-Research".to_string(), "attacker".to_string());
+        headers.insert("User-Agent".to_string(), "attacker-ua".to_string());
+        let a = HttpArgs {
+            method: "GET".into(),
+            url: format!("http://127.0.0.1:{port}/"),
+            headers,
+            body: None,
+            form: None,
+            json: None,
+            session: None,
+            follow_redirects: false,
+            timeout_ms: Some(5000),
+            max_response_bytes: None,
+        };
+        let out = execute_http(&ctx, &a);
+        assert_eq!(out.data["status"], 200);
+        let request = rx.recv().unwrap();
+        assert!(
+            request.contains("X-HackerOne-Research: researcher-97"),
+            "{request}"
+        );
+        assert!(
+            request.contains("User-Agent: researcher-agent"),
+            "{request}"
+        );
+        assert!(!request.contains("attacker"), "{request}");
+        assert_eq!(
+            out.data["overridden_header_names"],
+            json!(["User-Agent", "X-HackerOne-Research"])
+        );
+        assert!(
+            !out.data.to_string().contains("researcher-97"),
+            "value leaked into outcome data: {}",
+            out.data
+        );
+        // http_probe_set carries it too.
+        let probe = ProbeArgs {
+            method: "GET".into(),
+            url_template: format!("http://127.0.0.1:{port}/?q={{PAYLOAD}}"),
+            body_template: None,
+            payloads: vec!["one".into()],
+            session: None,
+            marker: None,
+        };
+        let out = execute_probe(&ctx, &probe);
+        assert_eq!(out.data["rows"][0]["status"], 200);
+        let request = rx.recv().unwrap();
+        assert!(
+            request.contains("X-HackerOne-Research: researcher-97"),
+            "{request}"
+        );
     }
 }

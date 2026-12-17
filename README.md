@@ -183,7 +183,27 @@ redacted document with a `manifest.json` index.
 ### Scope files
 
 Network-active work requires a scope file. Target lists are generated
-from it by Rust — the model never supplies free-text targets:
+from it by Rust — the model never supplies free-text targets. Create
+one without writing TOML by hand (deterministic, zero LLM tokens,
+preview + diff + confirmation before writing):
+
+```bash
+rustysec scope init   # wizard; or flags: --name P --allow '*.example.com' --exclude admin.example.com --rate 30 --header "X-HackerOne-Research: <value>" --platform hackerone --type bug-bounty
+rustysec scope import scope.md --targets target.csv --out ./scope.toml
+# or in the TUI: Dashboard `s` — 5-step Scope Setup form
+# (name/platform/type, allowlist/exclusions, rate/risk, research
+# headers/UA, preview+diff; Enter saves, active next submit)
+```
+
+`scope import` compiles only explicit in/out-of-scope lines
+(English/Indonesian), `Header: Name: value`, and `User-Agent:` lines;
+other prose is reported as unenforced, and CSV rows outside the
+compiled scope are rejected with reasons. `--dry-run` previews,
+`--yes --expect-hash <hash>` scripts a previously approved write,
+`--write-project-config` registers `scope_file` in
+`.rustysec/config.toml`. A network task in chat without a scope (or
+with an out-of-scope target) gets deterministic setup guidance
+instead of a model refusal.
 
 ```toml
 name = "lab-localhost"

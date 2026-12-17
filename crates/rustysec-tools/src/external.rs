@@ -186,6 +186,9 @@ pub struct ExternalDescriptor {
     pub cache_class: &'static str,
     pub availability: Availability,
     pub install_hint: &'static str,
+    /// Scope Setup Phase A (SS-7): how this adapter carries
+    /// program required research headers (`tools doctor` map).
+    pub header_support: crate::required_headers::HeaderSupport,
 }
 
 struct AdapterDef {
@@ -734,6 +737,7 @@ pub fn descriptors(settings: &ExternalSettings) -> Vec<ExternalDescriptor> {
             cache_class: d.cache_class,
             availability: detect(settings, d.tool),
             install_hint: d.install_hint,
+            header_support: crate::required_headers::header_support(d.tool),
         })
         .collect()
 }
@@ -997,6 +1001,32 @@ pub(crate) fn with_auth_label(adapter: &Adapter, mut normalized: Value) -> Value
     normalized
 }
 
+/// Scope Setup Phase A (SS-6): merged 0600 header file carrying
+/// operator auth pairs + program required headers (required wins
+/// name collisions). `Ok(None)` when neither exists, so adapters
+/// keep their exact legacy argv. Only the path enters argv.
+pub(crate) fn write_merged_header_file(
+    adapter: &Adapter,
+    ctx: &ToolContext,
+    dir: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let required = ctx.effective_required_headers();
+    if adapter.settings.auth.is_none() && required.is_empty() {
+        return Ok(None);
+    }
+    let auth_pairs: Vec<(&str, &str)> = adapter
+        .settings
+        .auth
+        .as_ref()
+        .map(|m| m.header_pairs())
+        .unwrap_or_default();
+    let merged = crate::required_headers::merged_pairs(auth_pairs, &required);
+    let body: String = merged.iter().map(|(n, v)| format!("{n}: {v}\n")).collect();
+    let path = dir.join("auth-headers.txt");
+    crate::scope_writer::atomic_write_private(&path, body.as_bytes())?;
+    Ok(Some(path))
+}
+
 /// Inject `data.auth` disclosure + session-lost flag into an
 /// outcome (label/kind/expiry/hash-prefix only).
 pub(crate) fn add_auth_disclosure(
@@ -1249,6 +1279,7 @@ pub(crate) fn descriptor(adapter: &Adapter) -> ExternalDescriptor {
         cache_class: def.cache_class,
         availability: adapter.availability.clone(),
         install_hint: def.install_hint,
+        header_support: crate::required_headers::header_support(def.tool),
     }
 }
 
@@ -2050,16 +2081,17 @@ fn run_httpx(adapter: &Adapter, intent: &[String], ctx: &ToolContext) -> ToolOut
     // DX-13: auth via 0600 header file; only the path enters argv.
     // (httpx -H file semantics: unverified against a live binary,
     // see decision 0013; nuclei -H file verified from --help.)
+    // SS-6: auth + required research headers merged in one 0600
+    // file (required wins collisions); path only in argv.
     let auth_file_s;
-    if let Some(material) = &adapter.settings.auth {
-        match material.write_header_file(&temp.0) {
-            Ok(path) => {
-                auth_file_s = path.to_string_lossy().to_string();
-                argv.push("-H");
-                argv.push(&auth_file_s);
-            }
-            Err(e) => return ToolOutcome::error(ErrorCode::ToolFailed, e),
+    match write_merged_header_file(adapter, ctx, &temp.0) {
+        Ok(Some(path)) => {
+            auth_file_s = path.to_string_lossy().to_string();
+            argv.push("-H");
+            argv.push(&auth_file_s);
         }
+        Ok(None) => {}
+        Err(e) => return ToolOutcome::error(ErrorCode::ToolFailed, e),
     }
     let out = match run_argv(
         &binary,
@@ -2503,16 +2535,17 @@ fn run_nuclei(
     }
     // DX-13: auth via 0600 header file (nuclei -H accepts a file;
     // verified from installed nuclei --help, decision 0013).
+    // SS-6: auth + required research headers merged in one 0600
+    // file (required wins collisions); path only in argv.
     let auth_file_s;
-    if let Some(material) = &adapter.settings.auth {
-        match material.write_header_file(&temp.0) {
-            Ok(path) => {
-                auth_file_s = path.to_string_lossy().to_string();
-                argv.push("-H");
-                argv.push(&auth_file_s);
-            }
-            Err(e) => return ToolOutcome::error(ErrorCode::ToolFailed, e),
+    match write_merged_header_file(adapter, ctx, &temp.0) {
+        Ok(Some(path)) => {
+            auth_file_s = path.to_string_lossy().to_string();
+            argv.push("-H");
+            argv.push(&auth_file_s);
         }
+        Ok(None) => {}
+        Err(e) => return ToolOutcome::error(ErrorCode::ToolFailed, e),
     }
     let out = match run_argv(
         &binary,
@@ -3332,5 +3365,53 @@ mod tests {
                 .contains("synthetic-session")
         );
         assert!(prepared.cache_extra.iter().any(|e| e.starts_with("auth@")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merged_header_file_carries_required_headers_0600() {
+        // SS-6: required headers join the 0600 header file even
+        // with no auth profile; value only in the file, not argv.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = Adapter {
+            tool: "httpx_probe",
+            settings: ExternalSettings::default(),
+            availability: Availability::BuiltIn,
+        };
+        let ctx = ToolContext {
+            roots: vec![],
+            timeout: Duration::from_secs(5),
+            capture_cap_bytes: 65536,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            session_id: "t".into(),
+            evidence: None,
+            scope: None,
+            required_headers: vec![rustysec_core::methodology::RequiredHeader {
+                name: "X-HackerOne-Research".into(),
+                value: "researcher-97".into(),
+            }],
+        };
+        let path = write_merged_header_file(&adapter, &ctx, dir.path())
+            .unwrap()
+            .expect("header file written");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "X-HackerOne-Research: researcher-97\n"
+        );
+        // Neither auth nor required: legacy argv unchanged (None).
+        let ctx_none = ToolContext {
+            required_headers: vec![],
+            ..ctx
+        };
+        assert!(
+            write_merged_header_file(&adapter, &ctx_none, dir.path())
+                .unwrap()
+                .is_none()
+        );
     }
 }

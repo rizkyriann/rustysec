@@ -634,7 +634,7 @@ fn findings_validate_impl(
             "approval": if yes { "explicit --yes (single run)" } else { "interactive" },
         }),
     )?;
-    let mut transport = HttpTransport::new(rate_cap);
+    let mut transport = HttpTransport::new(rate_cap).with_scope(&scope);
     let outcome = execute_plan(&plan, &scope, &mut transport, auth.as_deref(), rate_cap);
     // Persist probe evidence under a dedicated validation session
     // (evidence FK), then record the attempt + promotion rule.

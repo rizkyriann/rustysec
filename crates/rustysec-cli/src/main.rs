@@ -15,6 +15,7 @@ mod phase6_cli;
 mod phase8_cli;
 mod provider_setup;
 mod proxy_cli;
+mod scope_cli;
 mod skills_install;
 mod triage_cli;
 #[cfg(feature = "tui")]
@@ -151,6 +152,13 @@ pub(crate) struct Cli {
     /// Network scope file (allowlist/exclusions TOML)
     #[arg(long, global = true)]
     pub(crate) scope: Option<PathBuf>,
+    /// Operator override (SS-7): allow adapters with no required-
+    /// header channel (nmap/whatweb/naabu/browser) to run under a
+    /// program that requires research headers. Their requests will
+    /// NOT bear the headers; every use is audit-logged. Default:
+    /// such adapters are not advertised and are blocked.
+    #[arg(long = "allow-unsupported-header-adapters", global = true)]
+    pub(crate) allow_unsupported_header_adapters: bool,
     /// Bypass the tool-output cache (read and write) for this run
     #[arg(long = "no-cache", global = true)]
     no_cache: bool,
@@ -189,6 +197,7 @@ impl Cli {
             budget_tokens: self.budget_tokens,
             no_budget: self.no_budget,
             scope: self.scope.clone(),
+            allow_unsupported_header_adapters: self.allow_unsupported_header_adapters,
             no_cache: self.no_cache,
             save_output: self.save_output.clone(),
             save_output_raw: self.save_output_raw,
@@ -276,6 +285,12 @@ enum Command {
     Provider {
         #[command(subcommand)]
         action: ProviderAction,
+    },
+    /// Network scope setup: init wizard/flags, import scope.md/target.csv
+    /// (offline, deterministic, zero LLM; preview + confirmation)
+    Scope {
+        #[command(subcommand)]
+        action: scope_cli::ScopeAction,
     },
     /// Token/cost usage report (offline, no API key needed)
     Usage {
@@ -659,6 +674,7 @@ enum ConfigAction {
     Init,
 }
 
+#[derive(Debug)]
 pub(crate) struct CliError {
     code: u8,
     message: String,
@@ -899,6 +915,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
         Some(Command::Proof { action }) => proxy_cli::proof_command(cli, action),
         Some(Command::Config { action }) => config_command(cli, action),
         Some(Command::Provider { action }) => provider_command(cli, action),
+        Some(Command::Scope { action }) => scope_cli::scope_command(cli, action),
         Some(Command::Usage { session, since }) => usage_command(cli, session, since),
         Some(Command::Engage {
             prompt,
@@ -1637,6 +1654,7 @@ fn tools_command(cli: &Cli, action: &ToolsAction) -> CliResult<u8> {
                     "cache_class": d.cache_class,
                     "availability": d.availability.label(),
                     "available": d.availability.is_available(),
+                    "header_support": d.header_support.label(),
                     "install_hint": d.install_hint,
                 })
             })
@@ -1663,11 +1681,12 @@ fn tools_command(cli: &Cli, action: &ToolsAction) -> CliResult<u8> {
     }
     for d in &descriptors {
         println!(
-            "{:<16} binary={:<10} risk={:<16} cache={:<16} {}",
+            "{:<16} binary={:<10} risk={:<16} cache={:<16} headers={:<18} {}",
             d.tool,
             d.binary,
             d.risk_class.as_str(),
             d.cache_class,
+            d.header_support.label(),
             d.availability.label()
         );
         if matches!(action, ToolsAction::Doctor) && !d.availability.is_available() {
@@ -4348,6 +4367,22 @@ pub(crate) fn prepare_chat(
             material.model_label(rustysec_tools::cache::now_epoch_seconds())
         ));
     }
+    // SS-5: required research header names only in model context;
+    // values are engine-injected and never shown.
+    if let Some(scope) = &network_scope {
+        let required = rustysec_tools::required_headers::pairs(scope.program.as_ref());
+        if !required.is_empty() {
+            scope_summary.push_str(&format!(
+                "; program required header(s) {} are engine-injected on in-scope requests (values never shown; adapters without a header channel are {})",
+                rustysec_tools::required_headers::names(&required).join(", "),
+                if cli.allow_unsupported_header_adapters {
+                    "allowed by operator override"
+                } else {
+                    "not advertised"
+                }
+            ));
+        }
+    }
 
     // Phase 11 Wave A engagement binding: resolve + scope-hash
     // check BEFORE the API-key check and any provider/tool call.
@@ -4835,6 +4870,7 @@ pub(crate) fn prepare_chat(
             }),
         );
         gate.set_task(&task_id);
+        gate.set_allow_unsupported_header_adapters(cli.allow_unsupported_header_adapters);
         if let Some((engagement_id, _)) = &engagement {
             gate.set_graph_sink(Box::new(phase11_cli::StoreGraphSink {
                 store: store.clone(),
@@ -5009,6 +5045,50 @@ pub(crate) fn chat_command(
             2,
             "--json requires a one-shot prompt (argument or piped stdin), not the REPL",
         ));
+    }
+
+    // SS-12: deterministic scope guidance before provider
+    // construction — a network task without scope (or with an
+    // out-of-scope target) is answered by the engine, zero LLM
+    // tokens, even without an API key. Guided scan/engage/audit
+    // and explicit --no-tools keep their existing paths.
+    if let Some(prompt) = &one_shot
+        && !options.no_tools
+        && !options.engage
+        && !options.require_scope
+        && options.audit_path.is_none()
+        && options.guided_tools.is_empty()
+        // Usage/binding errors (skill pins, resume, auth,
+        // engagement) keep precedence in prepare_chat; guidance
+        // then still applies in run_agent_task.
+        && options.pinned_skills.is_empty()
+        && options.session.is_none()
+        && options.engagement.is_none()
+        && options.auth_profile.is_none()
+        && options.auth_b_profile.is_none()
+        && let Some(text) = scope_cli::early_scope_guidance(cli, options.mode_override, prompt)?
+    {
+        if cli.json {
+            println!(
+                "{}",
+                serde_json::json!({"event": "assistant_text", "text": text})
+            );
+            println!(
+                "{}",
+                serde_json::json!({
+                    "event": "task_terminated",
+                    "termination": "scope_guidance",
+                    "exit_code": 3,
+                    "summary": "deterministic scope guidance (zero LLM tokens)",
+                    "tool_calls": 0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                })
+            );
+        } else {
+            println!("{text}");
+        }
+        return Ok(3);
     }
 
     let mut ctx = prepare_chat(cli, options, one_shot.as_deref(), None)?;
@@ -5240,11 +5320,80 @@ fn run_agent_task(
     prompt: &str,
 ) -> CliResult<u8> {
     ensure_task(ctx, prompt)?;
-    refresh_memory(cli, ctx, prompt);
     let task_id = ctx.task_id.clone();
     if let Some(gate) = ctx.gate.as_mut() {
         gate.set_task(&task_id);
     }
+    // SS-12 (REPL/TUI agent path): same deterministic guidance as
+    // one-shot chat; the model is never asked to refuse and no
+    // network tool runs. Guided/engage flows are operator-pinned
+    // and already scope-checked.
+    if !ctx.options.engage
+        && ctx.options.guided_tools.is_empty()
+        && ctx.next_guided.is_none()
+        && let Some(text) =
+            scope_cli::scope_guidance(prompt, ctx.gate.as_ref().and_then(|gate| gate.scope()))
+    {
+        insert_audit(
+            &ctx.store,
+            &ctx.session_id,
+            &task_id,
+            "scope_guidance",
+            serde_json::json!({"exit_code": 3, "llm_tokens": 0}),
+        );
+        if let Some(ui) = &ctx.ui {
+            (ui.on_event)(&AgentEvent::AssistantDelta(text.clone()));
+        } else if cli.json {
+            println!(
+                "{}",
+                serde_json::json!({"event": "assistant_text", "text": text})
+            );
+            println!(
+                "{}",
+                serde_json::json!({
+                    "event": "task_terminated",
+                    "termination": "scope_guidance",
+                    "exit_code": 3,
+                    "summary": "deterministic scope guidance (zero LLM tokens)",
+                    "tool_calls": 0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "session_id": ctx.session_id,
+                    "task_id": task_id,
+                })
+            );
+            let _ = std::io::stdout().flush();
+        } else {
+            println!("{text}");
+        }
+        ctx.last_summary = "deterministic scope guidance (zero LLM tokens)".to_string();
+        ctx.last_termination = "scope_guidance".to_string();
+        ctx.last_exit = 3;
+        ctx.last_tool_calls = 0;
+        ctx.last_blocked_calls = 0;
+        ctx.agent_history.push((prompt.to_string(), text.clone()));
+        phase6_cli::checkpoint_task(
+            ctx,
+            &phase6_cli::Checkpoint {
+                prompt,
+                final_text: &text,
+                termination: "scope_guidance",
+                exit_code: 3,
+                input_tokens: 0,
+                output_tokens: 0,
+                tool_calls: 0,
+                blocked_calls: 0,
+                cache_hits: 0,
+            },
+        );
+        let _ = ctx
+            .store
+            .lock()
+            .unwrap()
+            .finish_task(&task_id, "failed", Some("scope_guidance"));
+        return Ok(3);
+    }
+    refresh_memory(cli, ctx, prompt);
     // Stat-based index freshness (D3-12): rescan when files changed.
     if let Some(index) = &ctx.skill_index {
         if index.is_stale() {
@@ -6367,11 +6516,7 @@ fn repl(cli: &Cli, ctx: &mut ChatContext, runtime: &tokio::runtime::Runtime) -> 
             "/tools" => {
                 match &ctx.gate {
                     Some(gate) => {
-                        let specs = gate.registry().advertised(
-                            ctx.mode,
-                            ctx.autonomy,
-                            gate.scope().is_some(),
-                        );
+                        let specs = gate.advertised_tools(ctx.mode, ctx.autonomy, None);
                         if specs.is_empty() {
                             eprintln!("no tools advertised for mode={}", ctx.mode);
                         }

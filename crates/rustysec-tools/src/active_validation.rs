@@ -1452,12 +1452,29 @@ fn run_sqlmap(adapter: &Adapter, pt: &ProbeTarget, ctx: &ToolContext) -> ToolOut
     };
     let (host_header, path_query) = authority_path(&pt.target);
     let _ = &parsed;
+    // SS-6: auth + required research headers in the 0600 request
+    // file (required wins; required UA replaces the default).
+    let required = ctx.effective_required_headers();
+    let required_ua = required
+        .iter()
+        .any(|h| h.name.eq_ignore_ascii_case("user-agent"));
     let mut request = format!(
-        "{} {path_query} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: rustysec-sqlmap-detect/1\r\nAccept: */*\r\n",
-        pt.method
+        "{} {path_query} HTTP/1.1\r\nHost: {host_header}\r\n{}Accept: */*\r\n",
+        pt.method,
+        if required_ua {
+            ""
+        } else {
+            "User-Agent: rustysec-sqlmap-detect/1\r\n"
+        }
     );
-    if let Some(material) = &adapter.settings.auth {
-        for (name, value) in material.header_pairs() {
+    {
+        let auth_pairs: Vec<(&str, &str)> = adapter
+            .settings
+            .auth
+            .as_ref()
+            .map(|m| m.header_pairs())
+            .unwrap_or_default();
+        for (name, value) in crate::required_headers::merged_pairs(auth_pairs, &required) {
             request.push_str(&format!("{name}: {value}\r\n"));
         }
     }

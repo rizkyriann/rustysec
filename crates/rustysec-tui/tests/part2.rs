@@ -391,6 +391,8 @@ fn backend_action_activity_blocks_overlap_and_stops_on_done() {
         session_id: None,
         provider: None,
         provider_models: None,
+        scope_preview: None,
+        scope: None,
         is_error: false,
     });
     assert!(app.activity.is_none());
@@ -443,6 +445,8 @@ fn action_done(app: &mut App) {
         session_id: None,
         provider: None,
         provider_models: None,
+        scope_preview: None,
+        scope: None,
         is_error: false,
     });
 }

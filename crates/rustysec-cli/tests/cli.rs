@@ -5146,3 +5146,179 @@ fn provider_status_masked_env_precedence_and_credential_file() {
         stderr(&out)
     );
 }
+
+#[test]
+fn scope_setup_phase_b_d_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    // Help surfaces both subcommands.
+    let out = run(dir.path(), &["scope", "--help"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("init"), "{text}");
+    assert!(text.contains("import"), "{text}");
+
+    // Non-interactive incomplete init fails closed.
+    let out = run(dir.path(), &["scope", "init"], &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+    assert!(
+        stderr(&out).contains("--allow is required"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!dir.path().join("scope.toml").exists());
+
+    // Dry-run renders without writing.
+    let out = run(
+        dir.path(),
+        &[
+            "scope",
+            "init",
+            "--name",
+            "example-program",
+            "--allow",
+            "*.example.com",
+            "--allow",
+            "example.com",
+            "--exclude",
+            "admin.example.com",
+            "--rate",
+            "30",
+            "--header",
+            "X-HackerOne-Research: researcher-97",
+            "--platform",
+            "hackerone",
+            "--type",
+            "bug-bounty",
+            "--dry-run",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("dry-run: nothing written"), "{text}");
+    assert!(text.contains("not legal permission"), "{text}");
+    assert!(!dir.path().join("scope.toml").exists());
+
+    // --yes writes; project config only with explicit flag.
+    let out = run(
+        dir.path(),
+        &[
+            "scope",
+            "init",
+            "--name",
+            "example-program",
+            "--allow",
+            "*.example.com",
+            "--exclude",
+            "admin.example.com",
+            "--rate",
+            "30",
+            "--yes",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(dir.path().join("scope.toml").exists());
+    assert!(!dir.path().join(".rustysec/config.toml").exists());
+
+    // Import compiles md/csv deterministically with a report.
+    std::fs::write(
+        dir.path().join("scope.md"),
+        "# Scope — contoh\n## Dalam cakupan\n- *.contoh.example\n## Di luar cakupan\n- admin.contoh.example\n## Aturan\n- Header wajib: X-Research: peneliti-1\n- Jangan DoS\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("target.csv"),
+        "target,notes\napi.contoh.example,ok\nlain.example.net,out\n",
+    )
+    .unwrap();
+    let out = run(
+        dir.path(),
+        &[
+            "scope",
+            "import",
+            "scope.md",
+            "--targets",
+            "target.csv",
+            "--out",
+            "imported.toml",
+            "--yes",
+            "--write-project-config",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("1 in-scope asset(s), 1 rejected"), "{text}");
+    assert!(text.contains("unenforced prose"), "{text}");
+    assert!(text.contains("provenance scope.md sha256="), "{text}");
+    assert!(dir.path().join("imported.toml").exists());
+    let config = std::fs::read_to_string(dir.path().join(".rustysec/config.toml")).unwrap();
+    assert!(
+        config.contains("scope_file = \"imported.toml\""),
+        "{config}"
+    );
+
+    // Secret column in CSV refuses the import.
+    std::fs::write(
+        dir.path().join("bad.csv"),
+        "target,password\napi.contoh.example,x\n",
+    )
+    .unwrap();
+    let out = run(
+        dir.path(),
+        &[
+            "scope",
+            "import",
+            "scope.md",
+            "--targets",
+            "bad.csv",
+            "--out",
+            "bad.toml",
+            "--yes",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+    assert!(!dir.path().join("bad.toml").exists());
+}
+
+#[test]
+fn chat_scope_guidance_zero_llm() {
+    let dir = tempfile::tempdir().unwrap();
+    // No scope, no API key: deterministic guidance, exit 3.
+    let out = run(dir.path(), &["chat", "recon example.com sekarang"], &[]);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("rustysec scope init"), "{text}");
+    assert!(text.contains("press s"), "{text}");
+    assert!(text.contains("--scope ./scope.toml"), "{text}");
+    assert!(text.contains("not legal permission"), "{text}");
+
+    // Out-of-scope target with a scope file: same guidance path.
+    std::fs::write(
+        dir.path().join("scope.toml"),
+        "name = \"example\"\nallowlist = [\"*.example.com\"]\nexclusions = [\"admin.example.com\"]\n",
+    )
+    .unwrap();
+    let out = run(
+        dir.path(),
+        &["--scope", "scope.toml", "chat", "scan admin.example.com"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert!(stdout(&out).contains("excluded"), "{}", stdout(&out));
+
+    // Learn question is not blocked by guidance (fails later on
+    // missing provider config, not with scope guidance).
+    let out = run(
+        dir.path(),
+        &["chat", "jelaskan apa itu recon subdomain"],
+        &[],
+    );
+    assert!(
+        !stdout(&out).contains("rustysec scope init"),
+        "{}",
+        stdout(&out)
+    );
+}

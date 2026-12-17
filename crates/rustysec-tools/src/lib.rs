@@ -24,7 +24,10 @@ pub mod policy;
 pub mod proxy;
 pub mod ratelimit;
 pub mod registry;
+pub mod required_headers;
 pub mod scope;
+pub mod scope_import;
+pub mod scope_writer;
 pub mod shell;
 pub mod validation;
 pub mod wave_a;
@@ -50,7 +53,15 @@ pub use policy::{
     GateConfig, GateOutcome, MemoryAuditSink, PolicyGate, SessionApproval,
 };
 pub use registry::Registry;
+pub use required_headers::{HeaderSupport, header_support};
 pub use scope::{NetworkScope, ScopeVerdict};
+pub use scope_import::{
+    CsvAsset, CsvRejection, ScopeImport, import_scope, parse_scope_markdown, parse_targets_csv,
+};
+pub use scope_writer::{
+    ScopeDiff, ScopeDraft, ScopePreview, ScopeValidation, ScopeWriteOutcome, ValidateOptions,
+    diff_scope, preview_scope, write_scope,
+};
 
 /// Static tool contract advertised to the model (FR-TOOL-1).
 #[derive(Debug, Clone)]
@@ -108,6 +119,23 @@ pub struct ToolContext {
     /// and generate target lists from it. `None` = no scope file;
     /// network adapters are blocked by the gate before execution.
     pub scope: Option<scope::NetworkScope>,
+    /// Scope Setup Phase A: merged required research headers
+    /// (scope `[program]` + engagement overlay), engine-injected
+    /// by native HTTP and header-capable adapters. Values are
+    /// never model-visible; surfaces record names only.
+    pub required_headers: Vec<rustysec_core::methodology::RequiredHeader>,
+}
+
+impl ToolContext {
+    /// Required headers for this execution: the gate-populated
+    /// merged set, falling back to the scope file's `[program]`
+    /// for direct (non-gate) construction in tests/embeddings.
+    pub fn effective_required_headers(&self) -> Vec<rustysec_core::methodology::RequiredHeader> {
+        if !self.required_headers.is_empty() {
+            return self.required_headers.clone();
+        }
+        crate::required_headers::pairs(self.scope.as_ref().and_then(|s| s.program.as_ref()))
+    }
 }
 
 /// Raw outcome of executing a tool, before envelope/evidence finalization.

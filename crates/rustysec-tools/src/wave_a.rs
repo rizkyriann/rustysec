@@ -15,6 +15,7 @@ use crate::external::{
     Adapter, Availability, ExternalDescriptor, ExternalSettings, MAX_TARGETS, TempDir,
     add_auth_disclosure, cap_data, clean_field, descriptor, finding, parse_failed, parse_jsonl,
     run_argv, timeout_or_failed, tool_failed, validate_targets, with_auth_label,
+    write_merged_header_file,
 };
 use crate::observations as obs;
 use crate::{
@@ -1160,14 +1161,14 @@ fn run_katana(
     // DX-13: auth via 0600 header file; only the path enters argv.
     // (katana -H file semantics unverified against a live binary,
     // see decision 0013.)
-    if let Some(material) = &adapter.settings.auth {
-        match material.write_header_file(&temp.0) {
-            Ok(path) => {
-                argv.push("-H".into());
-                argv.push(path.to_string_lossy().to_string());
-            }
-            Err(e) => return ToolOutcome::error(ErrorCode::ToolFailed, e),
+    // SS-6: merged auth + required headers, one 0600 file.
+    match write_merged_header_file(adapter, ctx, &temp.0) {
+        Ok(Some(path)) => {
+            argv.push("-H".into());
+            argv.push(path.to_string_lossy().to_string());
         }
+        Ok(None) => {}
+        Err(e) => return ToolOutcome::error(ErrorCode::ToolFailed, e),
     }
     let argv_refs: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
     let out = match run_argv(

@@ -56,6 +56,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
     if app.provider_form.is_some() {
         draw_provider_form(frame, app, area);
     }
+    if app.scope_form.is_some() {
+        draw_scope_form(frame, app, area);
+    }
     if app.confirm.is_some() {
         draw_confirm(frame, app, area);
     }
@@ -113,6 +116,20 @@ fn footer_text(app: &App) -> String {
     if let Some(msg) = &app.status_msg {
         return format!(" {msg}");
     }
+    if let Some(form) = &app.scope_form {
+        return match form.step {
+            1 => " Scope Setup step 1/5: Tab/Enter field · ←→ engagement type · Ctrl-N next · Esc cancel (nothing written)"
+                .to_string(),
+            2 => " Scope Setup step 2/5: Enter new entry · Tab allowlist/exclusions/next · live validation · Ctrl-N next · Esc back"
+                .to_string(),
+            3 => " Scope Setup step 3/5: rate, then Tab to risk classes (↑↓ + Space; none = all) · Ctrl-N next · Esc back"
+                .to_string(),
+            4 => " Scope Setup step 4/5: headers \"Name: value\" per line · Tab to User-Agent · Ctrl-N preview · Esc back"
+                .to_string(),
+            _ => " Scope Setup step 5/5: j/k scroll preview+diff · Enter save (backup + atomic 0600) · Esc back"
+                .to_string(),
+        };
+    }
     if let Some(form) = &app.provider_form {
         return if form.step == 2 {
             " Provider Setup step 2/2: type to filter · ↑↓ choose · Tab manual/list · Enter/Ctrl-S save model for all tiers · Esc back"
@@ -148,7 +165,8 @@ fn footer_text(app: &App) -> String {
         format!(" · filter: {}", sanitize_line(&app.filter))
     };
     let actions = match app.screen {
-        Screen::Dashboard => " · p provider setup (endpoint + API key, then pick a model)",
+        Screen::Dashboard => " · p provider setup · s scope setup",
+        Screen::Scope => " · s scope setup · Enter/i test target",
         Screen::Sessions => " · R resume e rename A archive D delete x export",
         Screen::Findings => " · s status v validate x export",
         Screen::Auth => " · D forget (add via CLI auth add)",
@@ -1155,11 +1173,62 @@ fn draw_provider_panel(frame: &mut Frame, app: &App, area: Rect) {
     draw_lines(frame, app, area, title, lines, 0);
 }
 
+fn draw_scope_panel(frame: &mut Frame, app: &App, area: Rect) {
+    let inner_w = area.width.saturating_sub(2) as usize;
+    let line = |text: String| Line::from(fit(&text, inner_w));
+    let needed = app.scope_setup_needed();
+    let (title, lines) = match &app.scope {
+        Some(s) => (
+            "Scope Setup (s)".to_string(),
+            vec![
+                line(format!(
+                    "{} · hash {}",
+                    sanitize_line(s.name.as_deref().unwrap_or("(unnamed)")),
+                    &s.hash[..12.min(s.hash.len())]
+                )),
+                line(format!(
+                    "allow {} · excl {} · rate {} · {}",
+                    s.allowlist.len(),
+                    s.exclusions.len(),
+                    s.rate_limit_per_target_per_minute
+                        .map(|r| format!("{r}/min"))
+                        .unwrap_or_else(|| "default".to_string()),
+                    sanitize_line(s.source.as_deref().unwrap_or(&app.scope_path))
+                )),
+                line("press s to edit (preview + diff before save)".to_string()),
+            ],
+        ),
+        None if needed => (
+            "Scope Setup — ACTION NEEDED (s)".to_string(),
+            vec![
+                line(format!(
+                    "no scope loaded · mode {} · network blocked",
+                    sanitize_line(&app.header.mode)
+                )),
+                line(format!(
+                    "press s to create {} — no TOML by hand",
+                    app.scope_path
+                )),
+                line("scope is enforcement, not legal permission".to_string()),
+            ],
+        ),
+        None => (
+            "Scope Setup (s)".to_string(),
+            vec![
+                line("no scope loaded · network work blocked".to_string()),
+                line(format!("press s to create {}", app.scope_path)),
+                line("scope is enforcement, not legal permission".to_string()),
+            ],
+        ),
+    };
+    draw_lines(frame, app, area, &title, lines, 0);
+}
+
 fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
     use DashPanel::*;
-    // Provider Setup strip is always first/prominent; the segment
-    // grid keeps the remaining space.
-    let provider_h = if app.dashboard.provider.credential_error.is_some() {
+    // Provider + Scope Setup strips are always first/prominent,
+    // side by side so the segment grid keeps its space.
+    let strip_h = if app.dashboard.provider.credential_error.is_some() {
         6
     } else {
         5
@@ -1167,9 +1236,14 @@ fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
     .min(area.height.saturating_sub(6).max(3));
     let split = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(provider_h), Constraint::Min(3)])
+        .constraints([Constraint::Length(strip_h), Constraint::Min(3)])
         .split(area);
-    draw_provider_panel(frame, app, split[0]);
+    let strips = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(56), Constraint::Percentage(44)])
+        .split(split[0]);
+    draw_provider_panel(frame, app, strips[0]);
+    draw_scope_panel(frame, app, strips[1]);
     let area = split[1];
     if area.width >= 110 && area.height >= 14 {
         // Wide: 3x2 grid. Overview/Engagement get the wider column
@@ -1938,6 +2012,10 @@ fn draw_scope(frame: &mut Frame, app: &App, area: Rect) {
             lines.push(Line::from(
                 "Network-active work without a declared scope is blocked by the gate.",
             ));
+            lines.push(Line::from(format!(
+                "Press s for Scope Setup — create {} without writing TOML by hand.",
+                app.scope_path
+            )));
         }
         Some(s) => {
             lines.push(Line::from(format!(
@@ -1949,6 +2027,28 @@ fn draw_scope(frame: &mut Frame, app: &App, area: Rect) {
                 sanitize_line(s.source.as_deref().unwrap_or("-"))
             )));
             lines.push(Line::from(format!("hash: {}", sanitize_line(&s.hash))));
+            lines.push(Line::from(format!(
+                "engagement type: {} · platform: {}",
+                sanitize_line(s.engagement_type.as_deref().unwrap_or("-")),
+                sanitize_line(s.platform.as_deref().unwrap_or("-"))
+            )));
+            lines.push(Line::from(format!(
+                "required research headers: {} · User-Agent: {}",
+                if s.required_headers.is_empty() {
+                    "none".to_string()
+                } else {
+                    s.required_headers
+                        .iter()
+                        .map(|(n, _)| sanitize_line(n))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                },
+                if s.required_user_agent.is_some() {
+                    "set (engine-injected)"
+                } else {
+                    "not set"
+                }
+            )));
             lines.push(Line::from(format!(
                 "rate limit: {}",
                 s.rate_limit_per_target_per_minute
@@ -2001,7 +2101,7 @@ fn draw_scope(frame: &mut Frame, app: &App, area: Rect) {
         )));
     }
     lines.push(Line::from(
-        "Scope editing stays in your editor; the TUI viewer is read-only.",
+        "Press s for Scope Setup (staged form, preview + diff, backup before save). Scope is technical enforcement, not legal permission.",
     ));
     draw_lines(
         frame,
@@ -2114,8 +2214,9 @@ fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
         ),
         Line::from("Guided scan form: Tab tools -> auth label; dalfox intrusive approve-each"),
         Line::from(
-            "Dashboard: p Provider Setup step 1 endpoint + API key masked (Enter/Ctrl-T fetch models, F2 show/hide, Ctrl-D remove key); step 2 pick one model for all tiers (type filter, ↑↓, Tab manual, Enter save)",
+            "Dashboard: p Provider Setup (endpoint+key masked, fetch/pick model, Enter save)",
         ),
+        Line::from("Dashboard/Scope: s Scope Setup (5 steps, preview+diff, Enter save, Esc back)"),
         Line::from("Esc/Ctrl-C              cancel running task; again to exit"),
         Line::from(format!("{q}                       quit (idle)")),
         Line::from("Ctrl-C                  quit (idle); cancel task; deny in modal"),
@@ -2504,6 +2605,272 @@ fn draw_provider_form(frame: &mut Frame, app: &App, area: Rect) {
                 app,
                 &format!("Provider Setup — step {}/2", form.step),
             ))
+            .wrap(Wrap { trim: false }),
+        rect,
+    );
+}
+
+fn draw_scope_form(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(form) = &app.scope_form else {
+        return;
+    };
+    let rect = centered(area, 88, 84);
+    let inner_w = rect.width.saturating_sub(4) as usize;
+    let inner_h = rect.height.saturating_sub(2) as usize;
+    let mut lines: Vec<Line> = Vec::new();
+    let field_line = |lines: &mut Vec<Line>, idx: usize, label: &str, value: &str| {
+        let marker = if form.field == idx { ">" } else { " " };
+        let cursor = if form.field == idx { "_" } else { "" };
+        let text = format!("{marker} {label:<16} {}{cursor}", sanitize_line(value));
+        if form.field == idx {
+            lines.push(Line::from(Span::styled(
+                fit(&text, inner_w),
+                app.theme.selected,
+            )));
+        } else {
+            lines.push(Line::from(fit(&text, inner_w)));
+        }
+    };
+    let multi_lines = |lines: &mut Vec<Line>, idx: usize, label: &str, text: &str, hint: &str| {
+        let marker = if form.field == idx { ">" } else { " " };
+        let head = format!("{marker} {label} ({hint})");
+        if form.field == idx {
+            lines.push(Line::from(Span::styled(
+                fit(&head, inner_w),
+                app.theme.selected,
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                fit(&head, inner_w),
+                app.theme.title,
+            )));
+        }
+        let entries: Vec<&str> = if text.is_empty() {
+            vec![""]
+        } else {
+            text.lines().collect()
+        };
+        let cap = 8usize;
+        let start = entries.len().saturating_sub(cap);
+        if start > 0 {
+            lines.push(Line::from(Span::styled(
+                format!("    (+{start} earlier lines)"),
+                app.theme.dim,
+            )));
+        }
+        for (i, entry) in entries.iter().enumerate().skip(start) {
+            let cursor = if form.field == idx && i + 1 == entries.len() {
+                "_"
+            } else {
+                ""
+            };
+            lines.push(Line::from(fit(
+                &format!("    {}{cursor}", sanitize_line(entry)),
+                inner_w,
+            )));
+        }
+    };
+    lines.push(Line::from(Span::styled(
+        fit(
+            "Scope is technical enforcement, not legal permission — only test systems the program authorizes you to test.",
+            inner_w,
+        ),
+        app.theme.warn,
+    )));
+    lines.push(Line::from(fit(
+        &format!(
+            "file: {} · saved scope is active for the next submit (no restart)",
+            app.scope_path
+        ),
+        inner_w,
+    )));
+    lines.push(Line::from(""));
+    match form.step {
+        1 => {
+            lines.push(Line::from(Span::styled(
+                "Step 1/5 — program name, platform, engagement type",
+                app.theme.title,
+            )));
+            field_line(&mut lines, 0, "name", &form.name);
+            field_line(&mut lines, 1, "platform", &form.platform);
+            field_line(&mut lines, 2, "engagement type", &form.engagement_type);
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                fit("platform: hackerone|bugcrowd|intigriti|immunefi|vdp|private|none (blank = none) · type: ←→ cycle bug-bounty|red-team|pentest|internal-audit|lab|learn", inner_w),
+                app.theme.dim,
+            )));
+        }
+        2 => {
+            lines.push(Line::from(Span::styled(
+                "Step 2/5 — allowlist / exclusions (one entry per line, live validation)",
+                app.theme.title,
+            )));
+            multi_lines(
+                &mut lines,
+                0,
+                "allowlist",
+                &form.allowlist_text,
+                "host, *.domain, URL, CIDR",
+            );
+            multi_lines(
+                &mut lines,
+                1,
+                "exclusions",
+                &form.exclusions_text,
+                "always win",
+            );
+            lines.push(Line::from(Span::styled(
+                "Enter = new entry · Tab = next field/step · no allow-all outside lab type",
+                app.theme.dim,
+            )));
+        }
+        3 => {
+            lines.push(Line::from(Span::styled(
+                "Step 3/5 — rate limit + allowed risk classes",
+                app.theme.title,
+            )));
+            field_line(&mut lines, 0, "rate /min/target", &form.rate_text);
+            lines.push(Line::from(Span::styled(
+                fit(
+                    &format!(
+                        "{} risk classes (↑↓ + Space; none selected = all, approvals still apply)",
+                        if form.field == 1 { ">" } else { " " }
+                    ),
+                    inner_w,
+                ),
+                if form.field == 1 {
+                    app.theme.selected
+                } else {
+                    app.theme.title
+                },
+            )));
+            for (i, (class, on)) in form.risk.iter().enumerate() {
+                let text = format!(
+                    "    {} [{}] {}",
+                    if form.field == 1 && i == form.risk_idx {
+                        ">"
+                    } else {
+                        " "
+                    },
+                    if *on { "x" } else { " " },
+                    class
+                );
+                if form.field == 1 && i == form.risk_idx {
+                    lines.push(Line::from(Span::styled(
+                        fit(&text, inner_w),
+                        app.theme.selected,
+                    )));
+                } else {
+                    lines.push(Line::from(fit(&text, inner_w)));
+                }
+            }
+            lines.push(Line::from(Span::styled(
+                "rate blank = config default · scope can only lower the rate",
+                app.theme.dim,
+            )));
+        }
+        4 => {
+            lines.push(Line::from(Span::styled(
+                "Step 4/5 — required research headers + User-Agent (engine-injected)",
+                app.theme.title,
+            )));
+            multi_lines(
+                &mut lines,
+                0,
+                "headers",
+                &form.headers_text,
+                "Name: value per line",
+            );
+            field_line(&mut lines, 1, "user-agent", &form.user_agent);
+            lines.push(Line::from(Span::styled(
+                fit("header values never enter the model prompt/envelope/audit (names only) · adapters without a header channel stay unadvertised", inner_w),
+                app.theme.dim,
+            )));
+        }
+        _ => {
+            lines.push(Line::from(Span::styled(
+                "Step 5/5 — preview TOML + diff (Enter saves: backup .toml.bak + atomic 0600)",
+                app.theme.title,
+            )));
+            match &form.preview {
+                None => {
+                    lines.push(Line::from("building preview… (spinner in header/footer)"));
+                }
+                Some(preview) => {
+                    lines.push(Line::from(fit(
+                        &format!("{} · hash {}", preview.path, preview.hash),
+                        inner_w,
+                    )));
+                    let mut body: Vec<String> = Vec::new();
+                    body.push("--- diff vs current file ---".to_string());
+                    body.extend(preview.diff_text.lines().map(|l| l.to_string()));
+                    for warning in &preview.warnings {
+                        body.push(format!("warning: {warning}"));
+                    }
+                    body.push("--- scope.toml preview ---".to_string());
+                    body.extend(preview.rendered.lines().map(|l| l.to_string()));
+                    let reserved = lines.len() + 4;
+                    let view_h = inner_h.saturating_sub(reserved).max(1);
+                    let start = form.preview_scroll.min(body.len().saturating_sub(view_h));
+                    for text in body.iter().skip(start).take(view_h) {
+                        // sanitize_line trims; restore TOML indent.
+                        let indent = text.len() - text.trim_start_matches(' ').len();
+                        let shown = format!("{}{}", " ".repeat(indent.min(8)), sanitize_line(text));
+                        lines.push(Line::from(fit(&shown, inner_w)));
+                    }
+                    if body.len() > view_h {
+                        lines.push(Line::from(Span::styled(
+                            format!(
+                                "showing {}–{} of {} lines · j/k/PgUp/PgDn scroll",
+                                start + 1,
+                                (start + view_h).min(body.len()),
+                                body.len()
+                            ),
+                            app.theme.dim,
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    // Live validation (steps 1-4; step 5 preview carries its own).
+    if form.step < 5 {
+        let validation = form.validation();
+        for error in validation.errors.iter().take(4) {
+            lines.push(Line::from(Span::styled(
+                fit(&format!("error: {}", sanitize_line(error)), inner_w),
+                app.theme.error,
+            )));
+        }
+        if validation.errors.len() > 4 {
+            lines.push(Line::from(Span::styled(
+                format!("(+{} more errors)", validation.errors.len() - 4),
+                app.theme.error,
+            )));
+        }
+        for warning in validation.warnings.iter().take(2) {
+            lines.push(Line::from(Span::styled(
+                fit(&format!("warning: {}", sanitize_line(warning)), inner_w),
+                app.theme.warn,
+            )));
+        }
+    }
+    if let Some(activity) = app.activity_line() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            fit(&activity, inner_w),
+            app.theme.title,
+        )));
+    } else if let Some(message) = &form.message {
+        lines.push(Line::from(""));
+        for text in sanitize_text(message).lines().take(4) {
+            lines.push(Line::from(Span::styled(fit(text, inner_w), app.theme.warn)));
+        }
+    }
+    frame.render_widget(Clear, rect);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block(app, &format!("Scope Setup — step {}/5", form.step)))
             .wrap(Wrap { trim: false }),
         rect,
     );

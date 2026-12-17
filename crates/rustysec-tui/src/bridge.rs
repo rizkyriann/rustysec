@@ -18,7 +18,7 @@
 //!   filesystem-write), and the modal forces it off again.
 
 use crate::app::{ActionRequest, ApprovalPrompt, Screen};
-use crate::data::{ProviderModelList, ProviderSetupData};
+use crate::data::{ProviderModelList, ProviderSetupData, ScopeData, ScopePreviewData};
 use rustysec_tools::policy::{ApprovalDecision, ApprovalHandler, ApprovalRequest};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -329,6 +329,10 @@ pub struct ActionOutcome {
     pub provider: Option<ProviderSetupData>,
     /// Fetched model list for Provider Setup step 2 (fetch only).
     pub provider_models: Option<ProviderModelList>,
+    /// Scope Setup step-5 preview (preview action only).
+    pub scope_preview: Option<Box<ScopePreviewData>>,
+    /// Freshly saved scope (save action only).
+    pub scope: Option<Box<ScopeData>>,
 }
 
 /// The CLI-owned backend: agent tasks + actions through the same

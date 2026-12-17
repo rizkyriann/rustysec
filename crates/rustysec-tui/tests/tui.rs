@@ -111,6 +111,10 @@ fn fixture_app() -> App {
             exclusions: scope.exclusions_raw().to_vec(),
             allowed_risk_classes: vec![],
             rate_limit_per_target_per_minute: scope.rate_limit_per_target_per_minute,
+            engagement_type: None,
+            platform: None,
+            required_headers: vec![],
+            required_user_agent: None,
             hash: scope.hash.clone(),
             scope,
         }),
@@ -175,6 +179,8 @@ fn action_done(app: &mut App) {
         session_id: None,
         provider: None,
         provider_models: None,
+        scope_preview: None,
+        scope: None,
         is_error: false,
     });
 }
@@ -1210,6 +1216,8 @@ fn provider_setup_two_step_fetch_pick_and_save() {
             truncated: false,
             error: None,
         }),
+        scope_preview: None,
+        scope: None,
         is_error: false,
     });
     let form = app.provider_form.as_ref().unwrap();
@@ -1270,6 +1278,8 @@ fn provider_setup_preselects_current_and_manual_fallbacks() {
             truncated: false,
             error: None,
         }),
+        scope_preview: None,
+        scope: None,
         is_error: false,
     });
     assert_eq!(
@@ -1314,6 +1324,8 @@ fn provider_setup_preselects_current_and_manual_fallbacks() {
             truncated: false,
             error: Some("authentication failed (HTTP 401)".to_string()),
         }),
+        scope_preview: None,
+        scope: None,
         is_error: false,
     });
     let form = app.provider_form.as_ref().unwrap();
@@ -1350,6 +1362,8 @@ fn provider_setup_preselects_current_and_manual_fallbacks() {
         session_id: None,
         provider: None,
         provider_models: Some(ProviderModelList::default()),
+        scope_preview: None,
+        scope: None,
         is_error: false,
     });
     let form = app.provider_form.as_ref().unwrap();
@@ -1366,4 +1380,235 @@ fn provider_setup_preselects_current_and_manual_fallbacks() {
     let effects = key(&mut app, KeyCode::Enter);
     assert!(effects.is_empty());
     assert!(app.provider_form.is_some());
+}
+
+// ------------------------------------------------------- Scope Setup (SS-8)
+
+fn ctrl(app: &mut App, c: char) -> Vec<Effect> {
+    app.update(UiEvent::Key(
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL),
+        10_000,
+    ))
+}
+fn paste(app: &mut App, text: &str) {
+    app.update(UiEvent::Paste(text.to_string(), 10_000));
+}
+fn type_text(app: &mut App, text: &str) {
+    for c in text.chars() {
+        ch(app, c);
+    }
+}
+
+#[test]
+fn scope_setup_action_needed_staged_form_preview_and_save() {
+    use rustysec_tui::ScopePreviewData;
+    use rustysec_tui::app::ActionRequest;
+    let mut app = fixture_app();
+    app.scope = None;
+    app.scope_path = "./scope.toml".to_string();
+    app.header.mode = "bug-bounty".to_string();
+    app.header.scope_label = "none".to_string();
+    assert!(app.scope_setup_needed());
+    let text = render_to_string(&app, 160, 40);
+    assert!(text.contains("Scope Setup — ACTION NEEDED (s)"), "{text}");
+    assert!(text.contains("press s to create ./scope.toml"), "{text}");
+
+    // Step 1: name/platform/type.
+    ch(&mut app, 's');
+    let form = app.scope_form.as_ref().unwrap();
+    assert_eq!(form.step, 1);
+    assert_eq!(form.engagement_type, "bug-bounty");
+    let text = render_to_string(&app, 160, 40);
+    assert!(text.contains("Scope Setup — step 1/5"), "{text}");
+    assert!(
+        text.contains("not legal permission"),
+        "SS-13 line on the form:\n{text}"
+    );
+    paste(&mut app, "example-program");
+    key(&mut app, KeyCode::Tab);
+    type_text(&mut app, "hackerone");
+    key(&mut app, KeyCode::Tab);
+    ctrl(&mut app, 'n');
+    assert_eq!(app.scope_form.as_ref().unwrap().step, 2);
+
+    // Step 2: invalid entry is flagged live and blocks advance.
+    paste(&mut app, "not a host\nexample.com");
+    let text = render_to_string(&app, 160, 40);
+    assert!(text.contains("error: allowlist entry"), "{text}");
+    ctrl(&mut app, 'n');
+    assert_eq!(
+        app.scope_form.as_ref().unwrap().step,
+        2,
+        "invalid allowlist must not advance"
+    );
+    ctrl(&mut app, 'u');
+    paste(&mut app, "*.example.com\nexample.com");
+    key(&mut app, KeyCode::Tab);
+    paste(&mut app, "admin.example.com\nexample.com");
+    let text = render_to_string(&app, 160, 40);
+    assert!(
+        text.contains("exclusion wins"),
+        "in+out conflict disclosed:\n{text}"
+    );
+    ctrl(&mut app, 'n');
+    assert_eq!(app.scope_form.as_ref().unwrap().step, 3);
+
+    // Step 3: rate + risk toggles.
+    type_text(&mut app, "30");
+    key(&mut app, KeyCode::Tab);
+    key(&mut app, KeyCode::Down);
+    ch(&mut app, ' ');
+    key(&mut app, KeyCode::Down);
+    ch(&mut app, ' ');
+    ctrl(&mut app, 'n');
+    assert_eq!(app.scope_form.as_ref().unwrap().step, 4);
+
+    // Step 4: research header + UA; advancing dispatches preview.
+    paste(&mut app, "X-HackerOne-Research: researcher-97");
+    key(&mut app, KeyCode::Tab);
+    type_text(&mut app, "researcher-agent");
+    let effects = ctrl(&mut app, 'n');
+    assert_eq!(app.scope_form.as_ref().unwrap().step, 5);
+    match &effects[0] {
+        Effect::Action(action @ ActionRequest::ScopePreview { draft }) => {
+            assert_eq!(draft.name, "example-program");
+            assert_eq!(draft.platform, "hackerone");
+            assert_eq!(draft.allowlist, vec!["*.example.com", "example.com"]);
+            assert_eq!(draft.rate_limit_per_target_per_minute, Some(30));
+            assert_eq!(
+                draft.allowed_risk_classes,
+                vec!["network-passive", "network-active"]
+            );
+            assert_eq!(
+                draft.required_headers,
+                vec![(
+                    "X-HackerOne-Research".to_string(),
+                    "researcher-97".to_string()
+                )]
+            );
+            assert!(
+                !format!("{action:?}").contains("researcher-97"),
+                "header value must not reach Debug"
+            );
+        }
+        other => panic!("expected ScopePreview, got {other:?}"),
+    }
+    assert!(
+        app.activity_line()
+            .is_some_and(|l| l.contains("building scope preview")),
+        "worker spinner while preview runs"
+    );
+
+    // Preview folds in; Enter dispatches the confirmed save.
+    let saved_scope = NetworkScope::parse(
+        "name = \"example-program\"\nallowlist = [\"*.example.com\", \"example.com\"]\n\
+         exclusions = [\"admin.example.com\", \"example.com\"]\n\
+         allowed_risk_classes = [\"network-active\", \"network-passive\"]\n\
+         rate_limit_per_target_per_minute = 30\nengagement_type = \"bug-bounty\"\n\
+         [program]\nplatform = \"hackerone\"\nrequired_user_agent = \"researcher-agent\"\n\
+         [[program.required_headers]]\nname = \"X-HackerOne-Research\"\nvalue = \"researcher-97\"\n",
+    )
+    .unwrap();
+    app.update(UiEvent::ActionDone {
+        notice: "scope preview ready".to_string(),
+        refresh: None,
+        session_id: None,
+        provider: None,
+        provider_models: None,
+        scope_preview: Some(Box::new(ScopePreviewData {
+            path: "./scope.toml".to_string(),
+            rendered: "allowlist = [\"example.com\"]\n".to_string(),
+            diff_text: "+ allowlist example.com\n+ required header x-hackerone-research"
+                .to_string(),
+            hash: saved_scope.hash.clone(),
+            warnings: vec![],
+        })),
+        scope: None,
+        is_error: false,
+    });
+    let text = render_to_string(&app, 160, 40);
+    assert!(text.contains("step 5/5"), "{text}");
+    assert!(text.contains("+ required header"), "{text}");
+    assert!(text.contains("scope.toml preview"), "{text}");
+    let effects = key(&mut app, KeyCode::Enter);
+    assert!(
+        matches!(&effects[0], Effect::Action(ActionRequest::ScopeSave { .. })),
+        "{effects:?}"
+    );
+
+    // Saved scope replaces panel/header/read-only view at once.
+    let hash = saved_scope.hash.clone();
+    app.update(UiEvent::ActionDone {
+        notice: "scope saved".to_string(),
+        refresh: None,
+        session_id: None,
+        provider: None,
+        provider_models: None,
+        scope_preview: None,
+        scope: Some(Box::new(ScopeData::from_scope(
+            &saved_scope,
+            Some("./scope.toml".to_string()),
+        ))),
+        is_error: false,
+    });
+    assert!(app.scope_form.is_none());
+    assert!(!app.scope_setup_needed());
+    assert_eq!(app.header.scope_label, "example-program");
+    assert_eq!(app.scope.as_ref().unwrap().hash, hash);
+    let text = render_to_string(&app, 160, 40);
+    assert!(text.contains("Scope Setup (s)"), "{text}");
+    assert!(text.contains(&hash[..12]), "{text}");
+    app.screen = Screen::Scope;
+    let text = render_to_string(&app, 160, 40);
+    assert!(text.contains(&format!("hash: {hash}")), "{text}");
+    assert!(text.contains("X-HackerOne-Research"), "{text}");
+    assert!(
+        !text.contains("researcher-97"),
+        "header value not rendered on Scope panel:\n{text}"
+    );
+}
+
+#[test]
+fn scope_setup_cancel_and_prefill_existing() {
+    let mut app = fixture_app();
+    let hash_before = app.scope.as_ref().unwrap().hash.clone();
+    ch(&mut app, 's');
+    let form = app.scope_form.as_ref().unwrap();
+    assert_eq!(form.name, "lab");
+    assert!(form.allowlist_text.contains("example.com"));
+    assert_eq!(form.rate_text, "30");
+    // Esc on step 1 cancels: no effect, scope untouched.
+    let effects = key(&mut app, KeyCode::Esc);
+    assert!(effects.is_empty());
+    assert!(app.scope_form.is_none());
+    assert_eq!(app.scope.as_ref().unwrap().hash, hash_before);
+    assert!(
+        app.status_msg
+            .as_deref()
+            .is_some_and(|m| m.contains("nothing written"))
+    );
+    // Esc from a later step goes back, keeping edits.
+    ch(&mut app, 's');
+    ctrl(&mut app, 'n');
+    assert_eq!(app.scope_form.as_ref().unwrap().step, 2);
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(app.scope_form.as_ref().unwrap().step, 1);
+}
+
+#[test]
+fn scope_setup_validation_allow_all_and_empty() {
+    let mut app = fixture_app();
+    app.scope = None;
+    app.header.mode = "bug-bounty".to_string();
+    ch(&mut app, 's');
+    // Empty allowlist cannot advance past step 2.
+    ctrl(&mut app, 'n');
+    ctrl(&mut app, 'n');
+    assert_eq!(app.scope_form.as_ref().unwrap().step, 2);
+    // Allow-all refused outside lab (SS-13), allowed in lab type.
+    paste(&mut app, "*");
+    let errors = app.scope_form.as_ref().unwrap().step_errors(2);
+    assert!(errors.iter().any(|e| e.contains("allow-all")), "{errors:?}");
+    app.scope_form.as_mut().unwrap().engagement_type = "lab".to_string();
+    assert!(app.scope_form.as_ref().unwrap().step_errors(2).is_empty());
 }

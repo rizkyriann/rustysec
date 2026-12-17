@@ -1390,12 +1390,8 @@ impl<'a> Agent<'a> {
             // Decision 0007: synthesis advertises no tools at all.
             Vec::new()
         } else if self.config.tools_enabled && classification.needs_tools {
-            self.gate.registry().advertised_filtered(
-                self.config.mode,
-                self.config.autonomy,
-                has_scope,
-                allowlist.as_ref(),
-            )
+            self.gate
+                .advertised_tools(self.config.mode, self.config.autonomy, allowlist.as_ref())
         } else {
             Vec::new()
         };
@@ -1770,13 +1766,7 @@ impl<'a> Agent<'a> {
                 }
                 tool_schemas = self
                     .gate
-                    .registry()
-                    .advertised_filtered(
-                        self.config.mode,
-                        self.config.autonomy,
-                        has_scope,
-                        Some(&set),
-                    )
+                    .advertised_tools(self.config.mode, self.config.autonomy, Some(&set))
                     .iter()
                     .map(slim_schema)
                     .collect();

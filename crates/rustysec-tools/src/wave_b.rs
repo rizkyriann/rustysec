@@ -773,23 +773,32 @@ fn run_ffuf(
         argv.push("-H".into());
         argv.push(format!("Host: FUZZ.{domain}"));
     }
-    // DX-13 argv injection (disclosed in approval + envelope).
-    if let Some(material) = &adapter.settings.auth {
-        for (name, value) in material.header_pairs() {
+    // DX-13 argv injection (disclosed in approval + envelope),
+    // merged with SS-6 required research headers (required wins
+    // collisions; ffuf has no header-file channel).
+    {
+        let required = ctx.effective_required_headers();
+        let auth_pairs: Vec<(&str, &str)> = adapter
+            .settings
+            .auth
+            .as_ref()
+            .map(|m| m.header_pairs())
+            .unwrap_or_default();
+        for (name, value) in crate::required_headers::merged_pairs(auth_pairs, &required) {
             if validated
                 .args
                 .header_name
                 .as_deref()
-                .is_some_and(|fuzzed| fuzzed.eq_ignore_ascii_case(name))
+                .is_some_and(|fuzzed| fuzzed.eq_ignore_ascii_case(&name))
             {
                 return ToolOutcome::error(
                     ErrorCode::ToolFailed,
-                    "ffuf header fuzzing conflicts with an auth profile header; refusing to overwrite session material",
+                    "ffuf header fuzzing conflicts with an auth/required header; refusing to overwrite it",
                 );
             }
             if name.eq_ignore_ascii_case("cookie") {
                 argv.push("-b".into());
-                argv.push(value.to_string());
+                argv.push(value);
             } else {
                 argv.push("-H".into());
                 argv.push(format!("{name}: {value}"));

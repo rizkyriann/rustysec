@@ -141,7 +141,7 @@ pub struct ScopeFile {
 }
 
 #[derive(Debug, Clone)]
-enum Entry {
+pub(crate) enum Entry {
     Domain(String, Option<u16>),
     Wildcard(String, Option<u16>), // suffix without "*.", subdomains, not apex
     Ip(IpAddr, Option<u16>),
@@ -207,7 +207,7 @@ fn split_host_port(s: &str) -> Result<(String, Option<u16>), String> {
     }
 }
 
-fn parse_entry(raw: &str) -> Result<Entry, String> {
+pub(crate) fn parse_entry(raw: &str) -> Result<Entry, String> {
     let s = raw.trim();
     if s.is_empty() {
         return Err("empty scope entry".into());

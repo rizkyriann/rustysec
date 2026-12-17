@@ -2168,6 +2168,8 @@ pub struct WorkerContext {
     pub output_exporter: Option<Arc<OutputExporter>>,
     /// Wave A program rules enforced by the policy gate.
     pub program: ProgramRules,
+    /// SS-7 operator override for header-unsupported adapters.
+    pub allow_unsupported_header_adapters: bool,
 }
 
 fn finish(
@@ -2429,6 +2431,7 @@ pub fn execute_intent(ctx: &WorkerContext, worker: &str, intent: &IntentRow) {
         }),
     );
     gate.set_task(&ctx.task_id);
+    gate.set_allow_unsupported_header_adapters(ctx.allow_unsupported_header_adapters);
     gate.set_program(Some(ctx.program.clone()));
     gate.set_intent(Some(intent.id.clone()));
     gate.set_graph_sink(Box::new(StoreGraphSink {
@@ -3400,9 +3403,25 @@ pub fn hunt_command(cli: &Cli, args: &HuntArgs) -> CliResult<u8> {
     settings.auth = auth_material;
     settings.auth_b = auth_b_material;
     let descriptors = rustysec_tools::external::descriptors(&settings);
+    // SS-7: under required research headers, adapters with no
+    // header channel are unavailable to the planner unless the
+    // operator overrode (gate also blocks, defense in depth).
+    let required_present = !rustysec_tools::required_headers::pairs(Some(
+        &rustysec_tools::required_headers::merge_program(
+            scope.program.as_ref(),
+            Some(engagement.program.clone()),
+        )
+        .unwrap_or_default(),
+    ))
+    .is_empty();
     let available_tools: BTreeSet<String> = descriptors
         .iter()
         .filter(|d| d.availability.is_available())
+        .filter(|d| {
+            !required_present
+                || cli.allow_unsupported_header_adapters
+                || d.header_support.carries_required_headers()
+        })
         .map(|d| d.tool.to_string())
         .collect();
     let missing_tools: Vec<String> = descriptors
@@ -3695,6 +3714,7 @@ pub fn hunt_command(cli: &Cli, args: &HuntArgs) -> CliResult<u8> {
         touched: touched.clone(),
         output_exporter: output_exporter_for(cli, cfg, Some(engagement.name.clone()))?,
         program: engagement.program.clone(),
+        allow_unsupported_header_adapters: cli.allow_unsupported_header_adapters,
     });
 
     let prior_provider_tokens = store
