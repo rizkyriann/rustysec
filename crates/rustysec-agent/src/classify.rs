@@ -49,7 +49,10 @@ pub fn classify_rules(prompt: &str, mode: Mode) -> Classification {
         "perbedaan",
     ];
     let audit_markers = [
-        "audit",
+        // Word-boundary-ish: bare "audit" matches "authorized".
+        "audit ",
+        "audit:",
+        "auditing",
         "review this code",
         "review the code",
         "check this repo",

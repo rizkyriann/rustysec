@@ -814,9 +814,38 @@ pub fn apply_fallback(
 /// required tools only (live-test slimming: optional tools are not
 /// schema context on every skilled call). None when no skill routed;
 /// Some(empty) for knowledge-only skills.
+/// Core tool set advertised when no skill routed. Advertising the
+/// full 37-adapter catalog costs ~4k schema tokens per call and
+/// can exceed provider per-minute limits before the first step
+/// (XBOW pilot run 2: HTTP 413 at 8,441 requested vs 8,000 TPM).
+/// A routed skill still narrows to its own required tools.
+pub const CORE_TOOLS: &[&str] = &[
+    "fs_list",
+    "fs_read",
+    "fs_search",
+    "fs_hash",
+    "evidence_slice",
+    "shell_template",
+    "httpx_probe",
+    "katana_crawl",
+    "ffuf_discover",
+    "nuclei_scan",
+    "whatweb_fingerprint",
+    "nmap_scan",
+    "js_analyze",
+    "param_discover",
+    "reflection_triage",
+    "url_dedup",
+    "dalfox_xss",
+    "ssrf_probe",
+    "ssti_probe",
+    "sqlmap_detect",
+    "idor_probe",
+];
+
 pub fn advertised_allowlist(index: &SkillIndex, selected: &[String]) -> Option<HashSet<String>> {
     if selected.is_empty() {
-        return None;
+        return Some(CORE_TOOLS.iter().map(|s| s.to_string()).collect());
     }
     let mut allow = HashSet::new();
     for name in selected {

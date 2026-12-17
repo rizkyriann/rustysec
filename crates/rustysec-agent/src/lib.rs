@@ -914,6 +914,12 @@ impl<'a> Agent<'a> {
             {
                 rustysec_skills::routing::advertised_allowlist(&engine.index, &decision.selected)
             }
+            _ if self.config.optimization != OptimizationProfile::Baseline => Some(
+                rustysec_skills::routing::CORE_TOOLS
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+            ),
             _ => None,
         };
         let advertised = if guided {
