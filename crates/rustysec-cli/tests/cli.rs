@@ -266,7 +266,7 @@ fn phase10_wave_b_doctor_and_guided_pins() {
     assert!(text.contains("ffuf fuzzing wordlist:"), "{text}");
     assert!(text.contains("SecLists"), "{text}");
     assert!(
-        text.contains("sudo apt install seclists ffuf")
+        text.contains("SecLists") && text.contains("ffuf")
             || text.contains("source: autodetected SecLists/dirb"),
         "{text}"
     );

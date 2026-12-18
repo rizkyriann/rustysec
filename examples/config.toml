@@ -172,7 +172,7 @@ max_output_capture_mb = 16 # raw capture cap per execution; truncation is disclo
 # ffuf_path = "/usr/local/bin/ffuf" # Phase 10 Wave B
 # whatweb_path = "/usr/local/bin/whatweb" # GPL-2.0; never bundled
 # trivy_path = "/usr/local/bin/trivy"
-# ffuf_wordlist = "~/wordlists/common.txt" # optional custom alternative to SecLists; fuzzing requires ffuf + SecLists (sudo apt install seclists ffuf) or this local file; never downloaded/bundled, model can never set it
+# ffuf_wordlist = "~/wordlists/common.txt" # optional custom alternative to SecLists; fuzzing requires ffuf + SecLists (Kali/Ubuntu: sudo apt install seclists ffuf; Debian: clone SecLists to /usr/share/seclists) or this local file; never downloaded/bundled, model can never set it
 ffuf_max_wordlist_entries = 100000 # entry cap; may only be lowered (DX-7)
 ffuf_hybrid_wordlist = true # merge deterministic target-derived + capped AI words over the base; false = base wordlist only
 # trivy_cache_dir = "~/.cache/trivy" # operator-provisioned offline DB; RustySec never downloads it during a scan

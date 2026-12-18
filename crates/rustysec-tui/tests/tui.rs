@@ -970,7 +970,7 @@ fn loader_reads_usage_sessions_findings_report_tools() {
         wordlist.as_deref().is_some_and(|line| {
             line.contains("Fuzzing wordlist:")
                 && line.contains("SecLists")
-                && (line.contains("READY") || line.contains("sudo apt install seclists ffuf"))
+                && (line.contains("READY") || line.contains("ffuf"))
         }),
         "{wordlist:?}"
     );

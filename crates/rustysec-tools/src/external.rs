@@ -302,7 +302,7 @@ const DEFS: &[AdapterDef] = &[
         min_version: (2, 0, 0),
         risk_class: RiskClass::NetworkActive,
         cache_class: "active-network",
-        install_hint: "required for fuzzing: install ffuf + SecLists yourself (Debian/Kali/Ubuntu: sudo apt install ffuf seclists), or set tools.ffuf_path and tools.ffuf_wordlist to a custom local wordlist; RustySec never downloads or auto-installs either",
+        install_hint: "required for fuzzing: install ffuf + SecLists yourself (Kali/Ubuntu: sudo apt install ffuf seclists; Debian: sudo apt install ffuf git && sudo git clone https://github.com/danielmiessler/SecLists.git /usr/share/seclists), or set tools.ffuf_path and tools.ffuf_wordlist to a custom local wordlist; RustySec never downloads or auto-installs either",
     },
     AdapterDef {
         tool: "whatweb_fingerprint",

@@ -66,7 +66,33 @@ pub fn discover_default_wordlist() -> Option<PathBuf> {
 /// Direct install guidance shown by doctor/TUI. SecLists + ffuf are
 /// required dependencies for fuzzing readiness; a custom local
 /// wordlist is the only alternative. Nothing is bundled/downloaded.
-pub const FFUF_SECLISTS_INSTALL_GUIDANCE: &str = "Install SecLists + ffuf (Debian/Kali/Ubuntu: sudo apt install seclists ffuf), then re-run `rustysec tools doctor`; or set tools.ffuf_wordlist to a custom local wordlist. RustySec never downloads wordlists or auto-installs tools.";
+/// Guidance is distro-aware: Kali/Ubuntu package SecLists, while
+/// stock Debian does not, so Debian operators clone the official
+/// SecLists repository into the autodetected location instead.
+pub fn ffuf_seclists_install_guidance() -> String {
+    let os_release = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+    ffuf_seclists_install_guidance_for_os_release(&os_release)
+}
+
+pub fn ffuf_seclists_install_guidance_for_os_release(os_release: &str) -> String {
+    let mut id = "";
+    let mut id_like = "";
+    for line in os_release.lines() {
+        if let Some(value) = line.strip_prefix("ID=") {
+            id = value.trim().trim_matches('"');
+        } else if let Some(value) = line.strip_prefix("ID_LIKE=") {
+            id_like = value.trim().trim_matches('"');
+        }
+    }
+    if id == "kali" || id == "ubuntu" {
+        return "Install SecLists + ffuf (Kali/Ubuntu: sudo apt install seclists ffuf), then re-run `rustysec tools doctor`; or set tools.ffuf_wordlist to a custom local wordlist. RustySec never auto-installs tools or downloads wordlists.".into();
+    }
+    if id == "debian" {
+        return "Install ffuf + SecLists (Debian: sudo apt install ffuf git && sudo git clone https://github.com/danielmiessler/SecLists.git /usr/share/seclists; stock Debian has no seclists apt package), then re-run `rustysec tools doctor`; or set tools.ffuf_wordlist to a custom local wordlist. RustySec never auto-installs tools or downloads wordlists.".into();
+    }
+    let _ = id_like;
+    "Install SecLists + ffuf (Kali/Ubuntu: sudo apt install seclists ffuf; Debian: sudo apt install ffuf git && sudo git clone https://github.com/danielmiessler/SecLists.git /usr/share/seclists), then re-run `rustysec tools doctor`; or set tools.ffuf_wordlist to a custom local wordlist. RustySec never auto-installs tools or downloads wordlists.".into()
+}
 
 pub fn effective_ffuf_wordlist_source(settings: &ExternalSettings) -> FfufWordlistSource {
     match (&settings.ffuf_wordlist, settings.ffuf_wordlist_source) {
@@ -83,7 +109,15 @@ pub fn effective_ffuf_wordlist_source(settings: &ExternalSettings) -> FfufWordli
 /// running a different volume than approved.
 #[derive(Debug, Clone)]
 pub struct WordlistPreflight {
+    /// Usable entries after per-line safety filtering. This is the
+    /// approved/executed volume.
     pub entries: u64,
+    /// Non-empty lines in the operator file before filtering.
+    pub raw_entries: u64,
+    /// Invalid lines skipped instead of rejecting the whole list
+    /// (stock SecLists common.txt contains a few spaced entries).
+    pub filtered_entries: u64,
+    pub filtered_sample: Vec<String>,
     pub bytes: u64,
     pub sha256: String,
     /// Basename only — full operator paths stay out of the
@@ -98,6 +132,9 @@ impl WordlistPreflight {
         json!({
             "name": self.name,
             "entries": self.entries,
+            "raw_entries": self.raw_entries,
+            "filtered_entries": self.filtered_entries,
+            "filtered_sample": self.filtered_sample,
             "bytes": self.bytes,
             "sha256_prefix": &self.sha256[..12],
             "source": self.source.label(),
@@ -108,9 +145,11 @@ impl WordlistPreflight {
 
 /// Validate + count an operator wordlist. Path safety: local
 /// regular file only (symlinks resolved to their canonical
-/// target), byte/entry/line caps, entries that could escape the
+/// target), byte/entry/line caps. Entries that could escape the
 /// target path prefix (`..` segments, absolute URLs, backslashes,
-/// whitespace/control) refused. No download path exists.
+/// whitespace/control) are filtered per line and disclosed, never
+/// executed; stock SecLists files therefore remain usable despite
+/// a few spaced entries. No download path exists.
 pub fn preflight_wordlist(path: &Path, max_entries: u64) -> Result<WordlistPreflight, String> {
     preflight_wordlist_with_source(path, max_entries, FfufWordlistSource::Config)
 }
@@ -151,6 +190,9 @@ pub fn preflight_wordlist_with_source(
     let mut reader = BufReader::new(file);
     let mut hasher_input: Vec<u8> = Vec::new();
     let mut entries: u64 = 0;
+    let mut raw_entries: u64 = 0;
+    let mut filtered_entries: u64 = 0;
+    let mut filtered_sample: Vec<String> = Vec::new();
     let mut line: Vec<u8> = Vec::new();
     loop {
         line.clear();
@@ -161,24 +203,50 @@ pub fn preflight_wordlist_with_source(
             break;
         }
         hasher_input.extend_from_slice(&line);
-        let text = String::from_utf8_lossy(&line);
+        let Ok(text) = std::str::from_utf8(&line) else {
+            raw_entries += 1;
+            if raw_entries > max_entries {
+                return Err(format!(
+                    "ffuf wordlist exceeds the {max_entries}-entry cap (tools.ffuf_max_wordlist_entries, ceiling {FFUF_MAX_ENTRIES_CEILING}, DX-7); use a smaller operator wordlist"
+                ));
+            }
+            filtered_entries += 1;
+            if filtered_sample.len() < 10 {
+                filtered_sample.push("<invalid UTF-8>".into());
+            }
+            continue;
+        };
         let entry = text.trim();
         if entry.is_empty() {
             continue;
         }
-        entries += 1;
-        if entries > max_entries {
+        raw_entries += 1;
+        if raw_entries > max_entries {
             return Err(format!(
                 "ffuf wordlist exceeds the {max_entries}-entry cap (tools.ffuf_max_wordlist_entries, ceiling {FFUF_MAX_ENTRIES_CEILING}, DX-7); use a smaller operator wordlist"
             ));
         }
-        validate_wordlist_entry(entry)?;
+        if validate_wordlist_entry(entry).is_err() {
+            filtered_entries += 1;
+            if filtered_sample.len() < 10 {
+                filtered_sample.push(crate::compact_summary(entry));
+            }
+            continue;
+        }
+        entries += 1;
     }
     if entries == 0 {
-        return Err("ffuf wordlist has no entries".into());
+        return Err(format!(
+            "ffuf wordlist has no usable entries ({filtered_entries} invalid entr{} filtered: {})",
+            if filtered_entries == 1 { "y" } else { "ies" },
+            filtered_sample.join(", ")
+        ));
     }
     Ok(WordlistPreflight {
         entries,
+        raw_entries,
+        filtered_entries,
+        filtered_sample,
         bytes: meta.len(),
         sha256: crate::sha256_hex(&hasher_input),
         name: canonical
@@ -271,16 +339,20 @@ fn read_wordlist_entries(path: &Path, max_entries: u64) -> Result<Vec<String>, S
     let text =
         std::fs::read_to_string(path).map_err(|e| format!("ffuf wordlist cannot be read: {e}"))?;
     let mut out = Vec::new();
+    let mut raw_entries = 0u64;
     for line in text.lines() {
         let entry = line.trim();
         if entry.is_empty() {
             continue;
         }
-        validate_wordlist_entry(entry)?;
-        out.push(entry.to_string());
-        if out.len() as u64 > max_entries {
+        raw_entries += 1;
+        if raw_entries > max_entries {
             return Err("ffuf wordlist exceeds entry cap".into());
         }
+        if validate_wordlist_entry(entry).is_err() {
+            continue;
+        }
+        out.push(entry.to_string());
     }
     Ok(out)
 }
@@ -444,8 +516,15 @@ fn build_hybrid_wordlist(
         )));
     }
     let ai = sanitize_ai_words(ai_words)?;
+    let base_entries =
+        read_wordlist_entries(&base.canonical_path, max_entries).map_err(ToolError::validation)?;
+    if base_entries.len() as u64 != base.entries {
+        return Err(ToolError::validation(
+            "ffuf wordlist changed since preflight; re-run so filtering/volume are re-approved",
+        ));
+    }
     if !enabled {
-        let merged = base.sha256.clone();
+        let merged = crate::sha256_hex(base_entries.join("\n").as_bytes());
         return Ok(HybridWordlist {
             effective_entries: base.entries,
             base,
@@ -455,8 +534,6 @@ fn build_hybrid_wordlist(
             merged_sha256: merged,
         });
     }
-    let base_entries =
-        read_wordlist_entries(&base.canonical_path, max_entries).map_err(ToolError::validation)?;
     let base_set: std::collections::HashSet<&str> =
         base_entries.iter().map(|s| s.as_str()).collect();
     let deterministic: Vec<String> = deterministic_wordlist_additions(base_url, profile_terms)
@@ -875,7 +952,7 @@ impl Tool for FfufDiscover {
         if self.0.settings.ffuf_wordlist.is_none() {
             return Availability::NotConfigured(format!(
                 "SecLists wordlist required for fuzzing: {}",
-                FFUF_SECLISTS_INSTALL_GUIDANCE
+                ffuf_seclists_install_guidance()
             ));
         }
         self.0.availability.clone()
@@ -896,7 +973,7 @@ impl Tool for FfufDiscover {
         let Some(wordlist_path) = &adapter.settings.ffuf_wordlist else {
             return Err(ToolError::validation(format!(
                 "SecLists wordlist required for fuzzing: {}",
-                FFUF_SECLISTS_INSTALL_GUIDANCE
+                ffuf_seclists_install_guidance()
             )));
         };
         let preflight = preflight_wordlist_with_source(
@@ -1044,7 +1121,11 @@ fn run_ffuf(
         Ok(c) => c,
         Err(e) => return ToolOutcome::error(ErrorCode::ToolFailed, e),
     };
-    if current.sha256 != approved.base.sha256 || current.entries != approved.base.entries {
+    if current.sha256 != approved.base.sha256
+        || current.entries != approved.base.entries
+        || current.raw_entries != approved.base.raw_entries
+        || current.filtered_entries != approved.base.filtered_entries
+    {
         return ToolOutcome::error(
             ErrorCode::ToolFailed,
             "ffuf wordlist changed since approval; re-run so the volume estimate is re-approved",
@@ -1071,7 +1152,7 @@ fn run_ffuf(
     // Merged temp wordlist when hybrid additions exist; base file
     // is never modified. TempDir is private and removed after.
     let additions = approved.additions();
-    let effective_wordlist_path = if additions.is_empty() {
+    let effective_wordlist_path = if additions.is_empty() && approved.base.filtered_entries == 0 {
         approved.base.canonical_path.clone()
     } else {
         let base_entries = match read_wordlist_entries(
@@ -1910,8 +1991,8 @@ pub fn ffuf_wordlist_status(settings: &ExternalSettings) -> Value {
             "required_for_fuzzing": ["ffuf", "SecLists (or custom wordlist)"],
             "source": source.label(),
             "source_label": source.display_label(),
-            "hint": FFUF_SECLISTS_INSTALL_GUIDANCE,
-            "install_guidance": FFUF_SECLISTS_INSTALL_GUIDANCE,
+            "hint": ffuf_seclists_install_guidance(),
+            "install_guidance": ffuf_seclists_install_guidance(),
         }),
         Some(path) => {
             match preflight_wordlist_with_source(path, settings.ffuf_max_wordlist_entries, source) {
@@ -1933,8 +2014,8 @@ pub fn ffuf_wordlist_status(settings: &ExternalSettings) -> Value {
                     "source": source.label(),
                     "source_label": source.display_label(),
                     "error": e,
-                    "hint": FFUF_SECLISTS_INSTALL_GUIDANCE,
-                    "install_guidance": FFUF_SECLISTS_INSTALL_GUIDANCE,
+                    "hint": ffuf_seclists_install_guidance(),
+                    "install_guidance": ffuf_seclists_install_guidance(),
                 }),
             }
         }
@@ -3200,11 +3281,8 @@ mod tests {
         ));
         assert!(!tool.availability().is_available());
         assert!(tool.availability().label().contains("SecLists"));
-        assert!(
-            tool.availability()
-                .label()
-                .contains("sudo apt install seclists ffuf")
-        );
+        assert!(tool.availability().label().contains("SecLists"));
+        assert!(tool.availability().label().contains("ffuf"));
         assert!(tool.spec().description.contains("http://host/FUZZ"));
     }
 
@@ -3452,18 +3530,37 @@ mod tests {
         assert_eq!(preflight.entries, 3);
         assert_eq!(preflight.name, "words.txt");
         assert_eq!(preflight.sha256.len(), 64);
-        // Entry cap, URL refusal, escape entries, missing file.
+        // Entry cap applies to raw non-empty lines; URL/missing refuse.
         assert!(preflight_wordlist(&list, 2).is_err());
         assert!(preflight_wordlist(Path::new("https://example.com/words.txt"), 10).is_err());
-        for bad in [
-            "../etc/passwd\n",
-            "http://evil.other.com/x\n",
-            "a b\n",
-            "FUZZ\n",
-        ] {
-            std::fs::write(&list, bad).unwrap();
-            assert!(preflight_wordlist(&list, 10).is_err(), "{bad:?}");
-        }
+        // Stock SecLists regression: a few invalid lines are
+        // filtered/disclosed, usable entries remain approved volume.
+        std::fs::write(
+            &list,
+            "admin\nDocuments and Settings\nProgram Files\nreports list\nlogin\n../etc/passwd\nhttp://evil.other.com/x\nFUZZ\n",
+        )
+        .unwrap();
+        let filtered = preflight_wordlist(&list, 100_000).unwrap();
+        assert_eq!(filtered.entries, 2);
+        assert_eq!(filtered.raw_entries, 8);
+        assert_eq!(filtered.filtered_entries, 6);
+        assert_eq!(filtered.filtered_sample.len(), 6);
+        assert!(
+            filtered
+                .filtered_sample
+                .iter()
+                .any(|e| e == "Program Files")
+        );
+        let disclosure = filtered.disclosure();
+        assert_eq!(disclosure["filtered_entries"], 6);
+        assert_eq!(disclosure["raw_entries"], 8);
+        assert_eq!(
+            read_wordlist_entries(&list, 100_000).unwrap(),
+            vec!["admin", "login"]
+        );
+        // A list with no usable entries still fails closed.
+        std::fs::write(&list, "a b\n../etc/passwd\n").unwrap();
+        assert!(preflight_wordlist(&list, 10).is_err());
         assert!(preflight_wordlist(&dir.path().join("missing.txt"), 10).is_err());
         // Volume estimate math (DX-7).
         let volume = ffuf_volume_estimate(1000, 2, 10);
@@ -3486,8 +3583,24 @@ mod tests {
             missing["install_guidance"]
                 .as_str()
                 .unwrap()
-                .contains("sudo apt install seclists ffuf")
+                .contains("SecLists")
         );
+        // Distro-aware guidance: Debian has no seclists apt package.
+        let debian = ffuf_seclists_install_guidance_for_os_release("ID=debian\n");
+        assert!(debian.contains("sudo apt install ffuf git"), "{debian}");
+        assert!(
+            debian.contains(
+                "git clone https://github.com/danielmiessler/SecLists.git /usr/share/seclists"
+            ),
+            "{debian}"
+        );
+        assert!(!debian.contains("apt install seclists"), "{debian}");
+        for os in ["ID=kali\n", "ID=ubuntu\n"] {
+            assert!(
+                ffuf_seclists_install_guidance_for_os_release(os)
+                    .contains("sudo apt install seclists ffuf")
+            );
+        }
 
         let dir = tempfile::tempdir().unwrap();
         let list = dir.path().join("common.txt");

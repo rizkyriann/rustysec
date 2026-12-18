@@ -3526,17 +3526,54 @@ fn draw_tools(frame: &mut Frame, app: &App, area: Rect) {
                     .count();
                 let installed_external = ready - built_in;
                 let missing = tools.len() - ready;
-                // Summary height scales with the terminal: compact
-                // terminals keep the beginner guidance (ready +
-                // first installs) instead of dropping it entirely.
-                let summary_h = if list_area.height >= 18 {
-                    9
-                } else if list_area.height >= 16 {
-                    8
-                } else if list_area.height >= 12 {
-                    6
-                } else if list_area.height >= 9 {
-                    4
+                // Build the summary first so its height follows
+                // wrapped guidance (distro-aware install text and
+                // filtered-entry disclosure vary in length), while
+                // always leaving room for the tool list.
+                let inner_w = list_area.width.saturating_sub(2) as usize;
+                let beginner_missing: Vec<&str> = ["httpx", "katana", "nuclei"]
+                    .into_iter()
+                    .filter(|binary| tools.iter().any(|t| t.binary == *binary && !t.available))
+                    .collect();
+                let mut lines: Vec<Line> = Vec::new();
+                lines.extend(wrap_lines(
+                    &format!(
+                        "READY: {ready} (built-in {built_in} + installed external {installed_external}) · OPTIONAL MISSING: {missing}"
+                    ),
+                    inner_w,
+                ));
+                lines.extend(wrap_lines(
+                    "Start now: built-ins + ready tools already work — Agent (2), w web scan (default pipeline), a local audit. You do not need every tool installed.",
+                    inner_w,
+                ));
+                if beginner_missing.is_empty() {
+                    lines.extend(wrap_lines(
+                        "Beginner tools ready: httpx (probing), katana (crawling), nuclei (template checks).",
+                        inner_w,
+                    ));
+                } else {
+                    lines.extend(wrap_lines(
+                        &format!(
+                            "Beginner recommendation: install {} first — httpx probing, katana crawling, nuclei template checks. Enter on a row shows its install hint; RustySec never auto-installs.",
+                            beginner_missing.join(", ")
+                        ),
+                        inner_w,
+                    ));
+                }
+                lines.extend(wrap_lines(
+                    app.tools_wordlist.as_deref().unwrap_or(
+                        app.t("Fuzzing requires ffuf + SecLists (Kali/Ubuntu: sudo apt install seclists ffuf; Debian: clone SecLists to /usr/share/seclists) or a custom wordlist.", "Fuzzing butuh ffuf + SecLists (Kali/Ubuntu: sudo apt install seclists ffuf; Debian: clone SecLists ke /usr/share/seclists) atau wordlist kustom."),
+                    ),
+                    inner_w,
+                ));
+                lines.extend(wrap_lines(
+                    &format!(
+                        "Missing optional tools ({missing}) are okay — ignore them until a task needs one; they are listed below the READY rows."
+                    ),
+                    inner_w,
+                ));
+                let summary_h = if list_area.height >= 9 {
+                    ((lines.len() + 2) as u16).min(list_area.height.saturating_sub(3))
                 } else {
                     0
                 };
@@ -3550,51 +3587,6 @@ fn draw_tools(frame: &mut Frame, app: &App, area: Rect) {
                     (None, list_area)
                 };
                 if let Some(summary_area) = summary_area {
-                    let inner_w = summary_area.width.saturating_sub(2) as usize;
-                    let beginner_missing: Vec<&str> = ["httpx", "katana", "nuclei"]
-                        .into_iter()
-                        .filter(|binary| tools.iter().any(|t| t.binary == *binary && !t.available))
-                        .collect();
-                    // Beginner emphasis order: start-now, first
-                    // installs, wordlist, and only then the missing
-                    // count. Names/hints are in the list below.
-                    let mut lines: Vec<Line> = Vec::new();
-                    lines.extend(wrap_lines(
-                        &format!(
-                            "READY: {ready} (built-in {built_in} + installed external {installed_external}) · OPTIONAL MISSING: {missing}"
-                        ),
-                        inner_w,
-                    ));
-                    lines.extend(wrap_lines(
-                        "Start now: built-ins + ready tools already work — Agent (2), w web scan (default pipeline), a local audit. You do not need every tool installed.",
-                        inner_w,
-                    ));
-                    if beginner_missing.is_empty() {
-                        lines.extend(wrap_lines(
-                            "Beginner tools ready: httpx (probing), katana (crawling), nuclei (template checks).",
-                            inner_w,
-                        ));
-                    } else {
-                        lines.extend(wrap_lines(
-                            &format!(
-                                "Beginner recommendation: install {} first — httpx probing, katana crawling, nuclei template checks. Enter on a row shows its install hint; RustySec never auto-installs.",
-                                beginner_missing.join(", ")
-                            ),
-                            inner_w,
-                        ));
-                    }
-                    lines.extend(wrap_lines(
-                        app.tools_wordlist.as_deref().unwrap_or(
-                            app.t("Fuzzing requires ffuf + SecLists (sudo apt install seclists ffuf) or a custom wordlist.", "Fuzzing butuh ffuf + SecLists (sudo apt install seclists ffuf) atau wordlist kustom."),
-                        ),
-                        inner_w,
-                    ));
-                    lines.extend(wrap_lines(
-                        &format!(
-                            "Missing optional tools ({missing}) are okay — ignore them until a task needs one; they are listed below the READY rows."
-                        ),
-                        inner_w,
-                    ));
                     draw_lines(
                         frame,
                         app,

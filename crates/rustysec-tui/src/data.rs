@@ -691,20 +691,43 @@ impl Loader {
             }
         }
         let status = rustysec_tools::wave_b::ffuf_wordlist_status(&self.external);
+        let guidance = status["install_guidance"].as_str().unwrap_or("");
         let wordlist_line = if status["ok"].as_bool() == Some(true) {
+            let filtered = status["wordlist"]["filtered_entries"].as_u64().unwrap_or(0);
+            let filtered_note = if filtered > 0 {
+                format!(
+                    " Filtered {filtered} invalid entr{} per-line (sample: {}); never executed.",
+                    if filtered == 1 { "y" } else { "ies" },
+                    status["wordlist"]["filtered_sample"]
+                        .as_array()
+                        .map(|items| items
+                            .iter()
+                            .filter_map(|v| v.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", "))
+                        .unwrap_or_default()
+                )
+            } else {
+                String::new()
+            };
             format!(
-                "Fuzzing wordlist: READY — {} ({} entries, source: {}). ffuf + SecLists/custom wordlist are required for fuzzing.",
+                "Fuzzing wordlist: READY — {} ({} usable entries, source: {}). ffuf + SecLists/custom wordlist are required for fuzzing.{}",
                 status["wordlist"]["name"].as_str().unwrap_or("?"),
                 status["wordlist"]["entries"].as_u64().unwrap_or(0),
-                status["source_label"].as_str().unwrap_or("unknown")
+                status["source_label"].as_str().unwrap_or("unknown"),
+                filtered_note
             )
         } else if status["configured"].as_bool() == Some(true) {
             format!(
-                "Fuzzing wordlist: NOT READY — {} invalid. Install SecLists + ffuf: sudo apt install seclists ffuf, or fix tools.ffuf_wordlist to a custom local wordlist.",
-                status["source_label"].as_str().unwrap_or("configured")
+                "Fuzzing wordlist: NOT READY — {} invalid. {}",
+                status["source_label"].as_str().unwrap_or("configured"),
+                guidance
             )
         } else {
-            "Fuzzing wordlist: NOT READY — SecLists is required for fuzzing (no bundled fallback). Install now: sudo apt install seclists ffuf, or set tools.ffuf_wordlist to a custom local wordlist.".to_string()
+            format!(
+                "Fuzzing wordlist: NOT READY — SecLists is required for fuzzing (no bundled fallback). {}",
+                guidance
+            )
         };
         (rows, Some(wordlist_line))
     }

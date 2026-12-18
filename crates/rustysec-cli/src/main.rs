@@ -1741,11 +1741,15 @@ fn beginner_recommendation(available: &std::collections::HashSet<&str>) -> Strin
         .filter(|t| !available.contains(t))
         .collect();
     if missing.is_empty() {
-        "Beginner recommendation: core recon/scan tools are ready (subfinder_enum + httpx_probe + nuclei_scan). Start with a scope file, then a guided scan; built-in http_request/param_discover need no install. Other adapters are optional depth. For fuzzing, ffuf + SecLists are required (sudo apt install seclists ffuf), or configure a custom wordlist.".to_string()
+        format!(
+            "Beginner recommendation: core recon/scan tools are ready (subfinder_enum + httpx_probe + nuclei_scan). Start with a scope file, then a guided scan; built-in http_request/param_discover need no install. Other adapters are optional depth. For fuzzing, ffuf + SecLists are required. {}",
+            rustysec_tools::wave_b::ffuf_seclists_install_guidance()
+        )
     } else {
         format!(
-            "Beginner recommendation: you can start now with built-in tools (http_request, http_probe_set, param_discover — no install). For the guided recon/scan pipeline, install next: {} (see hints below / scripts/install-tools.sh --core). Everything else is optional except fuzzing, which requires ffuf + SecLists (sudo apt install seclists ffuf) or a custom wordlist; RustySec never auto-installs.",
-            missing.join(", ")
+            "Beginner recommendation: you can start now with built-in tools (http_request, http_probe_set, param_discover — no install). For the guided recon/scan pipeline, install next: {} (see hints below / scripts/install-tools.sh --core). Everything else is optional except fuzzing, which requires ffuf + SecLists. {}",
+            missing.join(", "),
+            rustysec_tools::wave_b::ffuf_seclists_install_guidance()
         )
     }
 }
@@ -1883,11 +1887,29 @@ fn tools_command(cli: &Cli, action: &ToolsAction) -> CliResult<u8> {
         let wordlist = rustysec_tools::wave_b::ffuf_wordlist_status(&settings);
         if wordlist["ok"].as_bool() == Some(true) {
             println!(
-                "ffuf fuzzing wordlist: READY — {} ({} entries, source: {})",
+                "ffuf fuzzing wordlist: READY — {} ({} usable entries, source: {})",
                 wordlist["wordlist"]["name"].as_str().unwrap_or("?"),
                 wordlist["wordlist"]["entries"].as_u64().unwrap_or(0),
                 wordlist["source_label"].as_str().unwrap_or("unknown")
             );
+            let filtered = wordlist["wordlist"]["filtered_entries"]
+                .as_u64()
+                .unwrap_or(0);
+            if filtered > 0 {
+                println!(
+                    "  filtered {} invalid entr{} per-line (sample: {}); filtered entries are never executed",
+                    filtered,
+                    if filtered == 1 { "y" } else { "ies" },
+                    wordlist["wordlist"]["filtered_sample"]
+                        .as_array()
+                        .map(|items| items
+                            .iter()
+                            .filter_map(|v| v.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", "))
+                        .unwrap_or_default()
+                );
+            }
             println!(
                 "  ffuf + SecLists/custom wordlist are required for fuzzing; check the ffuf_discover row above for the ffuf binary."
             );
@@ -2128,7 +2150,10 @@ pub(crate) fn guided_scan_plan_auth(
         if status["configured"].as_bool() != Some(true) {
             return Err(CliError::new(
                 2,
-                "ffuf_discover is not ready: ffuf + SecLists are required for fuzzing. Install SecLists + ffuf (Debian/Kali/Ubuntu: sudo apt install seclists ffuf), or set tools.ffuf_wordlist to a custom local wordlist; then run `rustysec tools doctor`",
+                format!(
+                    "ffuf_discover is not ready: ffuf + SecLists are required for fuzzing. {}",
+                    rustysec_tools::wave_b::ffuf_seclists_install_guidance()
+                ),
             ));
         }
         if status["ok"].as_bool() != Some(true) {
