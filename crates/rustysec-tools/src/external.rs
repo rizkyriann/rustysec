@@ -90,6 +90,8 @@ pub struct ExternalSettings {
     pub ffuf_wordlist_source: FfufWordlistSource,
     /// ffuf wordlist entry cap (<= 100_000, DX-7).
     pub ffuf_max_wordlist_entries: u64,
+    /// Operator switch for hybrid target-derived/AI ffuf additions.
+    pub ffuf_hybrid_wordlist: bool,
     /// Operator-provisioned trivy cache dir (offline DB, DX-10);
     /// `None` = ~/.cache/trivy, still passed explicitly.
     pub trivy_cache_dir: Option<PathBuf>,
@@ -150,6 +152,7 @@ impl Default for ExternalSettings {
             ffuf_wordlist: None,
             ffuf_wordlist_source: FfufWordlistSource::Missing,
             ffuf_max_wordlist_entries: 100_000,
+            ffuf_hybrid_wordlist: true,
             trivy_cache_dir: None,
             assume_privileged: false,
             jsluice_path: None,

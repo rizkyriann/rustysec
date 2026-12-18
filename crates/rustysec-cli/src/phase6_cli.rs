@@ -753,6 +753,9 @@ pub fn session_command(cli: &Cli, action: &SessionAction) -> CliResult<u8> {
                 engagement: None,
                 engage: false,
                 lab_preapprove: false,
+                ffuf_profile_terms: Vec::new(),
+                ffuf_ai_words: Vec::new(),
+                ffuf_no_hybrid: false,
             };
             chat_command(cli, prompt, &options)
         }

@@ -94,6 +94,9 @@ pub(crate) struct ChatOptions {
     pub(crate) engagement: Option<String>,
     pub(crate) engage: bool,
     pub(crate) lab_preapprove: bool,
+    pub(crate) ffuf_profile_terms: Vec<String>,
+    pub(crate) ffuf_ai_words: Vec<String>,
+    pub(crate) ffuf_no_hybrid: bool,
 }
 
 #[derive(Parser, Debug)]
@@ -343,6 +346,17 @@ enum Command {
         store_transcript: bool,
         #[arg(long = "no-transcript")]
         no_transcript: bool,
+        /// Target profile term for hybrid ffuf wordlist (repeatable;
+        /// program/title/path/JS term from prior recon)
+        #[arg(long = "ffuf-profile-term")]
+        ffuf_profile_terms: Vec<String>,
+        /// AI/operator-suggested ffuf word, max 100 (repeatable;
+        /// shown in approval)
+        #[arg(long = "ffuf-ai-word")]
+        ffuf_ai_words: Vec<String>,
+        /// Disable hybrid ffuf additions for this scan (base only)
+        #[arg(long = "no-ffuf-hybrid")]
+        ffuf_no_hybrid: bool,
     },
     /// External tool adapters: list/doctor (offline, no API key needed)
     Tools {
@@ -858,6 +872,9 @@ fn run(cli: &Cli) -> CliResult<u8> {
             title,
             store_transcript,
             no_transcript,
+            ffuf_profile_terms,
+            ffuf_ai_words,
+            ffuf_no_hybrid,
         }) => scan_command(
             cli,
             target,
@@ -889,6 +906,9 @@ fn run(cli: &Cli) -> CliResult<u8> {
                 engagement: engagement.clone(),
                 engage: false,
                 lab_preapprove: false,
+                ffuf_profile_terms: ffuf_profile_terms.clone(),
+                ffuf_ai_words: ffuf_ai_words.clone(),
+                ffuf_no_hybrid: *ffuf_no_hybrid,
             },
         ),
         Some(Command::Tools { action }) => tools_command(cli, action),
@@ -948,6 +968,9 @@ fn run(cli: &Cli) -> CliResult<u8> {
                 engagement: None,
                 engage: true,
                 lab_preapprove: *lab_preapprove,
+                ffuf_profile_terms: Vec::new(),
+                ffuf_ai_words: Vec::new(),
+                ffuf_no_hybrid: false,
             },
         ),
         Some(Command::Chat {
@@ -995,6 +1018,9 @@ fn run(cli: &Cli) -> CliResult<u8> {
                 engagement: engagement.clone(),
                 engage: false,
                 lab_preapprove: false,
+                ffuf_profile_terms: Vec::new(),
+                ffuf_ai_words: Vec::new(),
+                ffuf_no_hybrid: false,
             },
         ),
         Some(Command::Audit {
@@ -1073,6 +1099,9 @@ fn run(cli: &Cli) -> CliResult<u8> {
                     engagement: engagement.clone(),
                     engage: false,
                     lab_preapprove: false,
+                    ffuf_profile_terms: Vec::new(),
+                    ffuf_ai_words: Vec::new(),
+                    ffuf_no_hybrid: false,
                 },
             )
         }
@@ -1591,6 +1620,7 @@ pub(crate) fn external_settings_from_config(cfg: &rustysec_core::Config) -> Exte
         settings.ffuf_wordlist_source = FfufWordlistSource::Missing;
     }
     settings.ffuf_max_wordlist_entries = cfg.tools.ffuf_max_wordlist_entries;
+    settings.ffuf_hybrid_wordlist = cfg.tools.ffuf_hybrid_wordlist;
     settings.trivy_cache_dir = cfg
         .tools
         .trivy_cache_dir
@@ -1922,6 +1952,7 @@ pub(crate) fn guided_scan_plan_auth(
     tools: &[String],
     quiet: bool,
     auth_profile: Option<&str>,
+    options: Option<&ChatOptions>,
 ) -> CliResult<(String, Vec<GuidedToolCall>)> {
     let loaded = load_config(cli)?;
     require_valid(&loaded)?;
@@ -2151,7 +2182,7 @@ pub(crate) fn guided_scan_plan_auth(
                     } else {
                         format!("https://{target}/FUZZ")
                     };
-                    serde_json::json!({"target": template, "mode": "discover"})
+                    serde_json::json!({"target": template, "mode": "discover", "hybrid_wordlist": !options.map(|o| o.ffuf_no_hybrid).unwrap_or(false), "target_profile_terms": options.map(|o| o.ffuf_profile_terms.clone()).unwrap_or_default(), "ai_suggested_words": options.map(|o| o.ffuf_ai_words.clone()).unwrap_or_default()})
                 }
                 "whatweb_fingerprint" => {
                     serde_json::json!({"target": target, "aggression": 1})
@@ -2392,6 +2423,7 @@ pub(crate) fn scan_command(
         tools,
         cli.quiet,
         options.auth_profile.as_deref(),
+        Some(options),
     )?;
     let mut options = options.clone();
     options.guided_tools = guided;

@@ -804,8 +804,9 @@ fn run_submit(
             tools,
             auth,
         } => {
-            let (prompt, guided) = guided_scan_plan_auth(cli, target, tools, true, auth.as_deref())
-                .map_err(|e| format!("{} (exit {})", e.message, e.code))?;
+            let (prompt, guided) =
+                guided_scan_plan_auth(cli, target, tools, true, auth.as_deref(), None)
+                    .map_err(|e| format!("{} (exit {})", e.message, e.code))?;
             (Profile::Scan(auth.clone()), prompt, Some(guided))
         }
         SubmitRequest::GuidedAudit { path, tools } => {

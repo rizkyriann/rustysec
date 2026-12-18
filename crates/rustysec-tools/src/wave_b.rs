@@ -207,6 +207,291 @@ fn validate_wordlist_entry(entry: &str) -> Result<(), String> {
     Ok(())
 }
 
+// ------------------------------------------------------------------ hybrid wordlist
+
+pub const FFUF_AI_WORDLIST_MAX: usize = 100;
+pub const FFUF_DETERMINISTIC_WORDLIST_MAX: usize = 500;
+const FFUF_PROFILE_TERMS_MAX: usize = 100;
+
+/// Effective ffuf wordlist: operator SecLists/config base preserved
+/// verbatim, plus bounded target-specific additions. Additions are
+/// computed in Rust before approval; the approved merged volume is
+/// the executed volume (base hash re-checked at execution).
+#[derive(Debug, Clone)]
+pub struct HybridWordlist {
+    pub base: WordlistPreflight,
+    pub enabled: bool,
+    pub deterministic_additions: Vec<String>,
+    pub ai_additions: Vec<String>,
+    pub effective_entries: u64,
+    pub merged_sha256: String,
+}
+
+impl HybridWordlist {
+    pub fn additions(&self) -> Vec<String> {
+        self.deterministic_additions
+            .iter()
+            .chain(self.ai_additions.iter())
+            .cloned()
+            .collect()
+    }
+    pub fn disclosure(&self) -> Value {
+        let mut v = self.base.disclosure();
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("hybrid_enabled".into(), json!(self.enabled));
+            obj.insert("base_entries".into(), json!(self.base.entries));
+            obj.insert(
+                "deterministic_additions".into(),
+                json!(self.deterministic_additions.len()),
+            );
+            obj.insert(
+                "deterministic_sample".into(),
+                json!(
+                    self.deterministic_additions
+                        .iter()
+                        .take(50)
+                        .collect::<Vec<_>>()
+                ),
+            );
+            obj.insert("ai_additions".into(), json!(self.ai_additions.len()));
+            // AI suggestions are shown in full in the approval prompt.
+            obj.insert("ai_suggested_words".into(), json!(self.ai_additions));
+            obj.insert("effective_entries".into(), json!(self.effective_entries));
+            obj.insert(
+                "merged_sha256_prefix".into(),
+                json!(&self.merged_sha256[..12]),
+            );
+            obj.insert("coverage_note".into(), json!("base SecLists/config wordlist plus bounded target-derived and AI-suggested additions; directories outside the merged wordlist are not covered (no 100% discovery guarantee)"));
+        }
+        v
+    }
+}
+
+fn read_wordlist_entries(path: &Path, max_entries: u64) -> Result<Vec<String>, String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("ffuf wordlist cannot be read: {e}"))?;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let entry = line.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        validate_wordlist_entry(entry)?;
+        out.push(entry.to_string());
+        if out.len() as u64 > max_entries {
+            return Err("ffuf wordlist exceeds entry cap".into());
+        }
+    }
+    Ok(out)
+}
+
+fn profile_tokens(input: &str) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "www", "com", "net", "org", "the", "and", "for", "with", "http", "https", "index", "html",
+        "php", "login", "home", "page", "site", "web", "app",
+    ];
+    let mut out: Vec<String> = Vec::new();
+    for raw in input.split(|c: char| !c.is_ascii_alphanumeric()) {
+        let t = raw.to_ascii_lowercase();
+        if t.len() < 3 || t.len() > 32 || STOP.contains(&t.as_str()) {
+            continue;
+        }
+        if t.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+/// Deterministic, zero-token target-derived candidates from the
+/// hostname, target path, and operator/model-supplied profile terms
+/// (program name, page titles, crawled paths, JS/HTML terms from
+/// prior recon). Pure Rust; untrusted terms are data, sanitized to
+/// path-safe tokens and capped.
+pub fn deterministic_wordlist_additions(base_url: &str, profile_terms: &[String]) -> Vec<String> {
+    let mut sequences: Vec<Vec<String>> = Vec::new();
+    // Hostname labels + path segments from the target URL.
+    if let Some(rest) = base_url.split("://").nth(1) {
+        let (authority, path) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, ""),
+        };
+        let host = authority.split(':').next().unwrap_or("");
+        let host_tokens = profile_tokens(host);
+        if !host_tokens.is_empty() {
+            sequences.push(host_tokens);
+        }
+        for seg in path.split('/') {
+            if seg == "rustysec-probe" {
+                continue;
+            }
+            let toks = profile_tokens(seg);
+            if !toks.is_empty() {
+                sequences.push(toks);
+            }
+        }
+    }
+    for term in profile_terms.iter().take(FFUF_PROFILE_TERMS_MAX) {
+        let toks = profile_tokens(&term.chars().take(200).collect::<String>());
+        if !toks.is_empty() {
+            sequences.push(toks);
+        }
+    }
+    let mut tokens: Vec<String> = Vec::new();
+    for seq in &sequences {
+        for t in seq {
+            if !tokens.contains(t) {
+                tokens.push(t.clone());
+            }
+        }
+    }
+    tokens.truncate(80);
+    let mut out: Vec<String> = Vec::new();
+    let push = |cand: String, out: &mut Vec<String>| {
+        if out.len() < FFUF_DETERMINISTIC_WORDLIST_MAX
+            && validate_wordlist_entry(&cand).is_ok()
+            && !out.contains(&cand)
+        {
+            out.push(cand);
+        }
+    };
+    // N-grams from each sequence (e.g. "RizkyBank Internal Vault"
+    // -> rizkybank-internal-vault), most target-specific first.
+    for seq in &sequences {
+        for n in [3usize, 2] {
+            if seq.len() >= n {
+                for win in seq.windows(n) {
+                    push(win.join("-"), &mut out);
+                    push(win.concat(), &mut out);
+                    push(win.join("_"), &mut out);
+                }
+            }
+        }
+    }
+    const SUFFIX: &[&str] = &[
+        "admin",
+        "api",
+        "portal",
+        "dashboard",
+        "internal",
+        "backup",
+        "uploads",
+        "upload",
+        "auth",
+        "dev",
+        "staging",
+        "test",
+        "old",
+        "new",
+        "private",
+        "secure",
+        "console",
+        "panel",
+        "manage",
+        "management",
+        "vault",
+        "data",
+        "files",
+        "config",
+        "system",
+    ];
+    for t in &tokens {
+        push(t.clone(), &mut out);
+        for suf in SUFFIX {
+            if t != suf {
+                push(format!("{t}-{suf}"), &mut out);
+                push(format!("{suf}-{t}"), &mut out);
+            }
+        }
+    }
+    out
+}
+
+fn sanitize_ai_words(words: &[String]) -> Result<Vec<String>, ToolError> {
+    if words.len() > FFUF_AI_WORDLIST_MAX {
+        return Err(ToolError::validation(format!(
+            "ai_suggested_words capped at {FFUF_AI_WORDLIST_MAX} entries"
+        )));
+    }
+    let mut out: Vec<String> = Vec::new();
+    for w in words {
+        let entry = w.trim().trim_start_matches('/').to_ascii_lowercase();
+        if entry.is_empty() {
+            continue;
+        }
+        validate_wordlist_entry(&entry).map_err(ToolError::validation)?;
+        if !out.contains(&entry) {
+            out.push(entry);
+        }
+    }
+    Ok(out)
+}
+
+fn build_hybrid_wordlist(
+    base: WordlistPreflight,
+    enabled: bool,
+    base_url: &str,
+    profile_terms: &[String],
+    ai_words: &[String],
+    max_entries: u64,
+) -> Result<HybridWordlist, ToolError> {
+    if profile_terms.len() > FFUF_PROFILE_TERMS_MAX {
+        return Err(ToolError::validation(format!(
+            "target_profile_terms capped at {FFUF_PROFILE_TERMS_MAX}"
+        )));
+    }
+    let ai = sanitize_ai_words(ai_words)?;
+    if !enabled {
+        let merged = base.sha256.clone();
+        return Ok(HybridWordlist {
+            effective_entries: base.entries,
+            base,
+            enabled,
+            deterministic_additions: Vec::new(),
+            ai_additions: Vec::new(),
+            merged_sha256: merged,
+        });
+    }
+    let base_entries =
+        read_wordlist_entries(&base.canonical_path, max_entries).map_err(ToolError::validation)?;
+    let base_set: std::collections::HashSet<&str> =
+        base_entries.iter().map(|s| s.as_str()).collect();
+    let deterministic: Vec<String> = deterministic_wordlist_additions(base_url, profile_terms)
+        .into_iter()
+        .filter(|w| !base_set.contains(w.as_str()))
+        .collect();
+    let det_set: std::collections::HashSet<&str> =
+        deterministic.iter().map(|s| s.as_str()).collect();
+    let ai_additions: Vec<String> = ai
+        .into_iter()
+        .filter(|w| !base_set.contains(w.as_str()) && !det_set.contains(w.as_str()))
+        .collect();
+    let effective = base.entries + deterministic.len() as u64 + ai_additions.len() as u64;
+    if effective > max_entries.min(FFUF_MAX_ENTRIES_CEILING) {
+        return Err(ToolError::validation(format!(
+            "hybrid wordlist effective {effective} entries exceeds cap {}; use a smaller base wordlist or disable hybrid (hybrid_wordlist=false)",
+            max_entries.min(FFUF_MAX_ENTRIES_CEILING)
+        )));
+    }
+    let mut merged_text = base_entries.join("\n");
+    for w in deterministic.iter().chain(ai_additions.iter()) {
+        merged_text.push('\n');
+        merged_text.push_str(w);
+    }
+    let merged_sha256 = crate::sha256_hex(merged_text.as_bytes());
+    Ok(HybridWordlist {
+        base,
+        enabled,
+        deterministic_additions: deterministic,
+        ai_additions,
+        effective_entries: effective,
+        merged_sha256,
+    })
+}
+
 /// Request-volume estimate shown in the approval prompt (DX-7):
 /// entries × extension multiplier; auto-calibration is off (extra
 /// probes = 0, soft-404 clustering is deterministic in Rust), so
@@ -258,6 +543,19 @@ struct FfufArgs {
     /// the operator/model explicitly opts into a large pass.
     #[serde(default)]
     allow_large: bool,
+    /// Hybrid wordlist switch (discover only). Operator config
+    /// tools.ffuf_hybrid_wordlist=false disables regardless.
+    #[serde(default)]
+    hybrid_wordlist: Option<bool>,
+    /// Target profile terms from prior recon (program name, page
+    /// titles, crawled paths, JS/HTML terms); Rust derives bounded
+    /// candidates deterministically, zero LLM tokens.
+    #[serde(default)]
+    target_profile_terms: Vec<String>,
+    /// Optional AI-suggested additions, capped at 100, shown in
+    /// full in the approval prompt, merged over the base wordlist.
+    #[serde(default)]
+    ai_suggested_words: Vec<String>,
 }
 fn discover_mode() -> String {
     "discover".into()
@@ -550,7 +848,7 @@ impl Tool for FfufDiscover {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "ffuf_discover",
-            description: "ffuf content discovery over SecLists/autodetected or operator wordlist. Example target http://host/FUZZ mode discover: exactly one FUZZ in URL path (param: ?name=FUZZ). Other modes intrusive.",
+            description: "ffuf discovery: SecLists/operator wordlist + hybrid target/AI words (max 100, approval-shown). target http://host/FUZZ; other modes intrusive.",
             parameters: json!({"type":"object","properties":{
                 "target":{"type":"string"},
                 "mode":{"type":"string","enum":["discover","param","body","header","vhost"],"default":"discover"},
@@ -559,7 +857,10 @@ impl Tool for FfufDiscover {
                 "header_name":{"type":"string"},
                 "vhost_domain":{"type":"string"},
                 "extensions":{"type":"array","items":{"type":"string"},"maxItems":8},
-                "revalidate":{"type":"boolean","default":false},"allow_large":{"type":"boolean","default":false}},
+                "revalidate":{"type":"boolean","default":false},"allow_large":{"type":"boolean","default":false},
+                "hybrid_wordlist":{"type":"boolean"},
+                "target_profile_terms":{"type":"array","items":{"type":"string"},"maxItems":100},
+                "ai_suggested_words":{"type":"array","items":{"type":"string"},"maxItems":100}},
                 "required":["target"],"additionalProperties":false}),
             risk_class: RiskClass::NetworkActive,
             allowed_modes: &[Mode::Lab, Mode::BugBounty],
@@ -604,8 +905,31 @@ impl Tool for FfufDiscover {
             effective_ffuf_wordlist_source(&adapter.settings),
         )
         .map_err(ToolError::validation)?;
+        if validated.args.mode != "discover"
+            && (!validated.args.target_profile_terms.is_empty()
+                || !validated.args.ai_suggested_words.is_empty())
+        {
+            return Err(ToolError::validation(
+                "hybrid wordlist additions (target_profile_terms/ai_suggested_words) are discover-mode only; other modes use the base wordlist",
+            ));
+        }
+        let hybrid_enabled = adapter.settings.ffuf_hybrid_wordlist
+            && validated.args.hybrid_wordlist.unwrap_or(true)
+            && validated.args.mode == "discover";
+        let hybrid = build_hybrid_wordlist(
+            preflight,
+            hybrid_enabled,
+            &validated.base_url,
+            &validated.args.target_profile_terms,
+            &validated.args.ai_suggested_words,
+            adapter.settings.ffuf_max_wordlist_entries,
+        )?;
         let rate_cap = adapter.settings.rate_per_second.clamp(1, 10);
-        let volume = ffuf_volume_estimate(preflight.entries, validated.extensions.len(), rate_cap);
+        let volume = ffuf_volume_estimate(
+            hybrid.effective_entries,
+            validated.extensions.len(),
+            rate_cap,
+        );
         let estimated = volume["estimated_requests"].as_u64().unwrap_or(0);
         if estimated > 500 && !validated.args.allow_large {
             return Err(ToolError::validation(format!(
@@ -628,7 +952,7 @@ impl Tool for FfufDiscover {
             "mode": validated.args.mode,
             "method": validated.method,
             "extensions": validated.extensions,
-            "wordlist": preflight.disclosure(),
+            "wordlist": hybrid.disclosure(),
             "volume_estimate": volume,
             "revalidate": validated.args.revalidate,
         });
@@ -663,7 +987,7 @@ impl Tool for FfufDiscover {
         );
         let mut cache_extra = vec![
             format!("ffuf@{}", adapter.version()),
-            format!("wordlist@{}", preflight.sha256),
+            format!("wordlist@{}", hybrid.merged_sha256),
         ];
         cache_extra.extend(adapter.auth_cache_extra());
         let auth = adapter.auth_binding(std::slice::from_ref(&validated.base_url));
@@ -680,9 +1004,7 @@ impl Tool for FfufDiscover {
             revalidate,
             auth,
             requires_privilege: false,
-            execute: Box::new(move |ctx, _resolved| {
-                run_ffuf(&adapter, &validated, &preflight, ctx)
-            }),
+            execute: Box::new(move |ctx, _resolved| run_ffuf(&adapter, &validated, &hybrid, ctx)),
         })
     }
 }
@@ -690,7 +1012,7 @@ impl Tool for FfufDiscover {
 fn run_ffuf(
     adapter: &Adapter,
     validated: &ValidatedFfuf,
-    approved: &WordlistPreflight,
+    approved: &HybridWordlist,
     ctx: &ToolContext,
 ) -> ToolOutcome {
     let Some(binary) = adapter.binary_path() else {
@@ -716,13 +1038,13 @@ fn run_ffuf(
     }
     // The approved volume must be the executed volume.
     let current = match preflight_wordlist(
-        &approved.canonical_path,
+        &approved.base.canonical_path,
         adapter.settings.ffuf_max_wordlist_entries,
     ) {
         Ok(c) => c,
         Err(e) => return ToolOutcome::error(ErrorCode::ToolFailed, e),
     };
-    if current.sha256 != approved.sha256 || current.entries != approved.entries {
+    if current.sha256 != approved.base.sha256 || current.entries != approved.base.entries {
         return ToolOutcome::error(
             ErrorCode::ToolFailed,
             "ffuf wordlist changed since approval; re-run so the volume estimate is re-approved",
@@ -746,7 +1068,41 @@ fn run_ffuf(
     }
     let rate = adapter.rate_capped_10(ctx);
     let maxtime = ctx.timeout.as_secs().clamp(1, FFUF_MAXTIME_CAP_SECONDS);
-    let wordlist_s = approved.canonical_path.to_string_lossy().to_string();
+    // Merged temp wordlist when hybrid additions exist; base file
+    // is never modified. TempDir is private and removed after.
+    let additions = approved.additions();
+    let effective_wordlist_path = if additions.is_empty() {
+        approved.base.canonical_path.clone()
+    } else {
+        let base_entries = match read_wordlist_entries(
+            &approved.base.canonical_path,
+            adapter.settings.ffuf_max_wordlist_entries,
+        ) {
+            Ok(e) => e,
+            Err(e) => return ToolOutcome::error(ErrorCode::ToolFailed, e),
+        };
+        let merged_path = temp.0.join("hybrid-wordlist.txt");
+        let mut text = base_entries.join("\n");
+        for w in &additions {
+            text.push('\n');
+            text.push_str(w);
+        }
+        text.push('\n');
+        if crate::sha256_hex(text.trim_end_matches('\n').as_bytes()) != approved.merged_sha256 {
+            return ToolOutcome::error(
+                ErrorCode::ToolFailed,
+                "hybrid wordlist changed since approval; re-run so additions are re-approved",
+            );
+        }
+        if let Err(e) = std::fs::write(&merged_path, text) {
+            return ToolOutcome::error(
+                ErrorCode::ToolFailed,
+                format!("cannot write merged hybrid wordlist: {e}"),
+            );
+        }
+        merged_path
+    };
+    let wordlist_s = effective_wordlist_path.to_string_lossy().to_string();
     let config_s = config_path.to_string_lossy().to_string();
     // Argv allowlist (DX-7/DX-8). Banned and unreachable:
     // -input-cmd, -replay-proxy, -od, -o (file JSON embeds
@@ -873,7 +1229,7 @@ fn run_ffuf(
             outcome.exit_status = out.exit_status;
             outcome.raw_truncated = out.stdout_truncated;
             let volume = ffuf_volume_estimate(
-                approved.entries,
+                approved.effective_entries,
                 validated.extensions.len(),
                 adapter.settings.rate_per_second.clamp(1, 10),
             );
@@ -884,13 +1240,11 @@ fn run_ffuf(
                 obj.insert("volume_estimate".into(), volume);
                 obj.insert("rate_per_second".into(), json!(rate));
             }
-            let estimated_seconds = ffuf_volume_estimate(
-                approved.entries,
-                validated.extensions.len(),
-                rate,
-            )["estimated_seconds_at_cap"]
-                .as_u64()
-                .unwrap_or(0);
+            let estimated_seconds =
+                ffuf_volume_estimate(approved.effective_entries, validated.extensions.len(), rate)
+                    ["estimated_seconds_at_cap"]
+                    .as_u64()
+                    .unwrap_or(0);
             if estimated_seconds > maxtime {
                 outcome.warnings.push(format!(
                     "ffuf volume estimate ({estimated_seconds}s at {rate} req/s) exceeds maxtime {maxtime}s; results may be partial"
@@ -3026,6 +3380,67 @@ mod tests {
                 .total,
             0
         );
+    }
+
+    #[test]
+    fn hybrid_wordlist_deterministic_ai_cap_and_disable() {
+        let det = deterministic_wordlist_additions(
+            "http://127.0.0.1:8080/rustysec-probe",
+            &["RizkyBank Internal Vault".into(), "Customer Portal".into()],
+        );
+        assert!(
+            det.contains(&"rizkybank-internal-vault".to_string()),
+            "{det:?}"
+        );
+        assert!(det.contains(&"rizkybank-admin".to_string()));
+        assert!(!det.iter().any(|w| w.contains("rustysec")), "{det:?}");
+        assert!(det.len() <= FFUF_DETERMINISTIC_WORDLIST_MAX);
+        // AI cap + path safety.
+        let many: Vec<String> = (0..101).map(|i| format!("word{i}")).collect();
+        assert!(sanitize_ai_words(&many).is_err());
+        assert!(sanitize_ai_words(&["../etc".into()]).is_err());
+        assert_eq!(
+            sanitize_ai_words(&["/Custom-Path".into()]).unwrap(),
+            vec!["custom-path"]
+        );
+        // Merge dedupes against base; disabled = base only.
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("common.txt");
+        std::fs::write(&list, "admin\nlogin\nrizkybank-admin\n").unwrap();
+        let base = preflight_wordlist(&list, 100_000).unwrap();
+        let hybrid = build_hybrid_wordlist(
+            base.clone(),
+            true,
+            "http://127.0.0.1:8080/rustysec-probe",
+            &["RizkyBank".into()],
+            &["ai-only-path".into(), "admin".into()],
+            100_000,
+        )
+        .unwrap();
+        assert!(
+            !hybrid
+                .deterministic_additions
+                .contains(&"rizkybank-admin".to_string())
+        );
+        assert_eq!(hybrid.ai_additions, vec!["ai-only-path"]);
+        assert_eq!(
+            hybrid.effective_entries,
+            3 + hybrid.deterministic_additions.len() as u64 + 1
+        );
+        let d = hybrid.disclosure();
+        assert_eq!(d["ai_suggested_words"], json!(["ai-only-path"]));
+        assert!(d["coverage_note"].as_str().unwrap().contains("not covered"));
+        let off = build_hybrid_wordlist(
+            base,
+            false,
+            "http://127.0.0.1:8080/rustysec-probe",
+            &["RizkyBank".into()],
+            &["ai-only-path".into()],
+            100_000,
+        )
+        .unwrap();
+        assert_eq!(off.effective_entries, 3);
+        assert!(off.additions().is_empty());
     }
 
     #[test]

@@ -173,6 +173,7 @@ max_output_capture_mb = 16 # raw capture cap per execution; truncation is disclo
 # trivy_path = "/usr/local/bin/trivy"
 # ffuf_wordlist = "~/wordlists/common.txt" # optional custom alternative to SecLists; fuzzing requires ffuf + SecLists (sudo apt install seclists ffuf) or this local file; never downloaded/bundled, model can never set it
 ffuf_max_wordlist_entries = 100000 # entry cap; may only be lowered (DX-7)
+ffuf_hybrid_wordlist = true # merge deterministic target-derived + capped AI words over the base; false = base wordlist only
 # trivy_cache_dir = "~/.cache/trivy" # operator-provisioned offline DB; RustySec never downloads it during a scan
 # dalfox_path = "/usr/local/bin/dalfox" # Phase 10 Wave C; dalfox v3 required (v2 refused), intrusive approve-each
 # gau_path = "/usr/local/bin/gau" # Phase 11 Wave D archive_urls; user-installed only

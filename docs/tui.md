@@ -261,4 +261,4 @@ feature cannot be expressed as a CLI/core call, it does not ship
 in the TUI either.
 
 
-Tools screen fuzzing readiness: ffuf + SecLists are required for fuzzing. If no autodetected SecLists/dirb or config/custom wordlist is found, the Tools summary says NOT READY and instructs `sudo apt install seclists ffuf` (Debian/Kali/Ubuntu) or setting `tools.ffuf_wordlist`. RustySec bundles no fallback wordlist and never downloads one.
+Tools screen fuzzing readiness: ffuf + SecLists are required for fuzzing. If no autodetected SecLists/dirb or config/custom wordlist is found, the Tools summary says NOT READY and instructs `sudo apt install seclists ffuf` (Debian/Kali/Ubuntu) or setting `tools.ffuf_wordlist`. RustySec bundles no fallback wordlist and never downloads one. Discover fuzzing hybrid-merges the base with bounded deterministic target-derived additions and optional AI suggestions (max 100, approval-shown); `tools.ffuf_hybrid_wordlist = false` disables additions.

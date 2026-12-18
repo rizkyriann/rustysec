@@ -264,6 +264,11 @@ pub struct Tools {
     /// ffuf wordlist entry cap; config may only lower the 100k
     /// ceiling (DX-7).
     pub ffuf_max_wordlist_entries: u64,
+    /// Hybrid ffuf wordlist: deterministic target-derived additions
+    /// plus capped AI suggestions merged over the SecLists/config
+    /// base. Operator can disable globally here or per call.
+    #[serde(default = "default_true")]
+    pub ffuf_hybrid_wordlist: bool,
     /// Operator-provisioned trivy cache dir holding the offline DB
     /// (DX-10). Unset = trivy's own ~/.cache/trivy, passed explicitly.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -354,6 +359,10 @@ pub struct Tools {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub save_output_dir: Option<String>,
 }
+fn default_true() -> bool {
+    true
+}
+
 impl Default for Tools {
     fn default() -> Self {
         let mut permissions = BTreeMap::new();
@@ -388,6 +397,7 @@ impl Default for Tools {
             trivy_path: None,
             ffuf_wordlist: None,
             ffuf_max_wordlist_entries: 100_000,
+            ffuf_hybrid_wordlist: true,
             trivy_cache_dir: None,
             dalfox_path: None,
             gau_path: None,
