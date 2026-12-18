@@ -110,9 +110,12 @@ rustysec tools doctor                  # verify adapters
 rustysec tui
 ```
 
-The Dashboard guides first run in order: **1 Provider → 2 Scope → 3 First
-target**. Press **Enter** to open the next step (or **p** for Provider
-Setup, **s** for Scope Setup). Provider Setup asks only for your
+The Dashboard guides first run inside its existing panels: the **Provider**
+panel explains the endpoint/token/model setup until it is filled, the
+**Scope** panel explains creating `scope.toml` until one exists, and
+**Overview** names the next step (including the first target). Press
+**Enter** to open the next step (or **p** for Provider Setup, **s** for
+Scope Setup). Budget/coverage detail stays hidden until setup is done. Provider Setup asks only for your
 provider **endpoint** and **API key** (masked; paste supported). Enter
 fetches the provider's model list; step 2 lets you filter and pick **one
 model**, saved for all tiers (cheap = standard = strong). If the provider

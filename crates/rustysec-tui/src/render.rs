@@ -681,6 +681,15 @@ fn join_fit(items: &[String], width: usize) -> String {
     out
 }
 
+/// Word-wrap guidance text to the panel width instead of
+/// truncating it: setup instructions must stay readable whole.
+fn wrap_lines(text: &str, inner_w: usize) -> Vec<Line<'static>> {
+    wrap_conversation_line(text, inner_w.max(1))
+        .into_iter()
+        .map(Line::from)
+        .collect()
+}
+
 /// `label [gauge] used/limit` with the gauge sized to the panel so
 /// the numbers are never the part that gets clipped.
 fn gauge_line(label: &str, used: u64, limit: u64, inner_w: usize) -> String {
@@ -702,7 +711,76 @@ fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<L
     let line = |text: String| Line::from(fit(&text, inner_w));
     match panel {
         DashPanel::Overview => {
+            use crate::app::OnboardingStep;
             let mut lines = Vec::new();
+            let mut guidance: Vec<Line> = Vec::new();
+            // First-target / next-step guidance lives here, in the
+            // existing Overview panel — no separate step windows.
+            match app.onboarding_step() {
+                OnboardingStep::Provider => {
+                    guidance.extend(wrap_lines(
+                        "next: press p (or Enter) in the Provider panel above — endpoint + API token, then pick a model.",
+                        inner_w,
+                    ));
+                    guidance.extend(wrap_lines(
+                        "browsing is offline and spends zero tokens",
+                        inner_w,
+                    ));
+                }
+                OnboardingStep::Scope => {
+                    guidance.extend(wrap_lines(
+                        "next: press s (or Enter) in the Scope panel above — create scope.toml; network stays blocked until then.",
+                        inner_w,
+                    ));
+                    guidance.extend(wrap_lines(
+                        "browsing is offline and spends zero tokens",
+                        inner_w,
+                    ));
+                }
+                OnboardingStep::FirstTarget => {
+                    guidance.extend(wrap_lines(
+                        "next: Enter opens Agent with an editable example prompt. Nothing is sent automatically.",
+                        inner_w,
+                    ));
+                    guidance.extend(wrap_lines(
+                        &format!("example: {}", app.example_prompt()),
+                        inner_w,
+                    ));
+                    guidance.extend(wrap_lines(
+                        "w = web scan · a = local audit · approvals ask before risky actions",
+                        inner_w,
+                    ));
+                }
+                OnboardingStep::Done => {}
+            }
+            if app.onboarding_step() != OnboardingStep::Done {
+                let mark = |done: bool| if done { "[x]" } else { "[ ]" };
+                guidance.push(Line::from(""));
+                guidance.extend(wrap_lines(
+                    &format!(
+                        "{} Provider — endpoint + API token + model (p)",
+                        mark(app.provider_ready())
+                    ),
+                    inner_w,
+                ));
+                guidance.extend(wrap_lines(
+                    &format!(
+                        "{} Scope — authorized targets in scope.toml (s)",
+                        mark(app.scope_ready())
+                    ),
+                    inner_w,
+                ));
+                guidance.extend(wrap_lines(
+                    &format!(
+                        "{} First target — Agent example, nothing auto-sent (Enter)",
+                        mark(app.first_target_done())
+                    ),
+                    inner_w,
+                ));
+            }
+            if !d.db_present {
+                lines.append(&mut guidance);
+            }
             if d.db_present {
                 let session_id = sanitize_line(d.latest_session_id.as_deref().unwrap_or("-"));
                 let task_id = sanitize_line(d.latest_task_id.as_deref().unwrap_or("-"));
@@ -722,27 +800,29 @@ fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<L
                         fit(&task_id, inner_w.saturating_sub(12))
                     )));
                 }
-            } else {
+            } else if app.onboarding_step() == OnboardingStep::Done {
                 lines.push(line(
-                    "no sessions yet — finish Steps 1-3 above; Enter opens Agent".to_string(),
+                    "no sessions yet — press 2 for Agent, w web scan, a local audit".to_string(),
                 ));
                 lines.push(line(
                     "browsing is offline and spends zero tokens".to_string(),
                 ));
             }
-            lines.push(line(gauge_line(
-                "session",
-                d.latest_session_used,
-                app.header.budget_session,
-                inner_w,
-            )));
-            lines.push(line(gauge_line(
-                "task   ",
-                d.latest_task_used,
-                app.header.budget_task,
-                inner_w,
-            )));
+            // Usage gauges are noise before the first task exists;
+            // show them only once there is a database to report on.
             if d.db_present {
+                lines.push(line(gauge_line(
+                    "session",
+                    d.latest_session_used,
+                    app.header.budget_session,
+                    inner_w,
+                )));
+                lines.push(line(gauge_line(
+                    "task   ",
+                    d.latest_task_used,
+                    app.header.budget_task,
+                    inner_w,
+                )));
                 // Cost rides the all-time line when it fits, so
                 // compact panels still show it exactly once.
                 let all_time_with_cost = format!(
@@ -782,6 +862,9 @@ fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<L
                         d.cache_entries, d.cache_hits, d.cache_bytes
                     )));
                 }
+            }
+            if d.db_present {
+                lines.append(&mut guidance);
             }
             ("Overview / Usage".to_string(), lines)
         }
@@ -867,7 +950,12 @@ fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<L
                     title,
                     vec![
                         line("none yet — findings appear only with evidence".to_string()),
-                        line("next: Agent (2), w web scan, or a local audit".to_string()),
+                        line(if app.provider_ready() && app.scope_ready() {
+                            "next: Agent (2), w web scan, a local audit".to_string()
+                        } else {
+                            "next: Agent (2) when setup is ready".to_string()
+                        }),
+                        line("severity and status counts will appear here".to_string()),
                     ],
                 );
             }
@@ -997,7 +1085,7 @@ fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<L
                         "no engagement yet — optional structured hunt".to_string(),
                     ));
                     lines.push(line(
-                        "next: finish Steps 1-3, or open Engage (9) for CLI steps".to_string(),
+                        "next: Agent (2) for a first target, or Engage (9)".to_string(),
                     ));
                     if app.coverage.phases.is_empty() {
                         lines.push(line("coverage: no phase data yet".to_string()));
@@ -1029,10 +1117,25 @@ fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<L
                             }
                         )));
                     }
-                    for gap in app.coverage.gaps.iter().take(3) {
-                        lines.push(line(format!("gap: {}", sanitize_line(gap))));
+                    // Coverage gaps / missing adapters are noise
+                    // until Provider + Scope setup is done.
+                    let setup_done =
+                        (app.provider_ready() && app.scope_ready()) || app.dashboard.db_present;
+                    if setup_done {
+                        for gap in app.coverage.gaps.iter().take(2) {
+                            lines.extend(wrap_lines(
+                                &format!("gap: {}", sanitize_line(gap)),
+                                inner_w,
+                            ));
+                        }
+                        if app.coverage.gaps.len() > 2 {
+                            lines.push(line(format!(
+                                "+{} more gaps (Engage 9)",
+                                app.coverage.gaps.len() - 2
+                            )));
+                        }
                     }
-                    if !app.coverage.missing_adapters.is_empty() {
+                    if setup_done && !app.coverage.missing_adapters.is_empty() {
                         lines.push(line(format!(
                             "missing adapters: {} (Tools panel)",
                             app.coverage.missing_adapters.len()
@@ -1048,7 +1151,12 @@ fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<L
                     "Recent Sessions".to_string(),
                     vec![
                         line("none yet — your first Agent task creates one".to_string()),
-                        line("next: Dashboard Enter, then edit example".to_string()),
+                        line(if app.provider_ready() && app.scope_ready() {
+                            "next: Agent (2) sends the first task".to_string()
+                        } else {
+                            "next: finish setup above, then Agent (2)".to_string()
+                        }),
+                        line("task history and token usage will appear here".to_string()),
                     ],
                 );
             }
@@ -1148,35 +1256,43 @@ fn draw_dash_panel(frame: &mut Frame, app: &App, area: Rect, panel: DashPanel, t
 fn draw_provider_panel(frame: &mut Frame, app: &App, area: Rect) {
     let p = &app.dashboard.provider;
     let inner_w = area.width.saturating_sub(2) as usize;
-    let line = |text: String| Line::from(fit(&text, inner_w));
-    let key_line = if p.key_set() {
-        format!(
-            "api key: •••••••• set (source: {}) · stored separately (0600)",
-            p.key_source
-        )
+    // Guidance lives inside this existing panel: unfilled, it tells
+    // a new user exactly what to enter; filled, it just confirms.
+    let mut lines: Vec<Line> = Vec::new();
+    if p.needs_setup() {
+        lines.extend(wrap_lines(
+            "Press p: enter the provider endpoint + API token, then pick a model from its list.",
+            inner_w,
+        ));
+        lines.extend(wrap_lines(
+            "The token is stored separately (0600), never in config.toml. No file editing.",
+            inner_w,
+        ));
+        lines.extend(wrap_lines(
+            &format!("Or set {} in the environment instead.", p.api_key_env),
+            inner_w,
+        ));
     } else {
-        format!(
-            "api key: not set — press p; endpoint + key + model ({} env works)",
-            p.api_key_env
-        )
-    };
-    let mut lines = vec![
-        line(if p.needs_setup() {
-            "Connect the AI model first. No config editing.".to_string()
-        } else {
-            format!(
+        lines.extend(wrap_lines(
+            &format!(
                 "ready · model {} · endpoint {}",
                 sanitize_line(&p.model_label()),
                 sanitize_line(&p.base_url)
-            )
-        }),
-        line(key_line),
-        line(if p.needs_setup() {
-            "ACTION NEEDED: Enter/p · key stored separately (0600)".to_string()
-        } else {
-            "done · press p only to change endpoint/key/model".to_string()
-        }),
-    ];
+            ),
+            inner_w,
+        ));
+        lines.extend(wrap_lines(
+            &format!(
+                "api key: set (source: {}) · stored separately (0600)",
+                p.key_source
+            ),
+            inner_w,
+        ));
+        lines.extend(wrap_lines(
+            "done · press p only to change endpoint/token/model",
+            inner_w,
+        ));
+    }
     if let Some(err) = &p.credential_error {
         lines.push(Line::from(Span::styled(
             fit(&sanitize_line(err), inner_w),
@@ -1184,28 +1300,29 @@ fn draw_provider_panel(frame: &mut Frame, app: &App, area: Rect) {
         )));
     }
     let title = if p.needs_setup() {
-        "Step 1/3 Provider Setup — ACTION NEEDED (p)"
+        "Provider Setup — ACTION NEEDED (p)"
     } else {
-        "Step 1/3 Provider Setup — ready (p)"
+        "Provider — ready (p)"
     };
     draw_lines(frame, app, area, title, lines, 0);
 }
 
 fn draw_scope_panel(frame: &mut Frame, app: &App, area: Rect) {
     let inner_w = area.width.saturating_sub(2) as usize;
-    let line = |text: String| Line::from(fit(&text, inner_w));
     let needed = app.scope_setup_needed();
-    let (title, lines) = match &app.scope {
+    // Same pattern as Provider: missing scope.toml turns this
+    // existing panel into the instructions for creating it.
+    let (title, mut lines): (&str, Vec<Line>) = match &app.scope {
         Some(s) => (
-            "Step 2/3 Scope Setup — ready (s)".to_string(),
-            vec![
-                line(format!(
+            "Scope — ready (s)",
+            [
+                format!(
                     "{} · hash {}",
                     sanitize_line(s.name.as_deref().unwrap_or("(unnamed)")),
                     &s.hash[..12.min(s.hash.len())]
-                )),
-                line(format!(
-                    "allow {} · excl {} · rate {} · headers {}",
+                ),
+                format!(
+                    "allow {} · excl {} · rate {} · research headers {}",
                     s.allowlist.len(),
                     s.exclusions.len(),
                     s.rate_limit_per_target_per_minute
@@ -1216,133 +1333,89 @@ fn draw_scope_panel(frame: &mut Frame, app: &App, area: Rect) {
                     } else {
                         format!("ON ({})", s.required_headers.len())
                     }
-                )),
-                line("done · s edits with preview + diff before save".to_string()),
-            ],
+                ),
+                "done · s edits with preview + diff before save".to_string(),
+            ]
+            .iter()
+            .flat_map(|t| wrap_lines(t, inner_w))
+            .collect(),
         ),
         None if needed => (
-            "Step 2/3 Scope Setup — ACTION NEEDED (s)".to_string(),
-            vec![
-                line("Declare authorized targets · network blocked".to_string()),
-                line(format!(
-                    "press s to create {} — no TOML by hand",
-                    app.scope_path
-                )),
-                line("scope is enforcement, not legal permission".to_string()),
-            ],
+            "Scope Setup — ACTION NEEDED (s)",
+            [
+                format!("Press s to create {} — no TOML by hand.", app.scope_path),
+                "Declare authorized targets, exclusions, rate limit, research headers.".to_string(),
+                "Network blocked until then. Scope is enforcement, not legal permission."
+                    .to_string(),
+            ]
+            .iter()
+            .flat_map(|t| wrap_lines(t, inner_w))
+            .collect(),
         ),
         None => (
-            "Step 2/3 Scope Setup — optional here (s)".to_string(),
-            vec![
-                line("no scope loaded · network work blocked".to_string()),
-                line(format!("press s to create {}", app.scope_path)),
-                line("scope is enforcement, not legal permission".to_string()),
-            ],
+            "Scope — optional here (s)",
+            [
+                "No scope loaded · network work blocked.".to_string(),
+                format!("Press s to create {} when you need one.", app.scope_path),
+                "Scope is enforcement, not legal permission.".to_string(),
+            ]
+            .iter()
+            .flat_map(|t| wrap_lines(t, inner_w))
+            .collect(),
         ),
     };
-    draw_lines(frame, app, area, &title, lines, 0);
-}
-
-fn draw_first_target_panel(frame: &mut Frame, app: &App, area: Rect) {
-    use crate::app::OnboardingStep;
-    let inner_w = area.width.saturating_sub(2) as usize;
-    let line = |text: String| Line::from(fit(&text, inner_w));
-    let (title, lines) = match app.onboarding_step() {
-        OnboardingStep::Provider | OnboardingStep::Scope => (
-            "Step 3/3 First target — locked",
-            vec![
-                line("Finish Steps 1-2 first.".to_string()),
-                line("Then Enter opens Agent with an editable example.".to_string()),
-                line("Nothing is sent automatically.".to_string()),
-            ],
-        ),
-        OnboardingStep::FirstTarget => (
-            "Step 3/3 First target — ready (Enter)",
-            vec![
-                line("Press Enter to open Agent.".to_string()),
-                line(format!("Example: {}", app.example_prompt())),
-                line("Edit first; Enter sends · w web scan · a local audit".to_string()),
-            ],
-        ),
-        OnboardingStep::Done => (
-            "Step 3/3 First target — done",
-            vec![
-                line("Press 2 for Agent.".to_string()),
-                line("w = web scan · a = local audit · s = Scope Setup".to_string()),
-                line("Approvals still ask before risky actions.".to_string()),
-            ],
-        ),
-    };
+    lines.truncate(area.height.saturating_sub(2) as usize);
     draw_lines(frame, app, area, title, lines, 0);
 }
 
 fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
-    use crate::app::OnboardingStep;
     use DashPanel::*;
-    let mark = |done: bool, current: bool| {
-        if done {
-            "✓"
-        } else if current {
-            "→"
-        } else {
-            "·"
-        }
-    };
-    let step = app.onboarding_step();
-    let guide = format!(
-        " Start here: {} 1 Provider → {} 2 Scope → {} 3 First target · Enter opens next step · s always = Scope Setup",
-        mark(app.provider_ready(), step == OnboardingStep::Provider),
-        mark(app.scope_ready(), step == OnboardingStep::Scope),
-        mark(
-            app.provider_ready() && app.scope_ready() && app.first_target_done(),
-            step == OnboardingStep::FirstTarget,
-        ),
-    );
-    // Provider/Scope/First-target strips are always first and
-    // prominent; the segment grid keeps the remaining space.
+    // Two existing panels carry all setup guidance: Provider (p)
+    // and Scope (s). First-target guidance sits in Overview below.
+    // Enter still opens the next incomplete step.
+    let setup_done = app.provider_ready() && app.scope_ready();
+    let quiet_first_run =
+        !setup_done && !app.dashboard.db_present && app.dashboard.recent_sessions.is_empty();
     let strip_h = if area.height < 16 {
-        3
-    } else if app.dashboard.provider.credential_error.is_some() {
-        6
+        4
+    } else if app.dashboard.provider.credential_error.is_some() || area.height >= 24 {
+        7
     } else {
-        5
+        6
     }
     .min(area.height.saturating_sub(7).max(3));
     let split = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length(strip_h),
-            Constraint::Min(3),
-        ])
+        .constraints([Constraint::Length(strip_h), Constraint::Min(3)])
         .split(area);
-    frame.render_widget(
-        Paragraph::new(fit(&guide, split[0].width as usize)).style(app.theme.title),
-        split[0],
-    );
-    if split[1].width >= 90 {
-        let strips = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Percentage(34),
-                Constraint::Percentage(33),
-                Constraint::Percentage(33),
-            ])
-            .split(split[1]);
-        draw_provider_panel(frame, app, strips[0]);
-        draw_scope_panel(frame, app, strips[1]);
-        draw_first_target_panel(frame, app, strips[2]);
-    } else {
-        // Narrow terminals keep the two setup panels readable; the
-        // guide line above still shows Step 3 and Enter advances.
-        let strips = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
-            .split(split[1]);
-        draw_provider_panel(frame, app, strips[0]);
-        draw_scope_panel(frame, app, strips[1]);
+    let strips = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(split[0]);
+    draw_provider_panel(frame, app, strips[0]);
+    draw_scope_panel(frame, app, strips[1]);
+    let area = split[1];
+    if quiet_first_run {
+        // First run stays quiet: Overview (next step) plus the two
+        // empty-state panels. Budget / Tools / Engagement coverage
+        // detail appears only after Provider + Scope are ready.
+        if area.width >= 80 && area.height >= 10 {
+            let rows = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+                .split(area);
+            draw_dash_panel(frame, app, rows[0], Overview, "");
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+                .split(rows[1]);
+            draw_dash_panel(frame, app, cols[0], Findings, "");
+            draw_dash_panel(frame, app, cols[1], Sessions, "");
+        } else {
+            draw_dash_stack(frame, app, area, &[Overview, Findings, Sessions]);
+        }
+        return;
     }
-    let area = split[2];
     if area.width >= 110 && area.height >= 14 {
         // Wide: 3x2 grid. Overview/Engagement get the wider column
         // (gauges, coverage names); the rest share the remainder.
@@ -1389,23 +1462,26 @@ fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
             }
         }
     } else {
-        // Narrow/short (down to the 60x15 minimum): stacked panels,
-        // as many whole panels as fit, j/k scrolls by panel. Whole
-        // panels only — no clipped borders or half-titles.
-        let visible = ((area.height / 5) as usize).clamp(2, DASH_PANELS.len());
-        let start = app.scroll[Screen::Dashboard.index()].min(DASH_PANELS.len() - visible);
-        let rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints(vec![Constraint::Ratio(1, visible as u32); visible])
-            .split(area);
-        for (i, row) in rows.iter().enumerate() {
-            let suffix = if i == 0 && visible < DASH_PANELS.len() {
-                " · j/k scroll"
-            } else {
-                ""
-            };
-            draw_dash_panel(frame, app, *row, DASH_PANELS[start + i], suffix);
-        }
+        draw_dash_stack(frame, app, area, &DASH_PANELS);
+    }
+}
+
+/// Narrow/short terminals: stacked whole panels, as many as fit,
+/// j/k scrolls by panel — no clipped borders or half-titles.
+fn draw_dash_stack(frame: &mut Frame, app: &App, area: Rect, panels: &[DashPanel]) {
+    let visible = ((area.height / 5) as usize).clamp(2, panels.len());
+    let start = app.scroll[Screen::Dashboard.index()].min(panels.len() - visible);
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(vec![Constraint::Ratio(1, visible as u32); visible])
+        .split(area);
+    for (i, row) in rows.iter().enumerate() {
+        let suffix = if i == 0 && visible < panels.len() {
+            " · j/k scroll"
+        } else {
+            ""
+        };
+        draw_dash_panel(frame, app, *row, panels[start + i], suffix);
     }
 }
 
@@ -1797,14 +1873,14 @@ fn draw_agent(frame: &mut Frame, app: &App, area: Rect) {
         )));
         match app.onboarding_step() {
             OnboardingStep::Provider => lines.push(Line::from(Span::styled(
-                "Step 1/3: press 1, then p to connect the AI model.",
+                "Provider not set: press 1, then p to connect the AI model.",
                 app.theme.warn,
             ))),
             OnboardingStep::Scope => lines.push(Line::from(Span::styled(
-                "Step 2/3: press s to declare authorized targets before network work.",
+                "Scope not set: press s to declare authorized targets before network work.",
                 app.theme.warn,
             ))),
-            OnboardingStep::FirstTarget | OnboardingStep::Done => {
+            OnboardingStep::FirstTarget | OnboardingStep::Done if app.agent_prompt.is_empty() => {
                 for wrapped in wrap_conversation_line(
                     &format!("Example (editable, not sent): {}", app.example_prompt()),
                     inner_w,
@@ -1812,6 +1888,7 @@ fn draw_agent(frame: &mut Frame, app: &App, area: Rect) {
                     lines.push(Line::from(Span::styled(wrapped, app.theme.dim)));
                 }
             }
+            OnboardingStep::FirstTarget | OnboardingStep::Done => {}
         }
         lines.push(Line::from(Span::styled(
             "i/Enter type · w web scan · a local audit · s Scope Setup · Ctrl-O details",
@@ -1936,7 +2013,7 @@ fn draw_sessions(frame: &mut Frame, app: &App, area: Rect) {
                     vec![
                         Line::from("No sessions yet."),
                         Line::from(
-                            "Next: Dashboard (1), finish Steps 1-3, then send the first Agent message.",
+                            "Next: Dashboard (1) — Provider and Scope panels guide setup, then send the first Agent message.",
                         ),
                     ]
                 } else {

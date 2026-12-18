@@ -380,7 +380,9 @@ fn dashboard_without_database_is_compact() {
     app.dashboard.latest_session_id = None;
     app.dashboard.latest_task_id = None;
     let text = render_to_string(&app, 80, 24);
-    assert!(text.contains("no sessions yet"), "{text}");
+    // Provider unset + no database: Overview carries the next
+    // step instead of usage noise.
+    assert!(text.contains("next: press p"), "{text}");
     assert!(text.contains("spends zero tokens"), "{text}");
     assert!(!text.contains("all-time"), "{text}");
 }
@@ -1166,8 +1168,8 @@ fn provider_setup_two_step_fetch_pick_and_save() {
     // existing tiers still shown on the panel.
     let text = render_to_string(&app, 160, 40);
     assert!(text.contains("Provider Setup — ACTION NEEDED"), "{text}");
-    assert!(text.contains("api key: not set"), "{text}");
-    assert!(text.contains("Connect the AI model first"), "{text}");
+    assert!(text.contains("endpoint + API token"), "{text}");
+    assert!(text.contains("stored separately (0600)"), "{text}");
     // Step 1: endpoint + API key only.
     ch(&mut app, 'p');
     let form = app.provider_form.as_ref().unwrap();
@@ -1411,7 +1413,7 @@ fn scope_setup_action_needed_staged_form_preview_and_save() {
     assert!(app.scope_setup_needed());
     let text = render_to_string(&app, 160, 40);
     assert!(text.contains("Scope Setup — ACTION NEEDED (s)"), "{text}");
-    assert!(text.contains("press s to create ./scope.toml"), "{text}");
+    assert!(text.contains("Press s to create ./scope.toml"), "{text}");
 
     // Step 1: name/platform/type.
     ch(&mut app, 's');
@@ -1556,7 +1558,7 @@ fn scope_setup_action_needed_staged_form_preview_and_save() {
     assert_eq!(app.header.scope_label, "example-program");
     assert_eq!(app.scope.as_ref().unwrap().hash, hash);
     let text = render_to_string(&app, 160, 40);
-    assert!(text.contains("Step 2/3 Scope Setup — ready (s)"), "{text}");
+    assert!(text.contains("Scope — ready (s)"), "{text}");
     assert!(text.contains(&hash[..12]), "{text}");
     app.screen = Screen::Scope;
     let text = render_to_string(&app, 160, 40);
@@ -1639,14 +1641,29 @@ fn first_run_sequence_provider_scope_first_target() {
     );
     assert_eq!(app.onboarding_step(), OnboardingStep::Provider);
     let text = render_to_string(&app, 160, 40);
+    // Guidance lives inside the existing panels: no separate
+    // step windows, no Budget/Tools/Engagement noise yet.
     for needle in [
-        "Start here:",
-        "Step 1/3 Provider Setup — ACTION NEEDED",
-        "Step 2/3 Scope Setup — ACTION NEEDED",
-        "Step 3/3 First target — locked",
-        "Nothing is sent automatically",
+        "Provider Setup — ACTION NEEDED (p)",
+        "endpoint + API token",
+        "Scope Setup — ACTION NEEDED (s)",
+        "Press s to create",
+        "next: press p (or Enter)",
     ] {
         assert!(text.contains(needle), "missing {needle}:\n{text}");
+    }
+    for absent in [
+        "Start here:",
+        "Step 1/3",
+        "Step 2/3",
+        "Step 3/3",
+        "First target — locked",
+        " Budget ─",
+        " Tools ─",
+        "Engagement / Coverage",
+        "missing adapters",
+    ] {
+        assert!(!text.contains(absent), "unexpected {absent}:\n{text}");
     }
     // Dashboard Enter opens the current step, not always Provider.
     key(&mut app, KeyCode::Enter);
@@ -1764,7 +1781,7 @@ fn empty_states_name_the_next_step() {
     app.auth_profiles.clear();
     app.report.findings_total = 0;
     for (screen, needle) in [
-        (Screen::Sessions, "finish Steps 1-3"),
+        (Screen::Sessions, "Provider and Scope panels guide setup"),
         (Screen::Findings, "records findings only with evidence"),
         (Screen::Auth, "No auth profiles yet — this is optional"),
         (Screen::Report, "No findings to report yet"),

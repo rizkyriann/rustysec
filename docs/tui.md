@@ -25,7 +25,7 @@ cargo build --release --no-default-features    # TUI-free minimal build
 
 | # | Screen | CLI equivalent | Actions |
 |---|--------|----------------|---------|
-| 1 | Dashboard / Usage | `usage` / `findings coverage` / `findings prioritize` | Guided first run (1 Provider → 2 Scope → 3 First target; Enter opens the next step), latest session/task vs caps, all-time separate, phase gauges, cache, recent sessions, findings counts, deterministic coverage gaps + top prioritized next steps |
+| 1 | Dashboard / Usage | `usage` / `findings coverage` / `findings prioritize` | Guided first run inside the existing Provider/Scope/Overview panels (Enter opens the next step; Budget/Tools/Engagement detail hidden until setup is done), latest session/task vs caps, all-time separate, phase gauges, cache, recent sessions, findings counts, deterministic coverage gaps + top prioritized next steps |
 | 2 | Agent | `chat` / `scan --tool` / `audit --tool` | Persistent safety banner (program/mode/scope/research headers/network state); live chat prompt with [TYPING]/[NAVIGATION] focus; web scan/local audit forms; conversation pane (user/assistant + envelope cards only), separate stats pane, Ctrl-O task details, cancellation |
 | 3 | Sessions | `session list/show/resume/rename/archive/delete/export` | `R` resume into Agent, `e` rename, `A` archive/unarchive, `D` delete (confirm modal), `x` export bundle (0600) |
 | 4 | Findings | `findings list/show/status/validate/prioritize/coverage/export` | Knowledge CWE/CVE mapping + priority score/next step in detail; `t` status change (Tab cycles), `v` validate (intrusive confirm modal = approve-each), `x` export JSON (0600) |
@@ -44,9 +44,14 @@ mouse can never confirm).
 
 ### First run
 
-The Dashboard is a three-step guide: **1 Provider** (connect the AI
-model), **2 Scope** (declare authorized targets and research headers),
-**3 First target**. `Enter` opens the next incomplete step; completing
+The Dashboard guides first run inside its existing panels instead of
+adding step windows: the **Provider** panel carries the
+endpoint/token/model instructions until filled, the **Scope** panel
+carries the `scope.toml` instructions until one exists, and **Overview**
+names the next step, including the first target. Until Provider + Scope
+are ready (and no history exists yet) the Budget, Tools, and Engagement
+panels stay hidden so the screen stays quiet. `Enter` opens the next
+incomplete step; completing
 provider setup chains to scope setup for a new user, and completing
 scope setup opens Agent with an editable example prompt derived from
 the scope allowlist. Nothing is sent automatically. Existing users
