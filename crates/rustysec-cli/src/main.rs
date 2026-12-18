@@ -100,6 +100,7 @@ pub(crate) struct ChatOptions {
     pub(crate) ffuf_profile_terms: Vec<String>,
     pub(crate) ffuf_ai_words: Vec<String>,
     pub(crate) ffuf_no_hybrid: bool,
+    pub(crate) ffuf_allow_large: bool,
     pub(crate) param_profile_terms: Vec<String>,
     pub(crate) param_ai_words: Vec<String>,
     pub(crate) param_no_hybrid: bool,
@@ -367,6 +368,10 @@ enum Command {
         /// Disable hybrid ffuf additions for this scan (base only)
         #[arg(long = "no-ffuf-hybrid")]
         ffuf_no_hybrid: bool,
+        /// Allow ffuf guided scan above the 500-request first-pass
+        /// cap (full SecLists pass; volume shown in approval)
+        #[arg(long = "allow-large", alias = "ffuf-allow-large")]
+        ffuf_allow_large: bool,
         /// Target profile term for hybrid param_discover wordlist (repeatable)
         #[arg(long = "param-profile-term")]
         param_profile_terms: Vec<String>,
@@ -895,6 +900,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
             ffuf_profile_terms,
             ffuf_ai_words,
             ffuf_no_hybrid,
+            ffuf_allow_large,
             param_profile_terms,
             param_ai_words,
             param_no_hybrid,
@@ -932,6 +938,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
                 ffuf_profile_terms: ffuf_profile_terms.clone(),
                 ffuf_ai_words: ffuf_ai_words.clone(),
                 ffuf_no_hybrid: *ffuf_no_hybrid,
+                ffuf_allow_large: *ffuf_allow_large,
                 param_profile_terms: param_profile_terms.clone(),
                 param_ai_words: param_ai_words.clone(),
                 param_no_hybrid: *param_no_hybrid,
@@ -997,6 +1004,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
                 ffuf_profile_terms: Vec::new(),
                 ffuf_ai_words: Vec::new(),
                 ffuf_no_hybrid: false,
+                ffuf_allow_large: false,
                 param_profile_terms: Vec::new(),
                 param_ai_words: Vec::new(),
                 param_no_hybrid: false,
@@ -1050,6 +1058,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
                 ffuf_profile_terms: Vec::new(),
                 ffuf_ai_words: Vec::new(),
                 ffuf_no_hybrid: false,
+                ffuf_allow_large: false,
                 param_profile_terms: Vec::new(),
                 param_ai_words: Vec::new(),
                 param_no_hybrid: false,
@@ -1134,6 +1143,7 @@ fn run(cli: &Cli) -> CliResult<u8> {
                     ffuf_profile_terms: Vec::new(),
                     ffuf_ai_words: Vec::new(),
                     ffuf_no_hybrid: false,
+                    ffuf_allow_large: false,
                     param_profile_terms: Vec::new(),
                     param_ai_words: Vec::new(),
                     param_no_hybrid: false,
@@ -1733,23 +1743,32 @@ fn builtin_tool_names(
 /// Beginner recommendation for `tools doctor`: built-ins always
 /// work; the guided recon/scan pipeline wants subfinder+httpx+
 /// nuclei first; everything else is optional depth.
-fn beginner_recommendation(available: &std::collections::HashSet<&str>) -> String {
+fn beginner_recommendation(
+    available: &std::collections::HashSet<&str>,
+    ffuf_ready: bool,
+) -> String {
     const CORE: &[&str] = &["subfinder_enum", "httpx_probe", "nuclei_scan"];
     let missing: Vec<&str> = CORE
         .iter()
         .copied()
         .filter(|t| !available.contains(t))
         .collect();
+    let fuzzing = if ffuf_ready {
+        "Fuzzing is READY (ffuf + wordlist detected); use --tool ffuf_discover --allow-large for a full SecLists pass.".to_string()
+    } else {
+        format!(
+            "For fuzzing, ffuf + SecLists are required. {}",
+            rustysec_tools::wave_b::ffuf_seclists_install_guidance()
+        )
+    };
     if missing.is_empty() {
         format!(
-            "Beginner recommendation: core recon/scan tools are ready (subfinder_enum + httpx_probe + nuclei_scan). Start with a scope file, then a guided scan; built-in http_request/param_discover need no install. Other adapters are optional depth. For fuzzing, ffuf + SecLists are required. {}",
-            rustysec_tools::wave_b::ffuf_seclists_install_guidance()
+            "Beginner recommendation: core recon/scan tools are ready (subfinder_enum + httpx_probe + nuclei_scan). Start with a scope file, then a guided scan; built-in http_request/param_discover need no install. Other adapters are optional depth. {fuzzing}"
         )
     } else {
         format!(
-            "Beginner recommendation: you can start now with built-in tools (http_request, http_probe_set, param_discover — no install). For the guided recon/scan pipeline, install next: {} (see hints below / scripts/install-tools.sh --core). Everything else is optional except fuzzing, which requires ffuf + SecLists. {}",
-            missing.join(", "),
-            rustysec_tools::wave_b::ffuf_seclists_install_guidance()
+            "Beginner recommendation: you can start now with built-in tools (http_request, http_probe_set, param_discover — no install). For the guided recon/scan pipeline, install next: {} (see hints below / scripts/install-tools.sh --core). Everything else is optional. {fuzzing}",
+            missing.join(", ")
         )
     }
 }
@@ -1772,6 +1791,8 @@ fn tools_command(cli: &Cli, action: &ToolsAction) -> CliResult<u8> {
         .filter(|d| d.availability.is_available())
         .map(|d| d.tool)
         .collect();
+    let ffuf_ready = available.contains("ffuf_discover")
+        && rustysec_tools::wave_b::ffuf_wordlist_status(&settings)["ok"].as_bool() == Some(true);
     if cli.json {
         let items: Vec<serde_json::Value> = descriptors
             .iter()
@@ -1797,7 +1818,7 @@ fn tools_command(cli: &Cli, action: &ToolsAction) -> CliResult<u8> {
                     "built_in": builtins,
                     "optional_missing": descriptors.iter().filter(|d| !d.availability.is_available()).map(|d| d.tool).collect::<Vec<_>>(),
                 },
-                "beginner_recommendation": beginner_recommendation(&available),
+                "beginner_recommendation": beginner_recommendation(&available, ffuf_ready),
                 "auth_profiles": auth_profiles.iter().map(|m| serde_json::json!({
                     "label": m.label, "kind": m.kind.as_str(),
                     "expired": m.expired(rustysec_tools::cache::now_epoch_seconds()),
@@ -1854,7 +1875,7 @@ fn tools_command(cli: &Cli, action: &ToolsAction) -> CliResult<u8> {
                 .filter(|d| !d.availability.is_available())
                 .collect(),
         );
-        println!("{}", beginner_recommendation(&available));
+        println!("{}", beginner_recommendation(&available, ffuf_ready));
     } else {
         for d in &descriptors {
             println!(
@@ -1910,9 +1931,15 @@ fn tools_command(cli: &Cli, action: &ToolsAction) -> CliResult<u8> {
                         .unwrap_or_default()
                 );
             }
-            println!(
-                "  ffuf + SecLists/custom wordlist are required for fuzzing; check the ffuf_discover row above for the ffuf binary."
-            );
+            if available.contains("ffuf_discover") {
+                println!(
+                    "  fuzzing READY: guided full pass via `scan --tool ffuf_discover --allow-large` (volume shown in approval)."
+                );
+            } else {
+                println!(
+                    "  wordlist ready, but ffuf binary is missing; install ffuf to enable fuzzing."
+                );
+            }
         } else if wordlist["configured"].as_bool() == Some(true) {
             println!(
                 "ffuf fuzzing wordlist: NOT READY — {} wordlist invalid: {}",
@@ -2244,7 +2271,7 @@ pub(crate) fn guided_scan_plan_auth(
                     } else {
                         format!("https://{target}/FUZZ")
                     };
-                    serde_json::json!({"target": template, "mode": "discover", "hybrid_wordlist": !options.map(|o| o.ffuf_no_hybrid).unwrap_or(false), "target_profile_terms": options.map(|o| o.ffuf_profile_terms.clone()).unwrap_or_default(), "ai_suggested_words": options.map(|o| o.ffuf_ai_words.clone()).unwrap_or_default()})
+                    serde_json::json!({"target": template, "mode": "discover", "hybrid_wordlist": !options.map(|o| o.ffuf_no_hybrid).unwrap_or(false), "target_profile_terms": options.map(|o| o.ffuf_profile_terms.clone()).unwrap_or_default(), "ai_suggested_words": options.map(|o| o.ffuf_ai_words.clone()).unwrap_or_default(), "allow_large": options.map(|o| o.ffuf_allow_large).unwrap_or(false)})
                 }
                 "whatweb_fingerprint" => {
                     serde_json::json!({"target": target, "aggression": 1})
@@ -7043,7 +7070,7 @@ mod tests {
     #[test]
     fn beginner_recommendation_names_missing_core_only() {
         let none: std::collections::HashSet<&str> = Default::default();
-        let text = beginner_recommendation(&none);
+        let text = beginner_recommendation(&none, false);
         assert!(text.contains("http_request"), "{text}");
         assert!(text.contains("subfinder_enum"), "{text}");
         assert!(text.contains("never auto-installs"), "{text}");
@@ -7051,8 +7078,10 @@ mod tests {
             ["subfinder_enum", "httpx_probe", "nuclei_scan"]
                 .into_iter()
                 .collect();
-        let text = beginner_recommendation(&core);
+        let text = beginner_recommendation(&core, true);
         assert!(text.contains("core recon/scan tools are ready"), "{text}");
+        assert!(text.contains("Fuzzing is READY"), "{text}");
+        assert!(!text.contains("Install SecLists"), "{text}");
     }
 
     #[test]

@@ -576,7 +576,7 @@ fn build_hybrid_wordlist(
 pub fn ffuf_volume_estimate(entries: u64, extensions: usize, rate_cap: u64) -> Value {
     let multiplier = extensions as u64 + 1;
     let requests = entries.saturating_mul(multiplier);
-    let rate = rate_cap.clamp(1, 10);
+    let rate = rate_cap.clamp(1, 100);
     let seconds = requests.div_ceil(rate);
     json!({
         "wordlist_entries": entries,
@@ -1001,7 +1001,7 @@ impl Tool for FfufDiscover {
             &validated.args.ai_suggested_words,
             adapter.settings.ffuf_max_wordlist_entries,
         )?;
-        let rate_cap = adapter.settings.rate_per_second.clamp(1, 10);
+        let rate_cap = adapter.settings.rate_per_second.clamp(1, 100);
         let volume = ffuf_volume_estimate(
             hybrid.effective_entries,
             validated.extensions.len(),
@@ -1010,7 +1010,7 @@ impl Tool for FfufDiscover {
         let estimated = volume["estimated_requests"].as_u64().unwrap_or(0);
         if estimated > 500 && !validated.args.allow_large {
             return Err(ToolError::validation(format!(
-                "ffuf first-pass cap: {estimated} estimated requests > 500 (AX-16); use a smaller wordlist or set allow_large=true with a ledger reason"
+                "ffuf first-pass cap: {estimated} estimated requests > 500 (AX-16); use a smaller wordlist, set allow_large=true with a ledger reason, or guided scan --allow-large"
             )));
         }
         if estimated > FFUF_MAX_REQUESTS {
@@ -1032,6 +1032,8 @@ impl Tool for FfufDiscover {
             "wordlist": hybrid.disclosure(),
             "volume_estimate": volume,
             "revalidate": validated.args.revalidate,
+            "allow_large": validated.args.allow_large,
+            "rate_cap_per_second": rate_cap,
         });
         if validated.args.mode == "body" {
             // Body template is operator/model-proposed test data,
@@ -1147,7 +1149,7 @@ fn run_ffuf(
             format!("cannot write controlled ffuf config: {e}"),
         );
     }
-    let rate = adapter.rate_capped_10(ctx);
+    let rate = adapter.rate(ctx);
     let maxtime = ctx.timeout.as_secs().clamp(1, FFUF_MAXTIME_CAP_SECONDS);
     // Merged temp wordlist when hybrid additions exist; base file
     // is never modified. TempDir is private and removed after.
@@ -1309,11 +1311,8 @@ fn run_ffuf(
         Ok(mut outcome) => {
             outcome.exit_status = out.exit_status;
             outcome.raw_truncated = out.stdout_truncated;
-            let volume = ffuf_volume_estimate(
-                approved.effective_entries,
-                validated.extensions.len(),
-                adapter.settings.rate_per_second.clamp(1, 10),
-            );
+            let volume =
+                ffuf_volume_estimate(approved.effective_entries, validated.extensions.len(), rate);
             if let Some(obj) = outcome.data.as_object_mut() {
                 obj.insert("mode".into(), json!(validated.args.mode));
                 obj.insert("method".into(), json!(validated.method));
@@ -3284,6 +3283,39 @@ mod tests {
         assert!(tool.availability().label().contains("SecLists"));
         assert!(tool.availability().label().contains("ffuf"));
         assert!(tool.spec().description.contains("http://host/FUZZ"));
+    }
+
+    #[test]
+    fn ffuf_allow_large_and_config_rate_above_10() {
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("common.txt");
+        let words: Vec<String> = (0..600).map(|i| format!("path{i}")).collect();
+        std::fs::write(&list, words.join("\n")).unwrap();
+        let settings = ExternalSettings {
+            ffuf_wordlist: Some(list),
+            rate_per_second: 100,
+            ..ExternalSettings::default()
+        };
+        let tool = FfufDiscover(Adapter::new("ffuf_discover", &settings));
+        let denied = tool.prepare(&json!({"target":"http://127.0.0.1:8080/FUZZ"}));
+        assert!(denied.is_err());
+        let prepared = tool
+            .prepare(&json!({"target":"http://127.0.0.1:8080/FUZZ","allow_large":true,"hybrid_wordlist":false}))
+            .unwrap();
+        assert_eq!(prepared.normalized_args["allow_large"], true);
+        assert_eq!(prepared.normalized_args["rate_cap_per_second"], 100);
+        assert_eq!(
+            prepared.normalized_args["volume_estimate"]["estimated_requests"],
+            600
+        );
+        assert_eq!(
+            prepared.normalized_args["volume_estimate"]["rate_cap_per_second"],
+            100
+        );
+        assert_eq!(
+            ffuf_volume_estimate(600, 0, 100)["estimated_seconds_at_cap"],
+            6
+        );
     }
 
     #[test]

@@ -756,6 +756,7 @@ pub fn session_command(cli: &Cli, action: &SessionAction) -> CliResult<u8> {
                 ffuf_profile_terms: Vec::new(),
                 ffuf_ai_words: Vec::new(),
                 ffuf_no_hybrid: false,
+                ffuf_allow_large: false,
                 param_profile_terms: Vec::new(),
                 param_ai_words: Vec::new(),
                 param_no_hybrid: false,
