@@ -58,7 +58,7 @@ Mock = deterministic benchmark harness, **not** a live claim. Details in
   never auto-installed or downloaded. `rustysec tools doctor` shows what
   is available. Fuzzing requires ffuf + SecLists
   (`sudo apt install seclists ffuf` on Debian/Kali/Ubuntu) or a custom
-  `tools.ffuf_wordlist`; no wordlist is bundled. Discover fuzzing hybrid-merges that base with bounded deterministic target-derived words (hostname/profile terms from prior recon, zero tokens) and optional AI-suggested words (max 100, shown in approval); disable via `tools.ffuf_hybrid_wordlist = false`. Coverage is the merged wordlist only — no 100% directory guarantee.
+  `tools.ffuf_wordlist`; no wordlist is bundled. Discover fuzzing hybrid-merges that base with bounded deterministic target-derived words (hostname/profile terms from prior recon, zero tokens) and optional AI-suggested words (max 100, shown in approval); disable via `tools.ffuf_hybrid_wordlist = false`. Coverage is the merged wordlist only — no 100% directory guarantee. The same hybrid pattern applies to `param_discover` (built-in/operator base, `tools.param_hybrid_wordlist`, scan flags `--param-profile-term`/`--param-ai-word`/`--no-param-hybrid`; credential-naming suggestions are dropped) and `puredns_resolve` (operator base preserved, `tools.puredns_hybrid_wordlist`, typed-call `target_profile_terms`/`ai_suggested_words`/`hybrid_wordlist=false`).
 - **Bring your own skills.** Discovers, validates, and routes your existing
   `SKILL.md` collections — native format or Claude-style compat, files
   never modified. No skill catalog ships with RustySec.

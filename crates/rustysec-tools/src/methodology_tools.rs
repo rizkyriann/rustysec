@@ -2621,6 +2621,15 @@ struct PurednsArgs {
     rate_per_second: u64,
     #[serde(default)]
     revalidate: bool,
+    /// Hybrid additions over the operator base; config
+    /// tools.puredns_hybrid_wordlist=false disables regardless.
+    #[serde(default)]
+    hybrid_wordlist: Option<bool>,
+    #[serde(default)]
+    target_profile_terms: Vec<String>,
+    /// AI-suggested subdomain labels, cap 100, shown in approval.
+    #[serde(default)]
+    ai_suggested_words: Vec<String>,
 }
 fn default_puredns_rate() -> u64 {
     100
@@ -2631,12 +2640,15 @@ impl Tool for PurednsResolve {
     fn spec(&self) -> ToolSpec {
         spec(
             "puredns_resolve",
-            "Constrained wildcard-filtered subdomain bruteforce via puredns (GPL external only; operator wordlist/resolvers, justification required; approve-each).",
+            "Wildcard-filtered subdomain bruteforce via puredns; hybrid target/AI labels (max 100, approval-shown) over operator base; justification required.",
             json!({"type":"object","properties":{
                 "domain":{"type":"string"},
                 "justification":{"type":"string"},
                 "rate_per_second":{"type":"integer","minimum":1,"maximum":100,"default":100},
-                "revalidate":{"type":"boolean","default":false}},
+                "revalidate":{"type":"boolean","default":false},
+                "hybrid_wordlist":{"type":"boolean"},
+                "target_profile_terms":{"type":"array","items":{"type":"string"},"maxItems":100},
+                "ai_suggested_words":{"type":"array","items":{"type":"string"},"maxItems":100}},
                 "required":["domain","justification"],"additionalProperties":false}),
             RiskClass::Intrusive,
             600,
@@ -2671,8 +2683,10 @@ impl Tool for PurednsResolve {
                 "puredns requires operator provenance: set tools.puredns_wordlist and tools.puredns_resolvers (local files, never downloaded, never model-supplied)",
             ));
         }
+        let hybrid = build_puredns_hybrid(&adapter, &domain, &a)?;
         let normalized = json!({
             "domain": domain, "justification": justification,
+            "wordlist_hybrid": hybrid.1,
             "rate_per_second": a.rate_per_second,
             "wordlist": adapter.settings.puredns_wordlist.as_ref().map(|p| p.display().to_string()),
             "resolvers": adapter.settings.puredns_resolvers.as_ref().map(|p| p.display().to_string()),
@@ -2689,9 +2703,104 @@ impl Tool for PurednsResolve {
             vec![format!("puredns@{}", adapter.version())],
             a.revalidate,
             None,
-            Box::new(move |ctx, _| run_puredns(&adapter, &domain, a.rate_per_second, ctx)),
+            Box::new(move |ctx, _| {
+                run_puredns(&adapter, &domain, a.rate_per_second, &hybrid.0, ctx)
+            }),
         ))
     }
+}
+
+const PUREDNS_MAX_ENTRIES: usize = 100_000;
+
+/// Read + validate the operator base wordlist at prepare time so
+/// the approved merged volume is the executed volume.
+fn load_puredns_base(path: &Path) -> Result<Vec<String>, ToolError> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| ToolError::validation(format!("cannot read tools.puredns_wordlist: {e}")))?;
+    if bytes.len() > 16 * 1024 * 1024 {
+        return Err(ToolError::validation("puredns wordlist capped at 16 MiB"));
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let entry = line.trim().trim_end_matches('.').to_ascii_lowercase();
+        if entry.is_empty() || entry.starts_with('#') {
+            continue;
+        }
+        if !entry.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        }) {
+            return Err(ToolError::validation(format!(
+                "puredns wordlist entry '{}' is not a valid subdomain label",
+                crate::compact_summary(&entry)
+            )));
+        }
+        if !out.contains(&entry) {
+            out.push(entry);
+        }
+        if out.len() > PUREDNS_MAX_ENTRIES {
+            return Err(ToolError::validation(format!(
+                "puredns wordlist capped at {PUREDNS_MAX_ENTRIES} entries per run"
+            )));
+        }
+    }
+    if out.is_empty() {
+        return Err(ToolError::validation(
+            "puredns wordlist has no usable entries",
+        ));
+    }
+    Ok(out)
+}
+
+fn build_puredns_hybrid(
+    adapter: &Adapter,
+    domain: &str,
+    a: &PurednsArgs,
+) -> Result<(crate::hybrid_wordlist::HybridAdditions, Value), ToolError> {
+    let base_path = adapter.settings.puredns_wordlist.as_ref().unwrap();
+    let base = load_puredns_base(base_path)?;
+    let enabled = adapter.settings.puredns_hybrid_wordlist && a.hybrid_wordlist.unwrap_or(true);
+    let additions = crate::hybrid_wordlist::build_additions(
+        crate::hybrid_wordlist::HybridKind::Subdomain,
+        enabled,
+        domain,
+        &a.target_profile_terms,
+        &a.ai_suggested_words,
+        &base,
+        500,
+        &|_| false,
+    )?;
+    if base.len() + additions.all().len() > PUREDNS_MAX_ENTRIES {
+        return Err(ToolError::validation(format!(
+            "hybrid puredns wordlist exceeds cap {PUREDNS_MAX_ENTRIES}; use a smaller base wordlist or disable hybrid (hybrid_wordlist=false)"
+        )));
+    }
+    let mut disclosure = additions.disclosure(
+        base.len(),
+        "operator base wordlist plus bounded target-derived and AI-suggested subdomain labels; subdomains outside the merged wordlist are not covered (no 100% discovery guarantee)",
+    );
+    if let Some(obj) = disclosure.as_object_mut() {
+        obj.insert(
+            "base_name".into(),
+            json!(
+                base_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            ),
+        );
+        obj.insert(
+            "base_sha256_prefix".into(),
+            json!(&crate::sha256_hex(base.join("\n").as_bytes())[..12]),
+        );
+    }
+    Ok((additions, disclosure))
 }
 
 fn count_lines_capped(path: &Path, cap: usize) -> Result<usize, String> {
@@ -2707,7 +2816,13 @@ fn count_lines_capped(path: &Path, cap: usize) -> Result<usize, String> {
     Ok(count)
 }
 
-fn run_puredns(adapter: &Adapter, domain: &str, rate: u64, ctx: &ToolContext) -> ToolOutcome {
+fn run_puredns(
+    adapter: &Adapter,
+    domain: &str,
+    rate: u64,
+    additions: &crate::hybrid_wordlist::HybridAdditions,
+    ctx: &ToolContext,
+) -> ToolOutcome {
     let Some(binary) = adapter.binary_path() else {
         return adapter.missing_outcome();
     };
@@ -2730,10 +2845,11 @@ fn run_puredns(adapter: &Adapter, domain: &str, rate: u64, ctx: &ToolContext) ->
             "puredns wordlist/resolvers not configured (tools.puredns_wordlist, tools.puredns_resolvers)",
         );
     };
-    let word_count = match count_lines_capped(&wordlist, 100_000) {
-        Ok(n) => n,
-        Err(e) => return ToolOutcome::error(ErrorCode::ToolFailed, e),
+    let base = match load_puredns_base(&wordlist) {
+        Ok(b) => b,
+        Err(e) => return ToolOutcome::error(ErrorCode::ToolFailed, e.to_string()),
     };
+    let word_count = base.len() + additions.all().len();
     if let Err(e) = count_lines_capped(&resolvers, 10_000) {
         return ToolOutcome::error(ErrorCode::ToolFailed, e);
     }
@@ -2741,11 +2857,27 @@ fn run_puredns(adapter: &Adapter, domain: &str, rate: u64, ctx: &ToolContext) ->
         Ok(t) => t,
         Err(e) => return ToolOutcome::error(ErrorCode::ToolFailed, e),
     };
+    // Merged temp wordlist when hybrid additions exist; the
+    // operator base file is never modified.
+    let effective_wordlist = if additions.all().is_empty() {
+        wordlist.clone()
+    } else {
+        let merged_path = temp.0.join("hybrid-wordlist.txt");
+        let mut merged = additions.all();
+        merged.extend(base.iter().cloned());
+        if let Err(e) = std::fs::write(&merged_path, merged.join("\n")) {
+            return ToolOutcome::error(
+                ErrorCode::ToolFailed,
+                format!("cannot write merged hybrid wordlist: {e}"),
+            );
+        }
+        merged_path
+    };
     let output = temp.0.join("valid.txt");
     let wildcards = temp.0.join("wildcards.txt");
     let mut argv: Vec<String> = vec![
         "bruteforce".into(),
-        wordlist.to_string_lossy().to_string(),
+        effective_wordlist.to_string_lossy().to_string(),
         domain.to_string(),
         "--resolvers".into(),
         resolvers.to_string_lossy().to_string(),
@@ -2786,6 +2918,10 @@ fn run_puredns(adapter: &Adapter, domain: &str, rate: u64, ctx: &ToolContext) ->
             outcome.exit_status = out.exit_status;
             if let Some(obj) = outcome.data.as_object_mut() {
                 obj.insert("wordlist_entries".into(), json!(word_count));
+                obj.insert(
+                    "wordlist_hybrid".into(),
+                    additions.disclosure(base.len(), "operator base plus bounded target-derived and AI-suggested labels; subdomains outside the merged wordlist are not covered"),
+                );
                 obj.insert("rate_per_second".into(), json!(rate));
             }
             outcome
@@ -3426,6 +3562,87 @@ mod tests {
             .join(tool)
             .join(file);
         std::fs::read(path).unwrap()
+    }
+
+    #[test]
+    fn puredns_hybrid_merged_wordlist_fake_binary() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base.txt");
+        std::fs::write(&base, "www\napi\n").unwrap();
+        let resolvers = dir.path().join("resolvers.txt");
+        std::fs::write(&resolvers, "127.0.0.1\n").unwrap();
+        // Fake puredns: records the wordlist it was given, resolves
+        // only labels present in it that look custom.
+        let seen = dir.path().join("seen.txt");
+        let script = dir.path().join("puredns");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in *version*|-v|--version) echo puredns version 2.1.1; exit 0;; esac\ncp \"$2\" {seen}\nwhile [ $# -gt 0 ]; do case \"$1\" in --write) out=\"$2\";; --write-wildcards) wild=\"$2\";; esac; shift; done\ngrep -qx rizkybank-vault {seen} && echo rizkybank-vault.example.com > \"$out\"\ngrep -qx ai-panel {seen} && echo ai-panel.example.com >> \"$out\"\ngrep -qx www {seen} && echo www.example.com >> \"$out\"\n: > \"$wild\"\n",
+                seen = seen.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut settings = ExternalSettings {
+            puredns_wordlist: Some(base.clone()),
+            puredns_resolvers: Some(resolvers),
+            ..ExternalSettings::default()
+        };
+        settings
+            .binary_paths
+            .insert("puredns_resolve".into(), script);
+        let tool = PurednsResolve(Adapter::new("puredns_resolve", &settings));
+        let args = json!({
+            "domain": "example.com",
+            "justification": "dnsx wildcard false positives measured",
+            "target_profile_terms": ["RizkyBank Vault"],
+            "ai_suggested_words": ["ai-panel"]
+        });
+        let prepared = tool.prepare(&args).unwrap();
+        // Approval surface shows AI words in full + coverage note.
+        assert_eq!(
+            prepared.normalized_args["wordlist_hybrid"]["ai_suggested_words"][0],
+            "ai-panel"
+        );
+        assert!(
+            prepared.normalized_args["wordlist_hybrid"]["coverage_note"]
+                .as_str()
+                .unwrap()
+                .contains("no 100%")
+        );
+        let ctx = crate::ToolContext {
+            roots: vec![dir.path().to_path_buf()],
+            timeout: Duration::from_secs(30),
+            capture_cap_bytes: 1024 * 1024,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            session_id: "test".into(),
+            evidence: None,
+            scope: Some(scope()),
+            required_headers: Vec::new(),
+        };
+        let outcome = (prepared.execute)(&ctx, &[]);
+        assert_eq!(
+            outcome.status,
+            crate::envelope::Status::Ok,
+            "{}",
+            outcome.summary
+        );
+        let hosts = outcome.data["hosts"].to_string();
+        assert!(hosts.contains("rizkybank-vault.example.com"), "{hosts}");
+        assert!(hosts.contains("ai-panel.example.com"), "{hosts}");
+        assert!(hosts.contains("www.example.com"), "{hosts}");
+        // Base file preserved verbatim.
+        assert_eq!(std::fs::read_to_string(&base).unwrap(), "www\napi\n");
+        // Disable: base only, no additions in approval disclosure.
+        let mut off = args.clone();
+        off["hybrid_wordlist"] = json!(false);
+        let prepared = tool.prepare(&off).unwrap();
+        assert_eq!(
+            prepared.normalized_args["wordlist_hybrid"]["effective_entries"],
+            2
+        );
     }
 
     #[test]

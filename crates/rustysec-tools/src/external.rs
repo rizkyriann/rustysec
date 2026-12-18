@@ -107,6 +107,8 @@ pub struct ExternalSettings {
     /// wordlist for `param_discover`; never downloaded. `None` =
     /// built-in candidate table.
     pub param_wordlist: Option<PathBuf>,
+    /// Operator switch for hybrid param additions.
+    pub param_hybrid_wordlist: bool,
     /// Test seam only: crt.sh base URL override so `cert_mining`
     /// can run against a local fixture server. Operator config
     /// never sets this; production is always https://crt.sh.
@@ -134,6 +136,8 @@ pub struct ExternalSettings {
     pub puredns_wordlist: Option<PathBuf>,
     pub puredns_resolvers: Option<PathBuf>,
     pub puredns_resolvers_trusted: Option<PathBuf>,
+    /// Operator switch for hybrid subdomain additions.
+    pub puredns_hybrid_wordlist: bool,
 }
 impl Default for ExternalSettings {
     fn default() -> Self {
@@ -157,6 +161,7 @@ impl Default for ExternalSettings {
             assume_privileged: false,
             jsluice_path: None,
             param_wordlist: None,
+            param_hybrid_wordlist: true,
             crtsh_base_url: None,
             auth_b: None,
             ssrf_callback_url: None,
@@ -166,6 +171,7 @@ impl Default for ExternalSettings {
             puredns_wordlist: None,
             puredns_resolvers: None,
             puredns_resolvers_trusted: None,
+            puredns_hybrid_wordlist: true,
         }
     }
 }

@@ -97,6 +97,9 @@ pub(crate) struct ChatOptions {
     pub(crate) ffuf_profile_terms: Vec<String>,
     pub(crate) ffuf_ai_words: Vec<String>,
     pub(crate) ffuf_no_hybrid: bool,
+    pub(crate) param_profile_terms: Vec<String>,
+    pub(crate) param_ai_words: Vec<String>,
+    pub(crate) param_no_hybrid: bool,
 }
 
 #[derive(Parser, Debug)]
@@ -357,6 +360,15 @@ enum Command {
         /// Disable hybrid ffuf additions for this scan (base only)
         #[arg(long = "no-ffuf-hybrid")]
         ffuf_no_hybrid: bool,
+        /// Target profile term for hybrid param_discover wordlist (repeatable)
+        #[arg(long = "param-profile-term")]
+        param_profile_terms: Vec<String>,
+        /// AI/operator-suggested parameter name, max 100 (repeatable; shown in approval)
+        #[arg(long = "param-ai-word")]
+        param_ai_words: Vec<String>,
+        /// Disable hybrid param additions for this scan (base only)
+        #[arg(long = "no-param-hybrid")]
+        param_no_hybrid: bool,
     },
     /// External tool adapters: list/doctor (offline, no API key needed)
     Tools {
@@ -875,6 +887,9 @@ fn run(cli: &Cli) -> CliResult<u8> {
             ffuf_profile_terms,
             ffuf_ai_words,
             ffuf_no_hybrid,
+            param_profile_terms,
+            param_ai_words,
+            param_no_hybrid,
         }) => scan_command(
             cli,
             target,
@@ -909,6 +924,9 @@ fn run(cli: &Cli) -> CliResult<u8> {
                 ffuf_profile_terms: ffuf_profile_terms.clone(),
                 ffuf_ai_words: ffuf_ai_words.clone(),
                 ffuf_no_hybrid: *ffuf_no_hybrid,
+                param_profile_terms: param_profile_terms.clone(),
+                param_ai_words: param_ai_words.clone(),
+                param_no_hybrid: *param_no_hybrid,
             },
         ),
         Some(Command::Tools { action }) => tools_command(cli, action),
@@ -971,6 +989,9 @@ fn run(cli: &Cli) -> CliResult<u8> {
                 ffuf_profile_terms: Vec::new(),
                 ffuf_ai_words: Vec::new(),
                 ffuf_no_hybrid: false,
+                param_profile_terms: Vec::new(),
+                param_ai_words: Vec::new(),
+                param_no_hybrid: false,
             },
         ),
         Some(Command::Chat {
@@ -1021,6 +1042,9 @@ fn run(cli: &Cli) -> CliResult<u8> {
                 ffuf_profile_terms: Vec::new(),
                 ffuf_ai_words: Vec::new(),
                 ffuf_no_hybrid: false,
+                param_profile_terms: Vec::new(),
+                param_ai_words: Vec::new(),
+                param_no_hybrid: false,
             },
         ),
         Some(Command::Audit {
@@ -1102,6 +1126,9 @@ fn run(cli: &Cli) -> CliResult<u8> {
                     ffuf_profile_terms: Vec::new(),
                     ffuf_ai_words: Vec::new(),
                     ffuf_no_hybrid: false,
+                    param_profile_terms: Vec::new(),
+                    param_ai_words: Vec::new(),
+                    param_no_hybrid: false,
                 },
             )
         }
@@ -1621,6 +1648,8 @@ pub(crate) fn external_settings_from_config(cfg: &rustysec_core::Config) -> Exte
     }
     settings.ffuf_max_wordlist_entries = cfg.tools.ffuf_max_wordlist_entries;
     settings.ffuf_hybrid_wordlist = cfg.tools.ffuf_hybrid_wordlist;
+    settings.param_hybrid_wordlist = cfg.tools.param_hybrid_wordlist;
+    settings.puredns_hybrid_wordlist = cfg.tools.puredns_hybrid_wordlist;
     settings.trivy_cache_dir = cfg
         .tools
         .trivy_cache_dir
@@ -2231,7 +2260,7 @@ pub(crate) fn guided_scan_plan_auth(
                             "param_discover requires an http(s) URL target (GET profile via guided scan; POST is intrusive tool-call only)",
                         ));
                     }
-                    serde_json::json!({"target": target, "method": "GET"})
+                    serde_json::json!({"target": target, "method": "GET", "hybrid_wordlist": !options.map(|o| o.param_no_hybrid).unwrap_or(false), "target_profile_terms": options.map(|o| o.param_profile_terms.clone()).unwrap_or_default(), "ai_suggested_words": options.map(|o| o.param_ai_words.clone()).unwrap_or_default()})
                 }
                 // Wave E active-validation pins (plan §8): all
                 // intrusive approve-each at the gate; parameterized

@@ -17,6 +17,7 @@ pub mod external;
 pub mod fs_tools;
 pub mod helpers;
 pub mod http_tools;
+pub mod hybrid_wordlist;
 pub mod methodology_tools;
 pub mod observations;
 pub mod output_export;

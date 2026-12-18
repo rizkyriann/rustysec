@@ -2775,6 +2775,16 @@ struct ParamArgs {
     method: String,
     #[serde(default)]
     revalidate: bool,
+    /// Hybrid additions over the built-in/operator base; operator
+    /// config tools.param_hybrid_wordlist=false disables regardless.
+    #[serde(default)]
+    hybrid_wordlist: Option<bool>,
+    /// Profile terms from prior recon (program/title/path/JS terms).
+    #[serde(default)]
+    target_profile_terms: Vec<String>,
+    /// AI-suggested parameter names, cap 100, shown in approval.
+    #[serde(default)]
+    ai_suggested_words: Vec<String>,
 }
 fn get_method() -> String {
     "GET".into()
@@ -2785,11 +2795,14 @@ impl Tool for ParamDiscover {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "param_discover",
-            description: "Hidden parameter discovery via typed differential probe (GET network-active; POST intrusive; volume estimate in approval).",
+            description: "Hidden parameter discovery via differential probe; hybrid target/AI parameter names (max 100, approval-shown) over built-in/operator base.",
             parameters: json!({"type":"object","properties":{
                 "target":{"type":"string"},
                 "method":{"type":"string","enum":["GET","POST"],"default":"GET"},
-                "revalidate":{"type":"boolean","default":false}},
+                "revalidate":{"type":"boolean","default":false},
+                "hybrid_wordlist":{"type":"boolean"},
+                "target_profile_terms":{"type":"array","items":{"type":"string"},"maxItems":100},
+                "ai_suggested_words":{"type":"array","items":{"type":"string"},"maxItems":100}},
                 "required":["target"],"additionalProperties":false}),
             risk_class: RiskClass::NetworkActive,
             allowed_modes: &[Mode::Lab, Mode::BugBounty],
@@ -2822,7 +2835,41 @@ impl Tool for ParamDiscover {
         let adapter = self.0.clone();
         // Operator wordlist read at prepare (bounded) so the volume
         // estimate is part of what the operator approves.
-        let (candidates, wordlist_disclosure) = load_param_candidates(&adapter.settings)?;
+        let (base_candidates, mut wordlist_disclosure) = load_param_candidates(&adapter.settings)?;
+        let hybrid_enabled =
+            adapter.settings.param_hybrid_wordlist && a.hybrid_wordlist.unwrap_or(true);
+        let additions = crate::hybrid_wordlist::build_additions(
+            crate::hybrid_wordlist::HybridKind::Param,
+            hybrid_enabled,
+            &target,
+            &a.target_profile_terms,
+            &a.ai_suggested_words,
+            &base_candidates,
+            250,
+            &credential_param,
+        )?;
+        if base_candidates.len() + additions.all().len() > PARAM_MAX_CANDIDATES {
+            return Err(ToolError::validation(format!(
+                "hybrid param candidates exceed cap {PARAM_MAX_CANDIDATES}; use a smaller base wordlist or disable hybrid (hybrid_wordlist=false)"
+            )));
+        }
+        if let Some(obj) = wordlist_disclosure.as_object_mut() {
+            obj.insert(
+                "hybrid".into(),
+                additions.disclosure(
+                    base_candidates.len(),
+                    "built-in/operator base plus bounded target-derived and AI-suggested parameter names; parameters outside the merged candidate list are not covered (no 100% discovery guarantee)",
+                ),
+            );
+            obj.insert(
+                "entries".into(),
+                json!(base_candidates.len() + additions.all().len()),
+            );
+        }
+        // Additions first so target-specific names are probed well
+        // before the request cap; base preserved in full after them.
+        let mut candidates = additions.all();
+        candidates.extend(base_candidates);
         let rate_cap = adapter.settings.rate_per_second.clamp(1, 10);
         let volume = param_volume_estimate(candidates.len(), rate_cap);
         let risk = if method == "POST" {
@@ -2861,7 +2908,14 @@ impl Tool for ParamDiscover {
             auth,
             requires_privilege: false,
             execute: Box::new(move |ctx, _resolved| {
-                run_param(&adapter, &target, &method, &candidates, ctx)
+                run_param(
+                    &adapter,
+                    &target,
+                    &method,
+                    &candidates,
+                    &wordlist_disclosure,
+                    ctx,
+                )
             }),
         })
     }
@@ -2988,6 +3042,7 @@ fn run_param(
     target: &str,
     method: &str,
     candidates: &[String],
+    wordlist_disclosure: &Value,
     ctx: &ToolContext,
 ) -> ToolOutcome {
     let scope = match scope_or_error(ctx) {
@@ -3115,6 +3170,7 @@ fn run_param(
             "discovered_params": discovered,
             "handoff_targets": handoff,
             "volume_estimate": param_volume_estimate(candidates.len(), rate),
+            "wordlist": wordlist_disclosure,
             "counts_detail": {
                 "candidates": candidates.len(),
                 "batches_tested": batches_tested,
@@ -3647,16 +3703,23 @@ mod tests {
                     200,
                     "fetch('/api/users?id=1'); const k='AKIAIOSFODNN7EXAMPLE';".to_string(),
                 )
-            } else if path.contains("?debug=rsx")
-                || path.contains("&debug=rsx")
-                || path.contains("?ref=rsx")
-                || path.contains("&ref=rsx")
+            } else if ["debug", "ref", "rizkybank_id", "ai_custom_param"]
+                .iter()
+                .any(|k| {
+                    path.split('?')
+                        .nth(1)
+                        .unwrap_or("")
+                        .split('&')
+                        .any(|pair| pair.split('=').next() == Some(k))
+                })
             {
                 // Hidden params react + reflect the marker.
                 let marker = path
                     .split("debug=")
                     .nth(1)
                     .or_else(|| path.split("ref=").nth(1))
+                    .or_else(|| path.split("rizkybank_id=").nth(1))
+                    .or_else(|| path.split("ai_custom_param=").nth(1))
                     .unwrap_or("")
                     .split('&')
                     .next()
@@ -3723,7 +3786,7 @@ mod tests {
         );
         let out = gate.process(
             "param_discover",
-            &format!(r#"{{"target":"http://127.0.0.1:{port}/search","method":"GET"}}"#),
+            &format!(r#"{{"target":"http://127.0.0.1:{port}/search","method":"GET","target_profile_terms":["RizkyBank"],"ai_suggested_words":["ai_custom_param","api_key"]}}"#),
             &mut ApproveOnce,
             0,
         );
@@ -3736,10 +3799,26 @@ mod tests {
         let discovered = out.envelope.data["discovered_params"].to_string();
         assert!(discovered.contains("\"debug\""), "{discovered}");
         assert!(discovered.contains("\"ref\""), "{discovered}");
+        // Hybrid: deterministic rizkybank_id + AI ai_custom_param
+        // found; credential-naming api_key dropped, never probed.
+        assert!(discovered.contains("rizkybank_id"), "{discovered}");
+        assert!(discovered.contains("ai_custom_param"), "{discovered}");
+        assert!(!discovered.contains("api_key"), "{discovered}");
+        assert_eq!(
+            out.envelope.data["wordlist"]["hybrid"]["ai_dropped_unsafe"],
+            1
+        );
+        assert_eq!(
+            out.envelope.data["wordlist"]["hybrid"]["ai_suggested_words"][0],
+            "ai_custom_param"
+        );
         let requests = out.envelope.data["counts_detail"]["requests_sent"]
             .as_u64()
             .unwrap();
-        assert!(requests < 40, "batched discovery stays cheap: {requests}");
+        assert!(
+            requests < 120,
+            "batched discovery stays bounded: {requests}"
+        );
 
         // crt.sh native via test-seam base URL.
         let cert_body = String::from_utf8(fixture("crtsh", "certs.json")).unwrap();

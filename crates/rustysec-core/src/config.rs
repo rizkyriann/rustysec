@@ -287,6 +287,10 @@ pub struct Tools {
     pub jsluice_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub param_wordlist: Option<String>,
+    /// Hybrid param wordlist additions over the built-in/operator
+    /// base; operator can disable globally or per call.
+    #[serde(default = "default_true")]
+    pub param_hybrid_wordlist: bool,
     // Phase 11 Wave E active validation (DH-14..DH-17): sqlmap is
     // a user-installed GPL subprocess (never bundled/linked); the
     // SSRF callback base is operator-owned infrastructure only —
@@ -332,6 +336,9 @@ pub struct Tools {
     pub puredns_resolvers: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub puredns_resolvers_trusted: Option<String>,
+    /// Hybrid subdomain additions over the operator puredns base.
+    #[serde(default = "default_true")]
+    pub puredns_hybrid_wordlist: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub s3scanner_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -404,6 +411,7 @@ impl Default for Tools {
             dnsx_path: None,
             jsluice_path: None,
             param_wordlist: None,
+            param_hybrid_wordlist: true,
             sqlmap_path: None,
             ssrf_callback_url: None,
             naabu_path: None,
@@ -420,6 +428,7 @@ impl Default for Tools {
             puredns_wordlist: None,
             puredns_resolvers: None,
             puredns_resolvers_trusted: None,
+            puredns_hybrid_wordlist: true,
             s3scanner_path: None,
             trufflehog_path: None,
             gitleaks_config: None,
