@@ -119,8 +119,9 @@ recent_turns = 8 # verbatim recent turns kept alongside compressed state
 # never auto-installed from the network (FR-SKILL-5, SEC-12).
 [paths]
 # instructions_dir = "instructions" # empty/unset = auto-discover (exe-relative,
-# config-file-relative, then ~/.config/rustysec/instructions). A relative
-# value resolves against the config file's directory, never the cwd.
+# then ~/.config/rustysec/instructions). Missing files are auto-installed
+# from copies embedded in the binary (existing files never overwritten).
+# A relative value resolves against the config file's directory, never cwd.
 skills_dir = "skills"
 # user_skills_dir = "~/.config/rustysec/skills" # default user skills location
 
@@ -301,7 +302,14 @@ narrative_tier = "standard" # cheap | standard | strong (narrative opt-in only)
 # TUI calls the same core/policy/storage/report APIs as the CLI and
 # browsing spends zero tokens. NO_COLOR or TERM=dumb force mono.
 # ---------------------------------------------------------------------------
+[ui]
+language = "auto"          # en | id | auto (auto follows LC_ALL/LANG, English fallback);
+# --lang flag and RUSTYSEC_LANG env override this. Localizes TUI labels
+# (tabs/dashboard/agent/help/approval/empty states); commands, config
+# keys, tool names, and CLI output stay English/canonical.
+
 [tui]
+# language = "auto"        # alias for [ui] language when that stays auto
 theme = "default"          # default | high-contrast | mono
 mouse = false              # off preserves terminal text selection (D9-7)
 approval_timeout_secs = 0  # 0 = wait; a timeout always denies, never approves

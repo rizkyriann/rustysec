@@ -444,9 +444,10 @@ fn tools_grouped_ready_first_with_beginner_recommendation() {
     assert!(text.contains("READY:"), "{text}");
     assert!(text.contains("OPTIONAL MISSING: 2"), "{text}");
     assert!(
-        text.contains("install httpx, katana, and nuclei first"),
+        text.contains("Start now: built-ins + ready tools"),
         "{text}"
     );
+    assert!(text.contains("install katana, nuclei first"), "{text}");
     assert!(text.contains("READY built-in"), "{text}");
     assert!(text.contains("OPTIONAL missing"), "{text}");
     // Ready rows render above optional-missing rows.

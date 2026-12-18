@@ -470,10 +470,10 @@ fn entry_matches(entry: &Entry, target: &ParsedTarget) -> bool {
             port,
             path_prefix,
         } => {
-            if let Some(sch) = scheme {
-                if target.scheme.as_deref() != Some(sch.as_str()) {
-                    return false;
-                }
+            if let Some(sch) = scheme
+                && target.scheme.as_deref() != Some(sch.as_str())
+            {
+                return false;
             }
             target.host == *host
                 && port_matches(*port, target)

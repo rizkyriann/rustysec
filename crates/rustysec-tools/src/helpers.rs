@@ -526,7 +526,8 @@ impl Tool for CryptoProbe {
             requires_privilege: false,
             execute: Box::new(move |_ctx, _| {
                 let hex = a.input.trim().to_lowercase();
-                let is_hex = hex.chars().all(|c| c.is_ascii_hexdigit()) && hex.len() % 2 == 0;
+                let is_hex =
+                    hex.chars().all(|c| c.is_ascii_hexdigit()) && hex.len().is_multiple_of(2);
                 let bytes: Vec<u8> = if is_hex {
                     (0..hex.len())
                         .step_by(2)

@@ -23,6 +23,7 @@ pub struct Config {
     pub logging: Logging,
     pub reporting: Reporting,
     pub tui: Tui,
+    pub ui: Ui,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -633,6 +634,10 @@ impl Default for Reporting {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Tui {
+    /// UI language: en | id | auto (auto = locale, English
+    /// fallback). `[ui] language` wins when both are set to a
+    /// non-auto value; see `Config::ui_language`.
+    pub language: String,
     /// default | high-contrast | mono (NO_COLOR / TERM=dumb force mono)
     pub theme: String,
     /// Mouse capture; off by default so terminal text selection works.
@@ -665,11 +670,31 @@ impl Default for Tui {
             keys.insert(k.to_string(), v.to_string());
         }
         Self {
+            language: "auto".into(),
             theme: "default".into(),
             mouse: false,
             approval_timeout_secs: 0,
             scrollback_lines: 2000,
             keys,
+        }
+    }
+}
+
+/// UI presentation settings. `language` localizes human-facing
+/// TUI labels (en | id | auto; auto follows LC_ALL/LANG with an
+/// English fallback). It never changes commands, config keys,
+/// tool names, or any policy/scope/approval behavior. The
+/// `--lang` flag and `RUSTYSEC_LANG` env var override this;
+/// `tui.language` is accepted as an alias when this stays auto.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Ui {
+    pub language: String,
+}
+impl Default for Ui {
+    fn default() -> Self {
+        Self {
+            language: "auto".into(),
         }
     }
 }
@@ -731,6 +756,20 @@ pub fn validate_provider_base_url(url: &str) -> Result<Option<String>, String> {
 }
 
 impl Config {
+    /// Resolved UI language: `[ui] language` wins over the
+    /// `tui.language` alias when set to a non-auto value; `auto`
+    /// (the default for both) follows `locale` (LC_ALL/LANG)
+    /// with an English fallback. Flag/env overrides are merged
+    /// into `ui.language` by the CLI config loader before this.
+    pub fn ui_language(&self, locale: Option<&str>) -> crate::UiLanguage {
+        let setting = if self.ui.language.trim().eq_ignore_ascii_case("auto") {
+            self.tui.language.as_str()
+        } else {
+            self.ui.language.as_str()
+        };
+        crate::UiLanguage::resolve(setting, locale)
+    }
+
     /// Returns (errors, warnings). Errors are fatal (exit 2), warnings are not.
     pub fn validate(&self) -> (Vec<String>, Vec<String>) {
         let mut errors = Vec::new();
@@ -1139,6 +1178,12 @@ impl Config {
 
         // Phase 9 TUI (D9-7..D9-9): theme enum, sane caps, and key
         // overrides that can never touch approval keys.
+        if !crate::language::is_valid_setting(&self.ui.language) {
+            errors.push("ui.language must be en|id|auto".into());
+        }
+        if !crate::language::is_valid_setting(&self.tui.language) {
+            errors.push("tui.language must be en|id|auto".into());
+        }
         if !matches!(
             self.tui.theme.as_str(),
             "default" | "high-contrast" | "mono"
@@ -1285,6 +1330,29 @@ pub fn validate_ssrf_callback_url(raw: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ui_language_resolution_and_validation() {
+        // Default auto follows locale, English fallback.
+        let c = Config::default();
+        assert_eq!(c.ui_language(Some("id_ID.UTF-8")), crate::UiLanguage::Id);
+        assert_eq!(c.ui_language(Some("en_US.UTF-8")), crate::UiLanguage::En);
+        assert_eq!(c.ui_language(None), crate::UiLanguage::En);
+        // tui.language alias works while ui.language stays auto.
+        let mut c = Config::default();
+        c.tui.language = "id".into();
+        assert_eq!(c.ui_language(Some("en_US.UTF-8")), crate::UiLanguage::Id);
+        // ui.language wins over the alias.
+        c.ui.language = "en".into();
+        assert_eq!(c.ui_language(Some("id_ID.UTF-8")), crate::UiLanguage::En);
+        // Invalid values are config errors, not silent fallback.
+        let mut c = Config::default();
+        c.ui.language = "fr".into();
+        c.tui.language = "xx".into();
+        let (e, _) = c.validate();
+        assert!(e.iter().any(|m| m.contains("ui.language")), "{e:?}");
+        assert!(e.iter().any(|m| m.contains("tui.language")), "{e:?}");
+    }
 
     #[test]
     fn defaults_validate_clean() {
@@ -1453,8 +1521,10 @@ mod tests {
     #[test]
     fn pricing_any_configured_counts_a_single_tier() {
         assert!(!Pricing::default().any_configured());
-        let mut p = Pricing::default();
-        p.strong_output = 0.5;
+        let p = Pricing {
+            strong_output: 0.5,
+            ..Default::default()
+        };
         assert!(p.any_configured());
     }
 

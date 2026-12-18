@@ -793,13 +793,13 @@ impl Tool for ReflectionTriage {
             ));
         }
         let mut params = a.params.clone();
-        if params.is_empty() {
-            if let Some((_, query)) = target.split_once('?') {
-                for pair in query.split('&') {
-                    let name = pair.split('=').next().unwrap_or("");
-                    if !name.is_empty() && !params.iter().any(|p| p == name) {
-                        params.push(name.to_string());
-                    }
+        if params.is_empty()
+            && let Some((_, query)) = target.split_once('?')
+        {
+            for pair in query.split('&') {
+                let name = pair.split('=').next().unwrap_or("");
+                if !name.is_empty() && !params.iter().any(|p| p == name) {
+                    params.push(name.to_string());
                 }
             }
         }

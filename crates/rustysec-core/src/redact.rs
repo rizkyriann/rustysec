@@ -50,21 +50,21 @@ fn redact_pem(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     loop {
-        if let Some(start) = rest.find("-----BEGIN") {
-            if rest[start..].contains("PRIVATE KEY-----") {
-                out.push_str(&rest[..start]);
-                let after = &rest[start..];
-                if let Some(end) = after.find("-----END") {
-                    if let Some(close) = after[end..].find("-----") {
-                        let total = end + close + 5;
-                        out.push_str(MASK);
-                        rest = &after[total..];
-                        continue;
-                    }
-                }
+        if let Some(start) = rest.find("-----BEGIN")
+            && rest[start..].contains("PRIVATE KEY-----")
+        {
+            out.push_str(&rest[..start]);
+            let after = &rest[start..];
+            if let Some(end) = after.find("-----END")
+                && let Some(close) = after[end..].find("-----")
+            {
+                let total = end + close + 5;
                 out.push_str(MASK);
-                break;
+                rest = &after[total..];
+                continue;
             }
+            out.push_str(MASK);
+            break;
         }
         out.push_str(rest);
         break;

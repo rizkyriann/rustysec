@@ -292,10 +292,10 @@ fn run_nmap(
     let mut hosts: Vec<String> = Vec::new();
     let mut intent_ports: Vec<u64> = Vec::new();
     for target in &generated {
-        if let Some(host) = crate::scope::target_host(target) {
-            if !hosts.contains(&host) {
-                hosts.push(host);
-            }
+        if let Some(host) = crate::scope::target_host(target)
+            && !hosts.contains(&host)
+        {
+            hosts.push(host);
         }
         if let Some(port) = target_port(target)
             && !intent_ports.contains(&port)
@@ -632,24 +632,20 @@ pub fn parse_nmap(bytes: &[u8], scope: &crate::scope::NetworkScope) -> Result<To
                     "port" => {
                         if let (Some(host), Some((portid, protocol, state))) =
                             (&mut current, current_port.take())
+                            && host.ports.len() < 4096
                         {
-                            if host.ports.len() < 4096 {
-                                let mut port = json!({
-                                    "port": portid,
-                                    "protocol": protocol,
-                                    "state": state,
-                                    "service": current_service.clone(),
-                                });
-                                if !current_scripts.is_empty()
-                                    && let Some(obj) = port.as_object_mut()
-                                {
-                                    obj.insert(
-                                        "scripts".into(),
-                                        Value::Array(current_scripts.clone()),
-                                    );
-                                }
-                                host.ports.push(port);
+                            let mut port = json!({
+                                "port": portid,
+                                "protocol": protocol,
+                                "state": state,
+                                "service": current_service.clone(),
+                            });
+                            if !current_scripts.is_empty()
+                                && let Some(obj) = port.as_object_mut()
+                            {
+                                obj.insert("scripts".into(), Value::Array(current_scripts.clone()));
                             }
+                            host.ports.push(port);
                         }
                         current_scripts = Vec::new();
                     }

@@ -5,15 +5,18 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords.workspace = true
 description = "Context assembly, budgeted segment selection, deterministic compression and structured working memory for RustySec"
 
 [dependencies]
-rustysec-core = { path = "../rustysec-core" }
-rustysec-token = { path = "../rustysec-token" }
-rustysec-skills = { path = "../rustysec-skills" }
+rustysec-core = { path = "../rustysec-core", version = "0.1.0" }
+rustysec-token = { path = "../rustysec-token", version = "0.1.0" }
+rustysec-skills = { path = "../rustysec-skills", version = "0.1.0" }
 # Message/CompactToolResult types only; no provider or tool execution.
-rustysec-providers = { path = "../rustysec-providers" }
-rustysec-tools = { path = "../rustysec-tools" }
+rustysec-providers = { path = "../rustysec-providers", version = "0.1.0" }
+rustysec-tools = { path = "../rustysec-tools", version = "0.1.0" }
 serde.workspace = true
 serde_json.workspace = true
 

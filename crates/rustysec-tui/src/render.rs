@@ -4,9 +4,9 @@
 //! labels, never color alone (D9-8).
 
 use crate::app::{
-    App, ApprovalChoice, FINDING_STATUSES, FormKind, PROVIDER_PRESETS, Screen, tab_label,
+    App, ApprovalChoice, FINDING_STATUSES, FormKind, PROVIDER_PRESETS, SCOPE_ENGAGEMENT_TYPES,
+    Screen, tab_label_for_lang,
 };
-use crate::data::cost_label;
 use crate::sanitize::{sanitize_line, sanitize_text};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -21,11 +21,15 @@ pub fn draw(frame: &mut Frame, app: &App) {
         let mut lines = vec![
             Line::from("RustySec TUI"),
             Line::from(""),
-            Line::from("Terminal too small (need at least 60x15; 80x24 recommended)."),
-            Line::from(
+            Line::from(app.t(
+                "Terminal too small (need at least 60x15; 80x24 recommended).",
+                "Terminal terlalu kecil (minimal 60x15; disarankan 80x24).",
+            )),
+            Line::from(app.t(
                 "Resize, or use the CLI: usage / session list / findings list / tools doctor / report.",
-            ),
-            Line::from("q quits."),
+                "Perbesar, atau pakai CLI: usage / session list / findings list / tools doctor / report.",
+            )),
+            Line::from(app.t("q quits.", "q keluar.")),
         ];
         if let Some(activity) = app.activity_line() {
             lines.push(Line::from(""));
@@ -62,6 +66,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
     if app.scope_form.is_some() {
         draw_scope_form(frame, app, area);
     }
+    if app.engage_form.is_some() {
+        draw_engage_form(frame, app, area);
+    }
     if app.confirm.is_some() {
         draw_confirm(frame, app, area);
     }
@@ -70,20 +77,57 @@ pub fn draw(frame: &mut Frame, app: &App) {
     }
 }
 
+/// Join `segments` (already in priority order) within `width`
+/// columns: segments that do not fit are dropped whole — never
+/// clipped mid-word by the paragraph — and the drop is disclosed
+/// with a trailing `…` when there is room for it. The first
+/// segment is always kept, ellipsized if it alone is too long.
+fn join_segments(segments: &[String], width: usize) -> String {
+    let mut out = String::new();
+    let mut dropped = false;
+    for segment in segments {
+        if segment.is_empty() {
+            continue;
+        }
+        let candidate = if out.is_empty() {
+            segment.clone()
+        } else {
+            format!("{out} · {segment}")
+        };
+        if candidate.chars().count() <= width {
+            out = candidate;
+        } else if out.is_empty() {
+            out = fit(segment, width);
+            dropped = true;
+        } else {
+            dropped = true;
+        }
+    }
+    if dropped && out.chars().count() + 2 <= width && !out.ends_with('…') {
+        out.push_str(" …");
+    }
+    fit(&out, width)
+}
+
 fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     let h = &app.header;
-    let activity = app
-        .activity_line()
-        .map(|line| format!(" · {line}"))
-        .unwrap_or_default();
-    let text = format!(
-        " RustySec{activity} · {} · {} · scope: {} · session: {} · {}",
-        sanitize_line(&h.mode),
-        sanitize_line(&h.autonomy),
-        sanitize_line(&h.scope_label),
-        sanitize_line(&h.session_label),
-        sanitize_line(&h.model_label),
-    );
+    // Priority: identity/activity, scope, model, mode; autonomy
+    // and session label are the first to drop on narrow terminals
+    // instead of the model/scope being clipped off the right edge.
+    let mut segments = vec![" RustySec".to_string()];
+    if let Some(activity) = app.activity_line() {
+        segments.push(activity);
+    }
+    segments.push(format!("scope: {}", sanitize_line(&h.scope_label)));
+    segments.push(sanitize_line(&h.model_label));
+    segments.push(sanitize_line(&h.mode));
+    segments.push(sanitize_line(&h.autonomy));
+    segments.push(format!(
+        "{}: {}",
+        app.t("session", "sesi"),
+        sanitize_line(&h.session_label)
+    ));
+    let text = join_segments(&segments, area.width as usize);
     frame.render_widget(Paragraph::new(text).style(app.theme.header), area);
 }
 
@@ -96,113 +140,327 @@ fn draw_tabs(frame: &mut Frame, app: &App, area: Rect) {
             } else {
                 app.theme.tab_inactive
             };
-            Span::styled(tab_label(*s), style)
+            Span::styled(tab_label_for_lang(*s, area.width, app.lang), style)
         })
         .collect();
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn footer_text(app: &App) -> String {
+fn footer_text(app: &App, width: usize) -> String {
+    let t = |en: &'static str, id: &'static str| app.t(en, id).to_string();
+    // Every branch is width-fitted: long guidance is ellipsized
+    // visibly, and the normal footer drops whole low-priority
+    // segments (budget/filter) before screen actions, instead of
+    // the paragraph silently clipping the right-hand keys.
     if let Some(activity) = app.activity_line() {
-        return if app.agent_running {
-            format!(
-                " {activity} · Esc/Ctrl-C cancel · task {}/{} session {}/{} tokens",
-                app.agent_task_used,
-                app.header.budget_task,
-                app.agent_session_used,
-                app.header.budget_session
-            )
+        let segments = if app.agent_running {
+            vec![
+                format!(" {activity}"),
+                t("Esc/Ctrl-C cancel", "Esc/Ctrl-C batal"),
+                format!(
+                    "task {}/{} {} {}/{} token",
+                    app.agent_task_used,
+                    app.header.budget_task,
+                    app.t("session", "sesi"),
+                    app.agent_session_used,
+                    app.header.budget_session
+                ),
+            ]
         } else {
-            format!(" {activity} · please wait")
+            vec![format!(" {activity}"), t("please wait", "mohon tunggu")]
         };
+        return join_segments(&segments, width);
     }
     if let Some(msg) = &app.status_msg {
-        return format!(" {msg}");
+        return fit(&format!(" {msg}"), width);
+    }
+    if let Some(form) = &app.engage_form {
+        let segments: Vec<String> = match form.step {
+            1 => vec![
+                t(" Engage 1/3 name", " Hunt 1/3 nama"),
+                t("Enter/Ctrl-N next", "Enter/Ctrl-N lanjut"),
+                t("Esc cancel (nothing created)", "Esc batal (belum dibuat)"),
+            ],
+            2 => vec![
+                t(" Engage 2/3 type + budget", " Hunt 2/3 tipe + budget"),
+                t("←→ type", "←→ tipe"),
+                "Tab budget".into(),
+                t("Enter/Ctrl-N review", "Enter/Ctrl-N tinjau"),
+                t("Esc back", "Esc kembali"),
+            ],
+            _ => vec![
+                t(" Engage 3/3 review", " Hunt 3/3 tinjau"),
+                t(
+                    "Enter create from active scope",
+                    "Enter buat dari scope aktif",
+                ),
+                t("Esc back", "Esc kembali"),
+            ],
+        };
+        return join_segments(&segments, width);
     }
     if let Some(form) = &app.scope_form {
-        return match form.step {
-            1 => " Scope Setup step 1/5: Tab/Enter field · ←→ engagement type · Ctrl-N next · Esc cancel (nothing written)"
-                .to_string(),
-            2 => " Scope Setup step 2/5: Enter new entry · Tab allowlist/exclusions/next · live validation · Ctrl-N next · Esc back"
-                .to_string(),
-            3 => " Scope Setup step 3/5: rate, then Tab to risk classes (↑↓ + Space; none = all) · Ctrl-N next · Esc back"
-                .to_string(),
-            4 => " Scope Setup step 4/5: headers optional (only if program requires) · Tab to User-Agent (optional) · Ctrl-N preview · Esc back"
-                .to_string(),
-            _ => " Scope Setup step 5/5: j/k scroll preview+diff · Enter save (backup + atomic 0600) · Esc back"
-                .to_string(),
+        let segments: Vec<String> = match form.step {
+            1 => vec![
+                " Scope Setup 1/5".into(),
+                t("Tab/Enter field", "Tab/Enter kolom"),
+                t("←→ engagement type", "←→ tipe engagement"),
+                t("Ctrl-N next", "Ctrl-N lanjut"),
+                t("Esc cancel (nothing written)", "Esc batal (belum ditulis)"),
+            ],
+            2 => vec![
+                " Scope Setup 2/5".into(),
+                t("Enter new entry", "Enter entri baru"),
+                t("Tab allowlist/exclusions", "Tab allowlist/exclusions"),
+                t("live validation", "validasi langsung"),
+                t("Ctrl-N next", "Ctrl-N lanjut"),
+                t("Esc back", "Esc kembali"),
+            ],
+            3 => vec![
+                " Scope Setup 3/5".into(),
+                t(
+                    "rate, Tab risk classes (↑↓ + Space; none = all)",
+                    "rate, Tab kelas risiko (↑↓ + Space; kosong = semua)",
+                ),
+                t("Ctrl-N next", "Ctrl-N lanjut"),
+                t("Esc back", "Esc kembali"),
+            ],
+            4 => vec![
+                " Scope Setup 4/5".into(),
+                t(
+                    "headers optional (only if program requires)",
+                    "header opsional (hanya jika program mewajibkan)",
+                ),
+                t("Tab User-Agent (optional)", "Tab User-Agent (opsional)"),
+                t("Ctrl-N preview", "Ctrl-N pratinjau"),
+                t("Esc back", "Esc kembali"),
+            ],
+            _ => vec![
+                " Scope Setup 5/5".into(),
+                t("j/k scroll preview+diff", "j/k gulir pratinjau+diff"),
+                t(
+                    "Enter save (backup + atomic 0600)",
+                    "Enter simpan (backup + atomik 0600)",
+                ),
+                t("Esc back", "Esc kembali"),
+            ],
         };
+        return join_segments(&segments, width);
     }
     if let Some(form) = &app.provider_form {
-        return if form.step == 2 {
-            " Provider Setup step 2/2: type to filter · ↑↓ choose · Tab manual/list · Enter/Ctrl-S save model for all tiers · Esc back"
-                .to_string()
+        let segments: Vec<String> = if form.step == 2 {
+            vec![
+                " Provider Setup 2/2".into(),
+                t("type to filter", "ketik untuk filter"),
+                t("↑↓ choose", "↑↓ pilih"),
+                t("Tab manual/list", "Tab manual/daftar"),
+                t(
+                    "Enter/Ctrl-S save model for all tiers",
+                    "Enter/Ctrl-S simpan model untuk semua tier",
+                ),
+                t("Esc back", "Esc kembali"),
+            ]
         } else {
-            " Provider Setup step 1/2: Alt+1-4 / Shift-Tab preset · Tab/↑↓ field · Enter/Ctrl-T fetch models · F2 show/hide key · Esc cancel"
-                .to_string()
+            vec![
+                " Provider Setup 1/2".into(),
+                t("Alt+1-4 / Shift-Tab preset", "Alt+1-4 / Shift-Tab preset"),
+                t("Tab/↑↓ field", "Tab/↑↓ kolom"),
+                t("Enter/Ctrl-T fetch models", "Enter/Ctrl-T ambil model"),
+                t("F2 show/hide key", "F2 tampil/sembunyi key"),
+                t("Esc cancel", "Esc batal"),
+            ]
         };
+        return join_segments(&segments, width);
     }
     if app.form.is_some() {
-        return " form: Enter apply · Esc cancel · Tab cycle/toggles".to_string();
+        return join_segments(
+            &[
+                t(" form: Enter apply", " form: Enter terapkan"),
+                t("Esc cancel", "Esc batal"),
+                t("Tab cycle/toggles", "Tab pindah/toggle"),
+            ],
+            width,
+        );
     }
     if app.input_active() {
-        return match app.screen {
-            Screen::Agent => {
-                " TYPING: Enter send · Esc navigation · Ctrl-A/E start/end · Ctrl-U/K delete before/after · Ctrl-O details · Ctrl-C quit"
-                    .to_string()
-            }
-            Screen::Scope => " Enter test target · Esc back · Ctrl-C quit".to_string(),
-            _ => format!(
-                " filter: {}_ · Enter keep · Esc clear · Ctrl-C quit",
-                sanitize_line(&app.filter)
-            ),
+        let segments: Vec<String> = match app.screen {
+            Screen::Agent => vec![
+                t(" TYPING: Enter send", " MENGETIK: Enter kirim"),
+                t("Esc navigation", "Esc navigasi"),
+                t("Ctrl-O details", "Ctrl-O detail"),
+                t("Ctrl-A/E start/end", "Ctrl-A/E awal/akhir"),
+                t(
+                    "Ctrl-U/K delete before/after",
+                    "Ctrl-U/K hapus sebelum/sesudah",
+                ),
+                t("Ctrl-C quit", "Ctrl-C keluar"),
+            ],
+            Screen::Scope => vec![
+                t(" Enter test target", " Enter uji target"),
+                t("Esc back", "Esc kembali"),
+                t("Ctrl-C quit", "Ctrl-C keluar"),
+            ],
+            _ => vec![
+                format!(" filter: {}_", sanitize_line(&app.filter)),
+                t("Enter keep", "Enter simpan"),
+                t("Esc clear", "Esc bersihkan"),
+                t("Ctrl-C quit", "Ctrl-C keluar"),
+            ],
         };
+        return join_segments(&segments, width);
     }
     let remaining = app
         .header
         .budget_task
         .saturating_sub(app.dashboard.latest_task_used);
-    let filter_note = if app.filter.is_empty() {
-        String::new()
-    } else {
-        format!(" · filter: {}", sanitize_line(&app.filter))
-    };
-    let actions = match app.screen {
+    // Screen actions outrank generic navigation and budget: on a
+    // narrow terminal the keys that do something here stay visible.
+    let actions: Vec<String> = match app.screen {
         Screen::Dashboard => {
             if app.scope.is_none() && app.inactive_scope_path.is_some() && app.provider_ready() {
-                " · Enter/e use found scope · p provider · s scope setup"
+                vec![
+                    t("Enter/e use found scope", "Enter/e pakai scope ditemukan"),
+                    t("p provider", "p provider"),
+                    t("s scope setup", "s scope setup"),
+                ]
             } else if app.scope.is_none() && app.inactive_scope_path.is_some() {
-                " · Enter provider first · e use found scope · s scope setup"
+                vec![
+                    t("Enter provider first", "Enter provider dulu"),
+                    t("e use found scope", "e pakai scope ditemukan"),
+                    t("s scope setup", "s scope setup"),
+                ]
             } else {
-                " · Enter next step · p provider · s scope"
+                vec![
+                    t("Enter next step", "Enter berikutnya"),
+                    t("p provider", "p provider"),
+                    t("s scope", "s scope"),
+                ]
             }
         }
         Screen::Scope => {
             if app.scope.is_none() && app.inactive_scope_path.is_some() {
-                " · e use found scope · s scope setup · Enter/i test target"
+                vec![
+                    t("e use found scope", "e pakai scope ditemukan"),
+                    t("s scope setup", "s scope setup"),
+                    t("Enter/i test target", "Enter/i uji target"),
+                ]
             } else {
-                " · s scope setup · Enter/i test target"
+                vec![
+                    t("s scope setup", "s scope setup"),
+                    t("Enter/i test target", "Enter/i uji target"),
+                ]
             }
         }
-        Screen::Sessions => " · R resume e rename A archive D delete x export",
-        Screen::Findings => " · t status v validate x export",
-        Screen::Auth => " · D forget (add via CLI auth add)",
-        Screen::Report => " · t type f format x export",
+        Screen::Sessions => vec![
+            t("R resume", "R lanjutkan"),
+            t("e rename", "e nama"),
+            t("A archive", "A arsip"),
+            t("D delete", "D hapus"),
+            t("x export", "x ekspor"),
+        ],
+        Screen::Findings => vec![
+            t("[ ] candidate", "[ ] kandidat"),
+            t("T test", "T uji"),
+            t("t status", "t status"),
+            t("v validate", "v validasi"),
+            t("x export", "x ekspor"),
+        ],
+        Screen::Auth => vec![
+            t("D forget", "D lupakan"),
+            t("CLI auth add", "CLI auth add"),
+        ],
+        Screen::Report => vec![
+            t("j/k preview", "j/k pratinjau"),
+            t("t type", "t tipe"),
+            t("f format", "f format"),
+            t("x export", "x ekspor"),
+        ],
         Screen::Engagement => {
-            " · Enter proof/chains A approve intent S skip c/x/l interest pause [ ] engagement"
+            if app.engagement.synthesis.is_none() {
+                if app.scope.is_some() {
+                    vec![
+                        t("n/Enter create engagement", "n/Enter buat engagement"),
+                        t("s scope", "s scope"),
+                    ]
+                } else if app.inactive_scope_path.is_some() {
+                    vec![
+                        t("e activate found scope", "e aktifkan scope ditemukan"),
+                        t("s scope setup", "s scope setup"),
+                        t("n create after scope", "n buat setelah scope"),
+                    ]
+                } else {
+                    vec![
+                        t("s scope setup first", "s scope setup dulu"),
+                        t("n create after scope", "n buat setelah scope"),
+                    ]
+                }
+            } else {
+                vec![
+                    t("n new", "n baru"),
+                    t("Enter proof/chains", "Enter proof/chains"),
+                    t("A approve intent", "A setujui intent"),
+                    t("S skip", "S lewati"),
+                    t("c/x/l interest pause", "c/x/l jeda minat"),
+                    t("[ ] engagement", "[ ] engagement"),
+                ]
+            }
         }
-        Screen::Agent => {
-            " · NAVIGATION: i/Enter type · w web scan · a local audit · s scope · Ctrl-O details"
-        }
-        _ => "",
+        Screen::Agent => vec![
+            t("i/Enter type", "i/Enter ketik"),
+            t("w web scan", "w web scan"),
+            t("a local audit", "a audit lokal"),
+            t("s scope", "s scope"),
+            t("Ctrl-O details", "Ctrl-O detail"),
+        ],
+        Screen::Tools => vec![
+            t("Enter detail", "Enter detail"),
+            t("r re-probe", "r probe ulang"),
+        ],
     };
-    format!(
-        " 1-9/Tab screens · j/k move · / filter · r refresh · ? help · q quit{actions} · task budget remaining {remaining}{filter_note}"
-    )
+    let mut segments: Vec<String> = vec![
+        t(" 1-9 screens", " 1-9 layar"),
+        t("? help", "? bantuan"),
+        t("q quit", "q keluar"),
+    ];
+    segments.extend(actions.iter().map(|a| a.to_string()));
+    let budget = format!("{} {remaining}", app.t("task budget left", "sisa budget"));
+    // Generic navigation keys are the lowest priority: show each
+    // only when it fits alongside the screen actions and the
+    // budget, so a 140-column footer never ellipsizes. They stay
+    // listed in help (?). / filter only applies to list screens.
+    let mut generic = vec![t("j/k move", "j/k gerak")];
+    if matches!(
+        app.screen,
+        Screen::Sessions | Screen::Findings | Screen::Tools
+    ) {
+        generic.push(t("/ filter", "/ filter"));
+    }
+    generic.push(t("r refresh", "r segarkan"));
+    let core_len: usize = segments
+        .iter()
+        .map(|x| x.chars().count() + 3)
+        .sum::<usize>()
+        + budget.chars().count();
+    let mut room = width.saturating_sub(core_len);
+    for segment in generic {
+        let cost = segment.chars().count() + 3;
+        if cost <= room {
+            room -= cost;
+            segments.push(segment);
+        }
+    }
+    segments.push(budget);
+    if !app.filter.is_empty() {
+        segments.push(format!("filter: {}", sanitize_line(&app.filter)));
+    }
+    join_segments(&segments, width)
 }
 
 fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
-    frame.render_widget(Paragraph::new(footer_text(app)).style(app.theme.dim), area);
+    frame.render_widget(
+        Paragraph::new(footer_text(app, area.width as usize)).style(app.theme.dim),
+        area,
+    );
 }
 
 fn block<'a>(app: &App, title: &'a str) -> Block<'a> {
@@ -210,6 +468,21 @@ fn block<'a>(app: &App, title: &'a str) -> Block<'a> {
         .borders(Borders::ALL)
         .border_style(app.theme.border)
         .title(Span::styled(format!(" {title} "), app.theme.title))
+}
+
+fn cost_label_lang(app: &App, pricing_configured: bool, cost_usd: f64, decimals: usize) -> String {
+    if pricing_configured {
+        format!(
+            "{} ${cost_usd:.decimals$}",
+            app.t("est. cost", "perkiraan biaya")
+        )
+    } else {
+        app.t(
+            "cost n/a (pricing not configured)",
+            "biaya n/a (harga belum diatur)",
+        )
+        .to_string()
+    }
 }
 
 fn gauge(used: u64, limit: u64, width: usize) -> String {
@@ -323,21 +596,92 @@ fn draw_screen(frame: &mut Frame, app: &App, area: Rect) {
 fn draw_engagement(frame: &mut Frame, app: &App, area: Rect) {
     let data = &app.engagement;
     let Some(syn) = &data.synthesis else {
+        // Creation lives here, from the active scope — no CLI
+        // dead-end. Without an active scope the next step is
+        // Scope Setup / explicit activation, in that order.
+        let inner_w = area.width.saturating_sub(2) as usize;
+        let mut lines: Vec<Line> = Vec::new();
+        lines.extend(wrap_lines(
+            app.t("No engagements yet. An engagement is the optional structured-hunt container (coverage, intents, chains, proof) bound to your active scope.", "Belum ada engagement. Engagement adalah wadah hunt terstruktur opsional (coverage, intent, chain, proof) yang terikat ke scope aktifmu."),
+            inner_w,
+        ));
+        lines.push(Line::from(""));
+        match &app.scope {
+            Some(scope) => {
+                lines.extend(wrap_lines(
+                    &format!(
+                        "{}: {} · hash {} · allow {} · excl {} · {} {} · platform {}.",
+                        app.t("Active scope ready", "Scope aktif siap"),
+                        sanitize_line(scope.name.as_deref().unwrap_or("(unnamed)")),
+                        &scope.hash[..12.min(scope.hash.len())],
+                        scope.allowlist.len(),
+                        scope.exclusions.len(),
+                        app.t("type", "tipe"),
+                        sanitize_line(
+                            scope
+                                .engagement_type
+                                .as_deref()
+                                .unwrap_or(app.t("unset", "belum diatur"))
+                        ),
+                        sanitize_line(
+                            scope
+                                .platform
+                                .as_deref()
+                                .unwrap_or(app.t("none", "tidak ada"))
+                        )
+                    ),
+                    inner_w,
+                ));
+                lines.extend(wrap_styled_lines(
+                    app.t("Press n (or Enter) to create an engagement from this scope — 3 steps: name → type/budget → review.", "Tekan n (atau Enter) untuk membuat engagement dari scope ini — 3 langkah: nama → tipe/budget → tinjau."),
+                    inner_w,
+                    app.theme.title,
+                ));
+                lines.extend(wrap_lines(
+                    app.t("Creating it spends zero tokens and runs no tools. After create: Agent (2) for a first target; this screen fills with coverage/intents as work is recorded.", "Membuatnya nol token dan tidak menjalankan tool. Setelah dibuat: Agent (2) untuk target pertama; layar ini terisi coverage/intent saat pekerjaan tercatat."),
+                    inner_w,
+                ));
+            }
+            None if app.inactive_scope_path.is_some() => {
+                lines.extend(wrap_lines(
+                    &format!(
+                        "Found scope {} is inactive and not enforced yet, so no engagement can bind to it.",
+                        sanitize_line(app.inactive_scope_path.as_deref().unwrap_or(""))
+                    ),
+                    inner_w,
+                ));
+                lines.extend(wrap_styled_lines(
+                    app.t("Press e to activate it (check it is your authorized scope), or s for Scope Setup — then n here creates the engagement.", "Tekan e untuk mengaktifkannya (pastikan ini scope yang kamu berwenang), atau s untuk Scope Setup — lalu n di sini membuat engagement."),
+                    inner_w,
+                    app.theme.title,
+                ));
+            }
+            None => {
+                lines.extend(wrap_lines(
+                    app.t("No active scope yet, so there is nothing safe to bind an engagement to. Network work stays blocked until a scope exists.", "Belum ada scope aktif, jadi belum ada yang aman untuk mengikat engagement. Pekerjaan jaringan tetap diblokir sampai scope ada."),
+                    inner_w,
+                ));
+                lines.extend(wrap_styled_lines(
+                    app.t("Press s for Scope Setup first — then n here creates the engagement from that scope.", "Tekan s untuk Scope Setup dulu — lalu n di sini membuat engagement dari scope itu."),
+                    inner_w,
+                    app.theme.title,
+                ));
+            }
+        }
+        lines.push(Line::from(""));
+        lines.extend(wrap_lines(
+            app.t("Not ready for structured hunting? That is fine: Agent (2) with w web scan / a local audit works without an engagement. Browsing spends zero tokens. Scope is enforcement, not legal permission.", "Belum siap hunt terstruktur? Tidak apa: Agent (2) dengan w web scan / a audit lokal jalan tanpa engagement. Browsing nol token. Scope adalah penegakan teknis, bukan izin hukum."),
+            inner_w,
+        ));
         draw_lines(
             frame,
             app,
             area,
-            "Engagement (Wave F)",
-            vec![
-                Line::from("no engagements yet"),
-                Line::from(
-                    "create one: rustysec engagement new --name <name> --scope-file scope.toml --type bug-bounty",
-                ),
-                Line::from(
-                    "then: rustysec hunt --scope scope.toml --engagement <name> --define <target> --impact ato --select idor --route wide",
-                ),
-                Line::from("browsing spends zero tokens"),
-            ],
+            app.t(
+                "Engage — create from active scope (n)",
+                "Hunt — buat dari scope aktif (n)",
+            ),
+            lines,
             0,
         );
         return;
@@ -436,7 +780,10 @@ fn draw_engagement(frame: &mut Frame, app: &App, area: Rect) {
             frame,
             app,
             area,
-            "Engagement proof/chains — Esc back",
+            app.t(
+                "Engagement proof/chains — Esc back",
+                "Proof/chain engagement — Esc kembali",
+            ),
             lines,
             app.scroll[Screen::Engagement.index()],
         );
@@ -589,7 +936,10 @@ fn draw_engagement(frame: &mut Frame, app: &App, area: Rect) {
         frame,
         app,
         chunks[0],
-        "Engagement synthesis (deterministic, zero tokens)",
+        app.t(
+            "Engagement synthesis (deterministic, zero tokens)",
+            "Sintesis engagement (deterministik, nol token)",
+        ),
         summary,
         0,
     );
@@ -613,10 +963,11 @@ fn draw_engagement(frame: &mut Frame, app: &App, area: Rect) {
             frame,
             app,
             chunks[1],
-            "Prioritized intents",
-            vec![Line::from(
+            app.t("Prioritized intents", "Intent prioritas"),
+            vec![Line::from(app.t(
                 "no open intents (hunt proposes from coverage gaps)",
-            )],
+                "tidak ada intent terbuka (hunt mengusulkan dari celah coverage)",
+            ))],
             0,
         );
     } else {
@@ -707,6 +1058,15 @@ fn wrap_lines(text: &str, inner_w: usize) -> Vec<Line<'static>> {
         .collect()
 }
 
+/// Word-wrapped lines carrying one style (CTA / hint lines must
+/// wrap whole, never clip at the panel border).
+fn wrap_styled_lines(text: &str, inner_w: usize, style: Style) -> Vec<Line<'static>> {
+    wrap_conversation_line(text, inner_w.max(1))
+        .into_iter()
+        .map(|line| Line::from(Span::styled(line, style)))
+        .collect()
+}
+
 /// `label [gauge] used/limit` with the gauge sized to the panel so
 /// the numbers are never the part that gets clipped.
 fn gauge_line(label: &str, used: u64, limit: u64, inner_w: usize) -> String {
@@ -719,6 +1079,14 @@ fn gauge_line(label: &str, used: u64, limit: u64, inner_w: usize) -> String {
     let fixed = label.chars().count() + 4 + numbers.chars().count();
     let gauge_w = inner_w.saturating_sub(fixed).clamp(4, 24);
     fit(&format!("{label} {}", gauge(used, limit, gauge_w)), inner_w)
+}
+
+/// Native/built-in tools carry `availability == "built-in"` while
+/// their `binary` field is descriptive ("typed probe (native)",
+/// "crt.sh (native)"); fs/git tools use binary "built-in" too.
+/// Classify on either, never on binary alone.
+fn tool_is_built_in(t: &crate::data::ToolRow) -> bool {
+    t.availability == "built-in" || t.binary == "built-in"
 }
 
 fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<Line<'static>>) {
@@ -736,13 +1104,22 @@ fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<L
             match app.onboarding_step() {
                 OnboardingStep::Provider => {
                     guidance.extend(wrap_lines(
-                        "next: press p (or Enter) in the Provider panel above — endpoint + API token, then pick a model.",
+                        if inner_w < 55 {
+                            app.t("next: press p — endpoint + API token, then pick a model.", "berikutnya: tekan p — endpoint + token API, lalu pilih model.")
+                        } else {
+                            app.t("next: press p (or Enter) in the Provider panel above — endpoint + API token, then pick a model.", "berikutnya: tekan p (atau Enter) di panel Provider di atas — endpoint + token API, lalu pilih model.")
+                        },
                         inner_w,
                     ));
-                    guidance.extend(wrap_lines(
-                        "browsing is offline and spends zero tokens",
-                        inner_w,
-                    ));
+                    if !d.db_present || inner_h > 7 {
+                        guidance.extend(wrap_lines(
+                            app.t(
+                                "browsing is offline and spends zero tokens",
+                                "browsing offline dan nol token",
+                            ),
+                            inner_w,
+                        ));
+                    }
                 }
                 OnboardingStep::Scope => {
                     if let Some(path) = &app.inactive_scope_path {
@@ -755,18 +1132,27 @@ fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<L
                         ));
                     } else {
                         guidance.extend(wrap_lines(
-                            "next: press s (or Enter) in the Scope panel above — create scope.toml; network stays blocked until then.",
+                            if inner_w < 55 {
+                                app.t("next: press s — create scope.toml; network blocked until then.", "berikutnya: tekan s — buat scope.toml; jaringan diblokir sampai saat itu.")
+                            } else {
+                                app.t("next: press s (or Enter) in the Scope panel above — create scope.toml; network stays blocked until then.", "berikutnya: tekan s (atau Enter) di panel Scope di atas — buat scope.toml; jaringan tetap diblokir sampai saat itu.")
+                            },
                             inner_w,
                         ));
                     }
-                    guidance.extend(wrap_lines(
-                        "browsing is offline and spends zero tokens",
-                        inner_w,
-                    ));
+                    if !d.db_present || inner_h > 7 {
+                        guidance.extend(wrap_lines(
+                            app.t(
+                                "browsing is offline and spends zero tokens",
+                                "browsing offline dan nol token",
+                            ),
+                            inner_w,
+                        ));
+                    }
                 }
                 OnboardingStep::FirstTarget => {
                     guidance.extend(wrap_lines(
-                        "next: Enter opens Agent; the example is a placeholder only. Nothing is sent automatically.",
+                        app.t("next: Enter opens Agent; the example is a placeholder only. Nothing is sent automatically.", "berikutnya: Enter membuka Agent; contoh hanya placeholder. Tidak ada yang dikirim otomatis."),
                         inner_w,
                     ));
                     guidance.extend(wrap_lines(
@@ -774,7 +1160,7 @@ fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<L
                         inner_w,
                     ));
                     guidance.extend(wrap_lines(
-                        "w = web scan · a = local audit · approvals ask before risky actions",
+                        app.t("w = web scan · a = local audit · approvals ask before risky actions", "w = web scan · a = audit lokal · persetujuan ditanya sebelum aksi berisiko"),
                         inner_w,
                     ));
                 }
@@ -782,36 +1168,109 @@ fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<L
             }
             if app.onboarding_step() != OnboardingStep::Done {
                 let mark = |done: bool| if done { "[x]" } else { "[ ]" };
-                guidance.push(Line::from(""));
+                if inner_h > 7 {
+                    guidance.push(Line::from(""));
+                }
+                let compact = inner_w < 55;
                 guidance.extend(wrap_lines(
                     &format!(
-                        "{} Provider — endpoint + API token + model (p)",
-                        mark(app.provider_ready())
-                    ),
-                    inner_w,
-                ));
-                guidance.extend(wrap_lines(
-                    &format!(
-                        "{} Scope — authorized targets in scope.toml ({})",
-                        mark(app.scope_ready()),
-                        if app.inactive_scope_path.is_some() {
-                            "e use found / s edit"
+                        "{} {}",
+                        mark(app.provider_ready()),
+                        if compact {
+                            app.t(
+                                "Provider — endpoint + token (p)",
+                                "Provider — endpoint + token (p)",
+                            )
                         } else {
-                            "s"
+                            app.t(
+                                "Provider — endpoint + API token + model (p)",
+                                "Provider — endpoint + token API + model (p)",
+                            )
                         }
                     ),
                     inner_w,
                 ));
+                // scope_ready() is true in learn/audit where scope
+                // is optional; the checkmark must mean a scope is
+                // actually loaded, never merely not required.
+                let scope_key = if app.inactive_scope_path.is_some() {
+                    app.t("e use found / s edit", "e pakai ditemukan / s edit")
+                } else {
+                    "s"
+                };
+                let scope_label = if compact {
+                    if app.scope_ready() && app.scope.is_none() {
+                        format!(
+                            "{} ({scope_key})",
+                            app.t("Scope — optional, none", "Scope — opsional, kosong")
+                        )
+                    } else {
+                        format!("Scope — scope.toml ({scope_key})")
+                    }
+                } else if app.scope.is_some() || !app.scope_ready() {
+                    format!(
+                        "{} ({scope_key})",
+                        app.t(
+                            "Scope — authorized targets in scope.toml",
+                            "Scope — target berwenang di scope.toml"
+                        )
+                    )
+                } else {
+                    format!(
+                        "{} ({scope_key})",
+                        app.t(
+                            "Scope — optional here, none loaded",
+                            "Scope — opsional di sini, belum dimuat"
+                        )
+                    )
+                };
+                guidance.extend(wrap_lines(
+                    &format!("{} {scope_label}", mark(app.scope.is_some())),
+                    inner_w,
+                ));
                 guidance.extend(wrap_lines(
                     &format!(
-                        "{} First target — Agent example, nothing auto-sent (Enter)",
-                        mark(app.first_target_done())
+                        "{} {}",
+                        mark(app.first_target_done()),
+                        if compact {
+                            app.t(
+                                "First target — Agent example (Enter)",
+                                "Target pertama — contoh Agent (Enter)",
+                            )
+                        } else {
+                            app.t(
+                                "First target — Agent example, nothing auto-sent (Enter)",
+                                "Target pertama — contoh Agent, tidak dikirim otomatis (Enter)",
+                            )
+                        }
                     ),
                     inner_w,
                 ));
             }
-            if !d.db_present {
+            if !d.db_present
+                || (app.onboarding_step() != OnboardingStep::Done && inner_h <= 7 && inner_w < 50)
+            {
                 lines.append(&mut guidance);
+                if d.db_present {
+                    // Checklist first at 80x24, but the latest
+                    // session identity still shows below it.
+                    lines.push(line(format!(
+                        "latest session {} · task {}",
+                        sanitize_line(d.latest_session_id.as_deref().unwrap_or("-")),
+                        sanitize_line(d.latest_task_id.as_deref().unwrap_or("-"))
+                    )));
+                    lines.push(line(gauge_line(
+                        "task   ",
+                        d.latest_task_used,
+                        app.header.budget_task,
+                        inner_w,
+                    )));
+                    return (
+                        app.t("Overview / Usage", "Ringkasan / Penggunaan")
+                            .to_string(),
+                        lines,
+                    );
+                }
             }
             if d.db_present {
                 let session_id = sanitize_line(d.latest_session_id.as_deref().unwrap_or("-"));
@@ -834,10 +1293,18 @@ fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<L
                 }
             } else if app.onboarding_step() == OnboardingStep::Done {
                 lines.push(line(
-                    "no sessions yet — press 2 for Agent, w web scan, a local audit".to_string(),
+                    app.t(
+                        "no sessions yet — press 2 for Agent, w web scan, a local audit",
+                        "belum ada sesi — tekan 2 untuk Agent, w web scan, a audit lokal",
+                    )
+                    .to_string(),
                 ));
                 lines.push(line(
-                    "browsing is offline and spends zero tokens".to_string(),
+                    app.t(
+                        "browsing is offline and spends zero tokens",
+                        "browsing offline dan nol token",
+                    )
+                    .to_string(),
                 ));
             }
             // Usage gauges are noise before the first task exists;
@@ -858,7 +1325,7 @@ fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<L
                 // Cost rides the all-time line when it fits, so
                 // compact panels still show it exactly once.
                 // Unconfigured pricing always reads `cost n/a`.
-                let cost = cost_label(d.pricing_configured, d.all_time_cost_usd, 4);
+                let cost = cost_label_lang(app, d.pricing_configured, d.all_time_cost_usd, 4);
                 let all_time_with_cost = format!(
                     "all-time (not vs caps): calls={} · {cost}",
                     d.all_time_calls
@@ -880,14 +1347,22 @@ fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<L
                         d.all_time_input, d.all_time_output, d.all_time_cached
                     )
                 };
-                // Very large totals: drop cached before the cost
-                // label gets clipped.
-                lines.push(line(if io_line.chars().count() <= inner_w {
-                    io_line
-                } else {
-                    format!("in={} out={} {cost}", d.all_time_input, d.all_time_output)
-                }));
-                if inner_h > lines.len() {
+                // Decluttered overview (setup done, short panel):
+                // in/out/cached + cache detail is technical noise;
+                // it returns on taller panels. Cost still shows
+                // exactly once — on the all-time line above, or
+                // here when that line had no room for it.
+                let declutter = app.onboarding_step() == OnboardingStep::Done && inner_h <= 6;
+                if !declutter || !cost_on_all_time {
+                    // Very large totals: drop cached before the cost
+                    // label gets clipped.
+                    lines.push(line(if io_line.chars().count() <= inner_w {
+                        io_line
+                    } else {
+                        format!("in={} out={} {cost}", d.all_time_input, d.all_time_output)
+                    }));
+                }
+                if !declutter && inner_h > lines.len() {
                     lines.push(line(format!(
                         "cache entries={} hits={} bytes={}",
                         d.cache_entries, d.cache_hits, d.cache_bytes
@@ -897,16 +1372,24 @@ fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<L
             if d.db_present {
                 lines.append(&mut guidance);
             }
-            ("Overview / Usage".to_string(), lines)
+            (
+                app.t("Overview / Usage", "Ringkasan / Penggunaan")
+                    .to_string(),
+                lines,
+            )
         }
         DashPanel::Budget => {
             let remaining = |used: u64, cap: u64| {
                 if cap == 0 {
-                    format!("{used} used · no cap")
+                    format!(
+                        "{used} {}",
+                        app.t("used · no cap", "terpakai · tanpa batas")
+                    )
                 } else {
                     format!(
-                        "{} left of {cap} ({}%)",
+                        "{} {} {cap} ({}%)",
                         cap.saturating_sub(used),
+                        app.t("left of", "sisa dari"),
                         used.saturating_mul(100) / cap
                     )
                 }
@@ -917,13 +1400,18 @@ fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<L
                     remaining(d.latest_task_used, app.header.budget_task)
                 )),
                 line(format!(
-                    "session {}",
+                    "{:<8}{}",
+                    app.t("session", "sesi"),
                     remaining(d.latest_session_used, app.header.budget_session)
                 )),
             ];
             if app.header.budget_phases.is_empty() {
                 lines.push(line(
-                    "no per-phase caps — task/session caps still apply".to_string(),
+                    app.t(
+                        "no per-phase caps — task/session caps still apply",
+                        "tidak ada batas per-fase — batas task/sesi tetap berlaku",
+                    )
+                    .to_string(),
                 ));
             } else {
                 let mut phases: Vec<(String, u64, u64)> = app
@@ -968,27 +1456,42 @@ fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<L
                     }
                 }
             }
-            ("Budget".to_string(), lines)
+            (app.t("Budget", "Budget").to_string(), lines)
         }
         DashPanel::Findings => {
             let title = format!(
-                "Findings ({} loaded, cap {})",
+                "{} ({} {}, cap {})",
+                app.t("Findings", "Temuan"),
                 app.findings.len(),
+                app.t("loaded", "dimuat"),
                 crate::data::FINDING_CAP
             );
             if app.findings.is_empty() {
-                return (
-                    title,
-                    vec![
-                        line("none yet — findings appear only with evidence".to_string()),
-                        line(if app.provider_ready() && app.scope_ready() {
-                            "next: Agent (2), w web scan, a local audit".to_string()
-                        } else {
-                            "next: Agent (2) when setup is ready".to_string()
-                        }),
-                        line("severity and status counts will appear here".to_string()),
-                    ],
-                );
+                let mut lines = Vec::new();
+                for text in [
+                    app.t(
+                        "none yet — findings appear only with evidence",
+                        "belum ada — temuan hanya muncul dengan bukti",
+                    ),
+                    if app.provider_ready() && app.scope_ready() {
+                        app.t(
+                            "next: Agent (2), w web scan, a local audit",
+                            "berikutnya: Agent (2), w web scan, a audit lokal",
+                        )
+                    } else {
+                        app.t(
+                            "next: Agent (2) when setup is ready",
+                            "berikutnya: Agent (2) saat setup siap",
+                        )
+                    },
+                    app.t(
+                        "severity and status counts will appear here",
+                        "jumlah severity dan status akan muncul di sini",
+                    ),
+                ] {
+                    lines.extend(wrap_lines(text, inner_w));
+                }
+                return (title, lines);
             }
             let mut by_sev: BTreeMap<String, u64> = BTreeMap::new();
             let mut by_status: BTreeMap<String, u64> = BTreeMap::new();
@@ -1113,13 +1616,33 @@ fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<L
                 }
                 None => {
                     lines.push(line(
-                        "no engagement yet — optional structured hunt".to_string(),
+                        app.t(
+                            "no engagement yet — optional structured hunt",
+                            "belum ada engagement — hunt terstruktur opsional",
+                        )
+                        .to_string(),
                     ));
-                    lines.push(line(
-                        "next: Agent (2) for a first target, or Engage (9)".to_string(),
-                    ));
+                    lines.push(line(if app.scope.is_some() {
+                        app.t(
+                            "next: Engage (9), n creates from scope",
+                            "berikutnya: Hunt (9), n membuat dari scope",
+                        )
+                        .to_string()
+                    } else {
+                        app.t(
+                            "next: Agent (2) first target; Engage (9) after scope",
+                            "berikutnya: Agent (2) target pertama; Hunt (9) setelah scope",
+                        )
+                        .to_string()
+                    }));
                     if app.coverage.phases.is_empty() {
-                        lines.push(line("coverage: no phase data yet".to_string()));
+                        lines.push(line(
+                            app.t(
+                                "coverage: no phase data yet",
+                                "coverage: belum ada data fase",
+                            )
+                            .to_string(),
+                        ));
                     } else {
                         let names = |covered: bool| {
                             app.coverage
@@ -1174,22 +1697,39 @@ fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<L
                     }
                 }
             }
-            ("Engagement / Coverage".to_string(), lines)
+            (
+                app.t("Engagement / Coverage", "Engagement / Coverage")
+                    .to_string(),
+                lines,
+            )
         }
         DashPanel::Sessions => {
             if d.recent_sessions.is_empty() {
-                return (
-                    "Recent Sessions".to_string(),
-                    vec![
-                        line("none yet — your first Agent task creates one".to_string()),
-                        line(if app.provider_ready() && app.scope_ready() {
-                            "next: Agent (2) sends the first task".to_string()
-                        } else {
-                            "next: finish setup above, then Agent (2)".to_string()
-                        }),
-                        line("task history and token usage will appear here".to_string()),
-                    ],
-                );
+                let mut lines = Vec::new();
+                for text in [
+                    app.t(
+                        "none yet — your first Agent task creates one",
+                        "belum ada — task Agent pertamamu membuatnya",
+                    ),
+                    if app.provider_ready() && app.scope_ready() {
+                        app.t(
+                            "next: Agent (2) sends the first task",
+                            "berikutnya: Agent (2) mengirim task pertama",
+                        )
+                    } else {
+                        app.t(
+                            "next: finish setup above, then Agent (2)",
+                            "berikutnya: selesaikan setup di atas, lalu Agent (2)",
+                        )
+                    },
+                    app.t(
+                        "task history and token usage will appear here",
+                        "riwayat task dan penggunaan token akan muncul di sini",
+                    ),
+                ] {
+                    lines.extend(wrap_lines(text, inner_w));
+                }
+                return (app.t("Recent Sessions", "Sesi Terakhir").to_string(), lines);
             }
             let truncated = d.recent_sessions.len() > inner_h && inner_h > 1;
             let shown = if truncated { inner_h - 1 } else { inner_h };
@@ -1220,7 +1760,7 @@ fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<L
                     d.recent_sessions.len() - shown
                 )));
             }
-            ("Recent Sessions".to_string(), lines)
+            (app.t("Recent Sessions", "Sesi Terakhir").to_string(), lines)
         }
         DashPanel::Tools => match &app.tools {
             // Never probe versions from the dashboard: that stays
@@ -1228,12 +1768,18 @@ fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<L
             None => (
                 "Tools".to_string(),
                 vec![
-                    line("not probed yet".to_string()),
-                    line("open the Tools tab (5) to probe versions".to_string()),
+                    line(app.t("not probed yet", "belum diprobe").to_string()),
+                    line(
+                        app.t(
+                            "open the Tools tab (5) to probe versions",
+                            "buka tab Alat (5) untuk probe versi",
+                        )
+                        .to_string(),
+                    ),
                 ],
             ),
             Some(tools) => {
-                let external: Vec<_> = tools.iter().filter(|t| t.binary != "built-in").collect();
+                let external: Vec<_> = tools.iter().filter(|t| !tool_is_built_in(t)).collect();
                 let built_in = tools.len() - external.len();
                 let ready: Vec<String> = external
                     .iter()
@@ -1245,31 +1791,59 @@ fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<L
                     .filter(|t| !t.available)
                     .map(|t| sanitize_line(&t.tool))
                     .collect();
-                let mut lines = vec![
-                    line(format!(
-                        "READY external {}/{} · built-in {built_in} · OPTIONAL missing {}",
-                        ready.len(),
-                        external.len(),
-                        missing.len()
-                    )),
-                    line(format!(
-                        "missing: {}",
-                        if missing.is_empty() {
-                            "none".to_string()
-                        } else {
-                            join_fit(&missing, inner_w.saturating_sub(9))
-                        }
-                    )),
-                ];
-                if inner_h > 2 && !missing.is_empty() {
-                    lines.push(line(
-                        "beginner first installs: httpx, katana, nuclei (Tools 5)".to_string(),
-                    ));
-                } else if inner_h > 2 && !ready.is_empty() {
+                // Beginner emphasis: what is ready and what to do
+                // first outrank the missing list, which is a count
+                // here (names + hints live on the Tools tab).
+                let beginner_missing: Vec<&str> = ["httpx", "katana", "nuclei"]
+                    .into_iter()
+                    .filter(|binary| external.iter().any(|t| t.binary == *binary && !t.available))
+                    .collect();
+                let mut lines = vec![line(format!(
+                    "READY external {}/{} · built-in {built_in} · OPTIONAL missing {}",
+                    ready.len(),
+                    external.len(),
+                    missing.len()
+                ))];
+                if missing.is_empty() {
                     lines.push(line(format!(
                         "ready: {}",
                         join_fit(&ready, inner_w.saturating_sub(7))
                     )));
+                    lines.push(line(
+                        app.t(
+                            "all external tools ready — Agent (2), w web scan",
+                            "semua tool eksternal siap — Agent (2), w web scan",
+                        )
+                        .to_string(),
+                    ));
+                } else {
+                    lines.push(line(
+                        app.t(
+                            "start now: built-ins + ready; missing optional",
+                            "mulai sekarang: built-in + yang siap; yang hilang opsional",
+                        )
+                        .to_string(),
+                    ));
+                    if !beginner_missing.is_empty() {
+                        lines.push(line(format!(
+                            "beginner installs: {} (Tools 5)",
+                            beginner_missing.join(", ")
+                        )));
+                    } else {
+                        lines.push(line(
+                            app.t(
+                                "beginner tools ready — Agent (2), w",
+                                "tool pemula siap — Agent (2), w",
+                            )
+                            .to_string(),
+                        ));
+                    }
+                    if inner_h > 3 {
+                        lines.push(line(format!(
+                            "optional missing: {} tool(s) — ignore until needed (Tools 5)",
+                            missing.len()
+                        )));
+                    }
                 }
                 ("Tools".to_string(), lines)
             }
@@ -1295,23 +1869,63 @@ fn draw_provider_panel(frame: &mut Frame, app: &App, area: Rect) {
     // Guidance lives inside this existing panel: unfilled, it tells
     // a new user exactly what to enter; filled, it just confirms.
     let mut lines: Vec<Line> = Vec::new();
-    if p.needs_setup() {
+    if p.needs_setup() && inner_w < 50 {
+        for text in [
+            app.t(
+                "p: endpoint + API token → pick model.",
+                "p: endpoint + token API → pilih model.",
+            ),
+            app.t(
+                "Token stored separately (0600);",
+                "Token disimpan terpisah (0600);",
+            ),
+            app.t(
+                "never in config.toml. No file editing.",
+                "tidak pernah di config.toml.",
+            ),
+            &format!("{} env {}.", app.t("Or", "Atau"), p.api_key_env),
+        ] {
+            lines.extend(wrap_lines(text, inner_w));
+        }
+    } else if p.needs_setup() {
         lines.extend(wrap_lines(
-            "Press p: enter the provider endpoint + API token, then pick a model from its list.",
+            app.t("Press p: enter the provider endpoint + API token, then pick a model from its list.", "Tekan p: masukkan endpoint provider + token API, lalu pilih model dari daftarnya."),
             inner_w,
         ));
         lines.extend(wrap_lines(
-            "The token is stored separately (0600), never in config.toml. No file editing.",
+            app.t(
+                "The token is stored separately (0600), never in config.toml. No file editing.",
+                "Token disimpan terpisah (0600), tidak pernah di config.toml. Tanpa edit file.",
+            ),
             inner_w,
         ));
         lines.extend(wrap_lines(
-            &format!("Or set {} in the environment instead.", p.api_key_env),
+            &format!(
+                "{} {} {}.",
+                app.t("Or set", "Atau set"),
+                p.api_key_env,
+                app.t("in the environment instead", "di environment saja")
+            ),
             inner_w,
         ));
+    } else if area.height <= 3 {
+        // Setup done: one confirmation line; detail lives behind p.
+        lines.push(Line::from(fit(
+            &format!(
+                "{} · {} · key {} ({}) · p {}",
+                app.t("ready", "siap"),
+                sanitize_line(&p.model_label()),
+                app.t("set", "terpasang"),
+                p.key_source,
+                app.t("to change", "untuk mengubah")
+            ),
+            inner_w,
+        )));
     } else {
         lines.extend(wrap_lines(
             &format!(
-                "ready · model {} · endpoint {}",
+                "{} · model {} · endpoint {}",
+                app.t("ready", "siap"),
                 sanitize_line(&p.model_label()),
                 sanitize_line(&p.base_url)
             ),
@@ -1319,13 +1933,19 @@ fn draw_provider_panel(frame: &mut Frame, app: &App, area: Rect) {
         ));
         lines.extend(wrap_lines(
             &format!(
-                "api key: set (source: {}) · stored separately (0600)",
-                p.key_source
+                "api key: {} ({}: {}) · {}",
+                app.t("set", "terpasang"),
+                app.t("source", "sumber"),
+                p.key_source,
+                app.t("stored separately (0600)", "disimpan terpisah (0600)")
             ),
             inner_w,
         ));
         lines.extend(wrap_lines(
-            "done · press p only to change endpoint/token/model",
+            app.t(
+                "done · press p only to change endpoint/token/model",
+                "selesai · tekan p hanya untuk mengubah endpoint/token/model",
+            ),
             inner_w,
         ));
     }
@@ -1336,9 +1956,12 @@ fn draw_provider_panel(frame: &mut Frame, app: &App, area: Rect) {
         )));
     }
     let title = if p.needs_setup() {
-        "Provider Setup — ACTION NEEDED (p)"
+        app.t(
+            "Provider Setup — ACTION NEEDED (p)",
+            "Provider Setup — PERLU AKSI (p)",
+        )
     } else {
-        "Provider — ready (p)"
+        app.t("Provider — ready (p)", "Provider — siap (p)")
     };
     draw_lines(frame, app, area, title, lines, 0);
 }
@@ -1350,7 +1973,7 @@ fn draw_scope_panel(frame: &mut Frame, app: &App, area: Rect) {
     // existing panel into the instructions for creating it.
     let (title, mut lines): (&str, Vec<Line>) = match &app.scope {
         Some(s) => (
-            "Scope — ready (s)",
+            app.t("Scope — ready (s)", "Scope — siap (s)"),
             [
                 format!(
                     "{} · hash {}",
@@ -1358,19 +1981,20 @@ fn draw_scope_panel(frame: &mut Frame, app: &App, area: Rect) {
                     &s.hash[..12.min(s.hash.len())]
                 ),
                 format!(
-                    "allow {} · excl {} · rate {} · research headers {}",
+                    "allow {} · excl {} · rate {} · {} {}",
                     s.allowlist.len(),
                     s.exclusions.len(),
                     s.rate_limit_per_target_per_minute
                         .map(|r| format!("{r}/min"))
                         .unwrap_or_else(|| "default".to_string()),
+                    app.t("research headers", "header riset"),
                     if s.required_headers.is_empty() {
-                        "off".to_string()
+                        app.t("off", "mati").to_string()
                     } else {
-                        format!("ON ({})", s.required_headers.len())
+                        format!("{} ({})", app.t("ON", "AKTIF"), s.required_headers.len())
                     }
                 ),
-                "done · s edits with preview + diff before save".to_string(),
+                app.t("done · s edits with preview + diff before save", "selesai · s mengedit dengan pratinjau + diff sebelum simpan").to_string(),
             ]
             .iter()
             .flat_map(|t| wrap_lines(t, inner_w))
@@ -1378,52 +2002,111 @@ fn draw_scope_panel(frame: &mut Frame, app: &App, area: Rect) {
         ),
         None if app.inactive_scope_path.is_some() => (
             if app.provider_ready() {
-                "Scope found — inactive (Enter/e use · s setup)"
+                app.t("Scope found — inactive (Enter/e use · s setup)", "Scope ditemukan — tidak aktif (Enter/e pakai · s setup)")
             } else {
-                "Scope found — inactive (e use · s setup)"
+                app.t("Scope found — inactive (e use · s setup)", "Scope ditemukan — tidak aktif (e pakai · s setup)")
             },
-            [
+            if inner_w < 50 {
+                vec![
+                    format!(
+                        "{} {} — {}.",
+                        app.t("Found", "Ditemukan"),
+                        sanitize_line(app.inactive_scope_path.as_deref().unwrap_or("")),
+                        app.t("inactive, not enforced", "tidak aktif, belum ditegakkan")
+                    ),
+                    if app.provider_ready() {
+                        app.t("Enter/e activates · s creates/edits.", "Enter/e mengaktifkan · s membuat/mengedit.")
+                    } else {
+                        app.t("e activates · s creates/edits.", "e mengaktifkan · s membuat/mengedit.")
+                    }
+                    .to_string(),
+                    app.t("Check it is your authorized scope.", "Pastikan ini scope yang kamu berwenang.").to_string(),
+                    app.t("Enforcement, not legal permission.", "Penegakan teknis, bukan izin hukum.").to_string(),
+                ]
+            } else {
+                vec![
                 format!(
-                    "Found {} but it is NOT active or enforced yet.",
-                    sanitize_line(app.inactive_scope_path.as_deref().unwrap_or(""))
+                    "{} {} {}.",
+                    app.t("Found", "Ditemukan"),
+                    sanitize_line(app.inactive_scope_path.as_deref().unwrap_or("")),
+                    app.t("but it is NOT active or enforced yet", "tetapi BELUM aktif atau ditegakkan")
                 ),
                 if app.provider_ready() {
-                    "Enter/e activates it for the next submit · s creates/edits instead."
+                    app.t("Enter/e activates it for the next submit · s creates/edits instead.", "Enter/e mengaktifkannya untuk submit berikutnya · s membuat/mengedit.")
                 } else {
-                    "e activates it for the next submit · s creates/edits instead."
+                    app.t("e activates it for the next submit · s creates/edits instead.", "e mengaktifkannya untuk submit berikutnya · s membuat/mengedit.")
                 }
                 .to_string(),
-                "Check it is your authorized scope. Scope is enforcement, not legal permission."
+                app.t("Check it is your authorized scope. Scope is enforcement, not legal permission.", "Pastikan ini scope yang kamu berwenang. Scope adalah penegakan teknis, bukan izin hukum.")
                     .to_string(),
-            ]
+                ]
+            }
             .iter()
             .flat_map(|t| wrap_lines(t, inner_w))
             .collect(),
         ),
         None if needed => (
-            "Scope Setup — ACTION NEEDED (s)",
-            [
-                format!("Press s to create {} — no TOML by hand.", app.scope_path),
-                "Declare authorized targets, exclusions, rate limit, research headers.".to_string(),
-                "Network blocked until then. Scope is enforcement, not legal permission."
-                    .to_string(),
-            ]
+            app.t("Scope Setup — ACTION NEEDED (s)", "Scope Setup — PERLU AKSI (s)"),
+            if inner_w < 50 {
+                vec![
+                    format!("{} {} — {}.", app.t("Press s to create", "Tekan s untuk membuat"), app.scope_path, app.t("no TOML by hand", "tanpa TOML manual")),
+                    app.t("Targets, exclusions, rate, headers.", "Target, exclusions, rate, header.").to_string(),
+                    app.t("Network blocked until then.", "Jaringan diblokir sampai saat itu.").to_string(),
+                    app.t("Enforcement, not legal permission.", "Penegakan teknis, bukan izin hukum.").to_string(),
+                ]
+            } else {
+                vec![
+                    format!("{} {} — {}.", app.t("Press s to create", "Tekan s untuk membuat"), app.scope_path, app.t("no TOML by hand", "tanpa TOML manual")),
+                    app.t("Declare authorized targets, exclusions, rate limit, research headers.", "Deklarasikan target berwenang, exclusions, rate limit, research header.").to_string(),
+                    app.t("Network blocked until then. Scope is enforcement, not legal permission.", "Jaringan diblokir sampai saat itu. Scope adalah penegakan teknis, bukan izin hukum.")
+                        .to_string(),
+                ]
+            }
             .iter()
             .flat_map(|t| wrap_lines(t, inner_w))
             .collect(),
         ),
         None => (
-            "Scope — optional here (s)",
-            [
-                "No scope loaded · network work blocked.".to_string(),
-                format!("Press s to create {} when you need one.", app.scope_path),
-                "Scope is enforcement, not legal permission.".to_string(),
-            ]
+            app.t("Scope — optional here (s)", "Scope — opsional di sini (s)"),
+            if inner_w < 50 {
+                vec![
+                    app.t("No scope loaded · network blocked.", "Tidak ada scope · jaringan diblokir.").to_string(),
+                    format!("s {} {} {}.", app.t("creates", "membuat"), app.scope_path, app.t("when needed", "saat dibutuhkan")),
+                    app.t("Enforcement, not legal permission.", "Penegakan teknis, bukan izin hukum.").to_string(),
+                ]
+            } else {
+                vec![
+                    app.t("No scope loaded · network work blocked.", "Tidak ada scope dimuat · pekerjaan jaringan diblokir.").to_string(),
+                    format!("{} {} {}.", app.t("Press s to create", "Tekan s untuk membuat"), app.scope_path, app.t("when you need one", "saat kamu membutuhkannya")),
+                    app.t("Scope is enforcement, not legal permission.", "Scope adalah penegakan teknis, bukan izin hukum.").to_string(),
+                ]
+            }
             .iter()
             .flat_map(|t| wrap_lines(t, inner_w))
             .collect(),
         ),
     };
+    if area.height <= 3
+        && let Some(scope) = &app.scope
+    {
+        // Setup done: one confirmation line; s still edits.
+        lines = vec![Line::from(fit(
+            &format!(
+                "{} · {} · allow {} · excl {} · headers {} · s {}",
+                app.t("ready", "siap"),
+                sanitize_line(scope.name.as_deref().unwrap_or("(unnamed)")),
+                scope.allowlist.len(),
+                scope.exclusions.len(),
+                if scope.required_headers.is_empty() {
+                    "off".to_string()
+                } else {
+                    format!("ON ({})", scope.required_headers.len())
+                },
+                app.t("to edit", "untuk mengedit")
+            ),
+            inner_w,
+        ))];
+    }
     lines.truncate(area.height.saturating_sub(2) as usize);
     draw_lines(frame, app, area, title, lines, 0);
 }
@@ -1436,7 +2119,13 @@ fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
     let setup_done = app.provider_ready() && app.scope_ready();
     let quiet_first_run =
         !setup_done && !app.dashboard.db_present && app.dashboard.recent_sessions.is_empty();
-    let strip_h = if area.height < 16 {
+    // After Provider + Scope setup the strip declutters to a
+    // one-line confirmation each (3 rows incl. borders) and the
+    // panels below get the space; guidance height is only spent
+    // while setup is actually incomplete.
+    let strip_h = if setup_done {
+        3
+    } else if area.height < 16 {
         4
     } else if app.dashboard.provider.credential_error.is_some() || area.height >= 24 {
         7
@@ -1462,7 +2151,13 @@ fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
         if area.width >= 80 && area.height >= 10 {
             let rows = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+                .constraints(if area.height <= 17 {
+                    // 80x24: Overview must fit next-step +
+                    // browsing + all three checklist rows.
+                    [Constraint::Length(8), Constraint::Min(3)]
+                } else {
+                    [Constraint::Percentage(45), Constraint::Percentage(55)]
+                })
                 .split(area);
             draw_dash_panel(frame, app, rows[0], Overview, "");
             let cols = Layout::default()
@@ -1498,14 +2193,25 @@ fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
             }
         }
     } else if area.width >= 80 && area.height >= 12 {
-        // Medium (incl. 80x24): 2x3 grid.
+        // Medium (incl. 80x24): 2x3 grid. At small heights the
+        // Overview row gets fixed extra height so the setup
+        // checklist fits whole; lower rows keep title + first
+        // lines (detail lives on their tabs).
         let rows = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Percentage(38),
-                Constraint::Percentage(33),
-                Constraint::Percentage(29),
-            ])
+            .constraints(if area.height <= 17 {
+                [
+                    Constraint::Length(9),
+                    Constraint::Length(3),
+                    Constraint::Min(3),
+                ]
+            } else {
+                [
+                    Constraint::Percentage(40),
+                    Constraint::Percentage(32),
+                    Constraint::Percentage(28),
+                ]
+            })
             .split(area);
         let grid = [
             [Overview, Budget],
@@ -1546,48 +2252,127 @@ fn draw_dash_stack(frame: &mut Frame, app: &App, area: Rect, panels: &[DashPanel
 }
 
 fn draw_auth(frame: &mut Frame, app: &App, area: Rect) {
-    let mut lines = vec![
-        Line::from(Span::styled(
+    let inner_w = area.width.saturating_sub(2) as usize;
+    let mut lines: Vec<Line> = Vec::new();
+    let push = |lines: &mut Vec<Line>, text: &str| {
+        lines.extend(wrap_lines(text, inner_w));
+    };
+    lines.push(Line::from(Span::styled(
+        fit(
             "Auth profiles (label/kind/expiry/hosts only; header values are never rendered)",
-            app.theme.title,
-        )),
-        Line::from(
-            "Add with CLI: rustysec --scope scope.toml auth add <label> (material via stdin/--from-file only).",
+            inner_w,
         ),
-        Line::from(
-            "Use in the web scan form (w on Agent, Tab to auth label) or CLI scan/chat --auth <label>.",
-        ),
-        Line::from(""),
-    ];
+        app.theme.title,
+    )));
     if app.auth_profiles.is_empty() {
-        lines.push(Line::from("No auth profiles yet — this is optional."));
-        lines.push(Line::from(
-            "Next only if a target needs login: add one with the CLI command above; never paste cookies here.",
-        ));
-    }
-    for (i, row) in app.auth_profiles.iter().enumerate() {
-        lines.push(Line::from(format!(
-            "{} {:<24} {:<10} {} hosts={}",
-            if i == app.selected[Screen::Auth.index()] {
-                ">"
-            } else {
-                " "
-            },
-            sanitize_line(&row.label),
-            sanitize_line(&row.kind),
-            sanitize_line(&row.expiry),
-            sanitize_line(&row.hosts.join(","))
+        push(
+            &mut lines,
+            app.t("No auth profiles yet — this is optional. Most recon needs none; add one only when a target you are authorized to test requires login.", "Belum ada profil auth — ini opsional. Kebanyakan recon tidak membutuhkannya; tambah hanya saat target yang kamu berwenang menguji butuh login."),
+        );
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            app.t("What a profile is", "Apa itu profil"),
+            app.theme.title,
         )));
+        push(
+            &mut lines,
+            "A named login header set stored in the local vault. RustySec injects it only for its hosts; the TUI shows label/kind/expiry/hosts, never the secret value; never paste cookies or tokens into chat or this screen.",
+        );
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Example (illustration only, not a real profile)",
+            app.theme.title,
+        )));
+        push(
+            &mut lines,
+            "> lab-login   header   expires in 6d   hosts=app.example.com",
+        );
+        push(
+            &mut lines,
+            "With that profile you would: Agent (2) → w web scan → Tab to auth label → type lab-login → Enter. Requests then carry the login only to app.example.com, still inside scope and approval rules.",
+        );
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            app.t("Next steps", "Langkah berikutnya"),
+            app.theme.title,
+        )));
+        push(
+            &mut lines,
+            "1. No login needed? Skip this screen — Agent (2), w web scan, a local audit.",
+        );
+        push(
+            &mut lines,
+            "2. Login needed? Add with CLI: rustysec --scope scope.toml auth add <label> (material via stdin/--from-file only, never chat).",
+        );
+        push(
+            &mut lines,
+            "3. Press r here to refresh; D forgets a profile later (destructive confirm). Expired profiles should be forgotten and re-added, not reused.",
+        );
+    } else {
+        let hosts_total: usize = app.auth_profiles.iter().map(|r| r.hosts.len()).sum();
+        push(
+            &mut lines,
+            &format!(
+                "Summary: {} profile(s) · {} host binding(s). Use one in the web scan form (Agent 2 → w → Tab to auth label) or CLI scan/chat --auth <label>.",
+                app.auth_profiles.len(),
+                hosts_total
+            ),
+        );
+        push(
+            &mut lines,
+            "Add with CLI: rustysec --scope scope.toml auth add <label> (material via stdin/--from-file only).",
+        );
+        lines.push(Line::from(""));
+        for (i, row) in app.auth_profiles.iter().enumerate() {
+            push(
+                &mut lines,
+                &format!(
+                    "{} {:<24} {:<10} {} hosts={}",
+                    if i == app.selected[Screen::Auth.index()] {
+                        ">"
+                    } else {
+                        " "
+                    },
+                    sanitize_line(&row.label),
+                    sanitize_line(&row.kind),
+                    sanitize_line(&row.expiry),
+                    sanitize_line(&row.hosts.join(","))
+                ),
+            );
+        }
+        lines.push(Line::from(""));
+        if let Some(row) = app.auth_profiles.get(app.selected[Screen::Auth.index()]) {
+            lines.push(Line::from(Span::styled(
+                app.t("Selected profile", "Profil terpilih"),
+                app.theme.title,
+            )));
+            push(
+                &mut lines,
+                &format!(
+                    "{} ({}) · {} · hosts: {}. Next: Agent (2) → w → Tab to auth label → {} → Enter, or D here to forget it.",
+                    sanitize_line(&row.label),
+                    sanitize_line(&row.kind),
+                    sanitize_line(&row.expiry),
+                    sanitize_line(&row.hosts.join(", ")),
+                    sanitize_line(&row.label)
+                ),
+            );
+        }
+        push(
+            &mut lines,
+            "Safety: material stays in the vault, is injected only for listed hosts, and never widens scope. Forget expired/compromised profiles with D (confirm).",
+        );
     }
     lines.push(Line::from(""));
-    lines.push(Line::from(
-        "D forget selected profile (destructive confirm) · r refresh",
-    ));
+    push(
+        &mut lines,
+        "D forget selected profile (destructive confirm) · r refresh · j/k move",
+    );
     draw_lines(
         frame,
         app,
         area,
-        "Auth",
+        app.t("Auth", "Auth"),
         lines,
         app.scroll[Screen::Auth.index()],
     );
@@ -1642,12 +2427,106 @@ fn wrap_conversation_line(text: &str, width: usize) -> Vec<String> {
 }
 
 fn draw_agent_stats(frame: &mut Frame, app: &App, area: Rect, compact: bool) {
+    let (task_used, session_used) = if app.agent_task_used > 0 || app.agent_running {
+        (app.agent_task_used, app.agent_session_used)
+    } else {
+        (
+            app.dashboard.latest_task_used,
+            app.dashboard.latest_session_used,
+        )
+    };
     if app.show_agent_details {
+        // Technical detail lives here, behind Ctrl-O: session/mode/
+        // scope/headers/context/routing/tool counts first, then the
+        // bounded detail log. The simple stats pane stays clean.
         let inner_w = area.width.saturating_sub(2) as usize;
         let mut lines: Vec<Line> = Vec::new();
+        let tech = [
+            format!(
+                "{}: {}",
+                app.t("session", "sesi"),
+                sanitize_line(&app.header.session_label)
+            ),
+            format!(
+                "mode: {} · {}",
+                sanitize_line(&app.header.mode),
+                sanitize_line(&app.header.autonomy)
+            ),
+            format!("scope: {}", sanitize_line(&app.header.scope_label)),
+            format!(
+                "{}: {}",
+                app.t("research headers", "header riset"),
+                match &app.scope {
+                    Some(scope) if !scope.required_headers.is_empty() => format!(
+                        "{} ({})",
+                        app.t("ON", "AKTIF"),
+                        scope
+                            .required_headers
+                            .iter()
+                            .map(|(name, _)| sanitize_line(name))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    Some(_) => app
+                        .t("off (none in scope)", "mati (tidak ada di scope)")
+                        .to_string(),
+                    None => app.t("off (no scope)", "mati (tanpa scope)").to_string(),
+                }
+            ),
+        ];
+        for line in tech {
+            lines.extend(wrap_lines(&line, inner_w));
+        }
+        if let (Some(segments), Some(est)) = (app.context_segments, app.context_est_tokens) {
+            lines.push(Line::from(format!(
+                "{} {segments} seg · ~{est} tok",
+                app.t("context", "konteks")
+            )));
+        }
+        if let Some(class) = &app.classification_line {
+            lines.extend(wrap_lines(
+                &format!("{}: {}", app.t("class", "kelas"), sanitize_line(class)),
+                inner_w,
+            ));
+        }
+        if let Some(routed) = &app.routing_line {
+            lines.extend(wrap_lines(
+                &format!(
+                    "{}: {}",
+                    app.t("routed", "diarahkan"),
+                    sanitize_line(routed)
+                ),
+                inner_w,
+            ));
+        }
+        if let Some(done) = &app.last_termination {
+            lines.extend(wrap_lines(
+                &format!(
+                    "{}: {} · {} {} · {} {} · cache {}",
+                    app.t("last task", "task terakhir"),
+                    sanitize_line(done),
+                    app.t("tools", "alat"),
+                    app.last_tool_calls,
+                    app.t("blocked", "diblokir"),
+                    app.last_blocked_calls,
+                    app.last_cache_hits
+                ),
+                inner_w,
+            ));
+        }
+        if let Some(budget) = &app.last_budget_line {
+            lines.push(Line::from(Span::styled(
+                fit(&format!("budget: {}", sanitize_line(budget)), inner_w),
+                app.theme.warn,
+            )));
+        }
+        lines.push(Line::from(""));
         if app.agent_details.is_empty() {
             lines.push(Line::from(Span::styled(
-                "no task details yet — send a message or run w/a; details appear here",
+                app.t(
+                    "no task details yet — send a message or run w/a; details appear here",
+                    "belum ada detail task — kirim pesan atau jalankan w/a; detail muncul di sini",
+                ),
                 app.theme.dim,
             )));
         }
@@ -1660,121 +2539,109 @@ fn draw_agent_stats(frame: &mut Frame, app: &App, area: Rect, compact: bool) {
             frame,
             app,
             area,
-            "Details (Ctrl-O stats)",
+            app.t("Details (Ctrl-O stats)", "Detail (Ctrl-O statistik)"),
             lines,
             usize::MAX / 2,
         );
         return;
     }
 
-    let (task_used, session_used) = if app.agent_task_used > 0 || app.agent_running {
-        (app.agent_task_used, app.agent_session_used)
-    } else {
-        (
-            app.dashboard.latest_task_used,
-            app.dashboard.latest_session_used,
-        )
-    };
+    // Simple mode (default): state, model, tokens vs budget, last
+    // usage, cost. Everything technical is one Ctrl-O away.
     let state = match app.activity_line() {
         Some(activity) => activity,
-        None => "idle".to_string(),
+        None => app.t("idle", "diam").to_string(),
     };
     let last = if app.last_usage_phase.is_some() {
         format!(
-            "last in {} · out {} · cached {}{}",
+            "{} {} · {} {} · {} {}{}",
+            app.t("last in", "terakhir masuk"),
             app.last_input_tokens,
+            app.t("out", "keluar"),
             app.last_output_tokens,
+            app.t("cached", "cache"),
             app.last_cached_tokens,
             if app.last_usage_estimated {
-                " (est.)"
+                app.t(" (est.)", " (perkiraan)")
             } else {
                 ""
             }
         )
     } else {
-        "last in - · out - · cached -".to_string()
+        format!(
+            "{} - · {} - · {} -",
+            app.t("last in", "terakhir masuk"),
+            app.t("out", "keluar"),
+            app.t("cached", "cache")
+        )
+    };
+    let remaining = |used: u64, cap: u64| -> String {
+        if cap == 0 {
+            format!(
+                "{used} {}",
+                app.t("used · no cap", "terpakai · tanpa batas")
+            )
+        } else {
+            format!(
+                "{} {} {cap}",
+                cap.saturating_sub(used),
+                app.t("left of", "sisa dari")
+            )
+        }
     };
     let lines = if compact {
         vec![
             Line::from(format!(
-                "{state} · task {task_used}/{} · session {session_used}/{}",
-                app.header.budget_task, app.header.budget_session
+                "{state} · task {task_used}/{} · {} {session_used}/{}",
+                app.header.budget_task,
+                app.t("session", "sesi"),
+                app.header.budget_session
             )),
             Line::from(format!(
-                "{last} · {} · Ctrl-O details",
-                cost_label(app.last_pricing_configured, app.last_cost_usd, 6)
+                "{last} · {} · Ctrl-O {}",
+                cost_label_lang(app, app.last_pricing_configured, app.last_cost_usd, 6),
+                app.t("details", "detail")
             )),
             Line::from(format!(
-                "session {} · {}",
-                sanitize_line(&app.header.session_label),
-                sanitize_line(&app.header.model_label)
+                "model {} · task {}",
+                sanitize_line(&app.header.model_label),
+                remaining(task_used, app.header.budget_task)
             )),
         ]
     } else {
         let mut lines = vec![
-            Line::from(Span::styled(format!("state: {state}"), app.theme.title)),
-            Line::from(format!(
-                "session: {}",
-                sanitize_line(&app.header.session_label)
+            Line::from(Span::styled(
+                format!("{}: {state}", app.t("state", "status")),
+                app.theme.title,
             )),
             Line::from(format!("model: {}", sanitize_line(&app.header.model_label))),
-            Line::from(format!(
-                "mode: {} · {}",
-                sanitize_line(&app.header.mode),
-                sanitize_line(&app.header.autonomy)
-            )),
-            Line::from(format!("scope: {}", sanitize_line(&app.header.scope_label))),
-            Line::from(format!(
-                "research headers: {}",
-                match &app.scope {
-                    Some(scope) if !scope.required_headers.is_empty() => format!(
-                        "ON ({})",
-                        scope
-                            .required_headers
-                            .iter()
-                            .map(|(name, _)| sanitize_line(name))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
-                    Some(_) => "off (none in scope)".to_string(),
-                    None => "off (no scope)".to_string(),
-                }
-            )),
             Line::from(""),
-            Line::from(Span::styled("tokens", app.theme.title)),
+            Line::from(Span::styled(app.t("tokens", "token"), app.theme.title)),
             Line::from(format!(
                 "task    {}",
                 gauge(task_used, app.header.budget_task, 10)
             )),
             Line::from(format!(
-                "session {}",
+                "        {}",
+                remaining(task_used, app.header.budget_task)
+            )),
+            Line::from(format!(
+                "{:<8}{}",
+                app.t("session", "sesi"),
                 gauge(session_used, app.header.budget_session, 10)
             )),
+            Line::from(format!(
+                "        {}",
+                remaining(session_used, app.header.budget_session)
+            )),
             Line::from(last),
-            Line::from(cost_label(
+            Line::from(cost_label_lang(
+                app,
                 app.last_pricing_configured,
                 app.last_cost_usd,
                 6,
             )),
         ];
-        if let (Some(segments), Some(est)) = (app.context_segments, app.context_est_tokens) {
-            lines.push(Line::from(format!("context {segments} seg · ~{est} tok")));
-        }
-        if let Some(class) = &app.classification_line {
-            lines.push(Line::from(format!("class: {}", sanitize_line(class))));
-        }
-        if let Some(routed) = &app.routing_line {
-            lines.push(Line::from(format!("routed: {}", sanitize_line(routed))));
-        }
-        if let Some(done) = &app.last_termination {
-            lines.push(Line::from(format!(
-                "last task: {} · tools {} · blocked {} · cache {}",
-                sanitize_line(done),
-                app.last_tool_calls,
-                app.last_blocked_calls,
-                app.last_cache_hits
-            )));
-        }
         if let Some(budget) = &app.last_budget_line {
             lines.push(Line::from(Span::styled(
                 format!("budget: {}", sanitize_line(budget)),
@@ -1783,7 +2650,14 @@ fn draw_agent_stats(frame: &mut Frame, app: &App, area: Rect, compact: bool) {
         }
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            "Ctrl-O task details",
+            app.t("Ctrl-O technical details", "Ctrl-O detail teknis"),
+            app.theme.dim,
+        )));
+        lines.push(Line::from(Span::styled(
+            app.t(
+                "w web scan · a local audit · s scope",
+                "w web scan · a audit lokal · s scope",
+            ),
             app.theme.dim,
         )));
         lines
@@ -1803,7 +2677,7 @@ fn draw_agent_stats(frame: &mut Frame, app: &App, area: Rect, compact: bool) {
                 .collect()
         })
         .collect();
-    draw_lines(frame, app, area, "Stats", lines, 0);
+    draw_lines(frame, app, area, app.t("Stats", "Statistik"), lines, 0);
 }
 
 fn draw_agent_safety_banner(frame: &mut Frame, app: &App, area: Rect) {
@@ -1814,12 +2688,18 @@ fn draw_agent_safety_banner(frame: &mut Frame, app: &App, area: Rect) {
                 .name
                 .as_deref()
                 .or(scope.platform.as_deref())
-                .unwrap_or("(unnamed program)");
+                .unwrap_or(app.t("(unnamed program)", "(program tanpa nama)"));
             let headers = if scope.required_headers.is_empty() {
-                "research headers: OFF".to_string()
+                format!(
+                    "{}: {}",
+                    app.t("research headers", "header riset"),
+                    app.t("OFF", "MATI")
+                )
             } else {
                 format!(
-                    "research headers: ON ({})",
+                    "{}: {} ({})",
+                    app.t("research headers", "header riset"),
+                    app.t("ON", "AKTIF"),
                     scope
                         .required_headers
                         .iter()
@@ -1831,33 +2711,38 @@ fn draw_agent_safety_banner(frame: &mut Frame, app: &App, area: Rect) {
             if width < 100 {
                 (
                     format!(
-                        "SAFETY {} · {} · scope {}/{} · headers {} · network in-scope only",
+                        "{} {} · {} · scope {}/{} · {} {} · {}",
+                        app.t("SAFETY", "KEAMANAN"),
                         fit(&sanitize_line(program), 18),
                         sanitize_line(&app.header.mode),
                         scope.allowlist.len(),
                         scope.exclusions.len(),
+                        app.t("headers", "header"),
                         if scope.required_headers.is_empty() {
-                            "OFF"
+                            app.t("OFF", "MATI")
                         } else {
-                            "ON"
-                        }
+                            app.t("ON", "AKTIF")
+                        },
+                        app.t("network in-scope only", "jaringan hanya dalam scope")
                     ),
-                    "Authorized targets only · exclusions win · risky actions ask approval"
+                    app.t("Authorized targets only · exclusions win · risky actions ask approval", "Hanya target berwenang · exclusions menang · aksi berisiko minta persetujuan")
                         .to_string(),
                     app.theme.ok,
                 )
             } else {
                 (
                     format!(
-                        " SAFETY · program: {} · mode: {}/{} · scope: {} allow / {} excl · {} · network: in-scope only",
+                        " {} · program: {} · mode: {}/{} · scope: {} allow / {} excl · {} · {}",
+                        app.t("SAFETY", "KEAMANAN"),
                         sanitize_line(program),
                         sanitize_line(&app.header.mode),
                         sanitize_line(&app.header.autonomy),
                         scope.allowlist.len(),
                         scope.exclusions.len(),
-                        headers
+                        headers,
+                        app.t("network: in-scope only", "jaringan: hanya dalam scope")
                     ),
-                    " Only test targets you are authorized to test. Exclusions win; risky actions ask approval; header values stay hidden."
+                    app.t(" Only test targets you are authorized to test. Exclusions win; risky actions ask approval; header values stay hidden.", " Hanya uji target yang kamu berwenang menguji. Exclusions menang; aksi berisiko minta persetujuan; nilai header tetap tersembunyi.")
                         .to_string(),
                     app.theme.ok,
                 )
@@ -1867,20 +2752,36 @@ fn draw_agent_safety_banner(frame: &mut Frame, app: &App, area: Rect) {
             if width < 100 {
                 (
                     format!(
-                        "SAFETY not set · {} · scope NONE · headers OFF · network BLOCKED",
-                        sanitize_line(&app.header.mode)
+                        "{} {} · {} · scope {} · {} {} · {}",
+                        app.t("SAFETY", "KEAMANAN"),
+                        app.t("not set", "belum diatur"),
+                        sanitize_line(&app.header.mode),
+                        app.t("NONE", "TIDAK ADA"),
+                        app.t("headers", "header"),
+                        app.t("OFF", "MATI"),
+                        app.t("network BLOCKED", "jaringan DIBLOKIR")
                     ),
-                    "Press s for Scope Setup · local audit (a) sends no target traffic".to_string(),
+                    app.t(
+                        "Press s for Scope Setup · local audit (a) sends no target traffic",
+                        "Tekan s untuk Scope Setup · audit lokal (a) tidak mengirim trafik target",
+                    )
+                    .to_string(),
                     app.theme.warn,
                 )
             } else {
                 (
                     format!(
-                        " SAFETY · program: not set · mode: {}/{} · scope: NONE · research headers: OFF · network: BLOCKED",
+                        " {} · program: {} · mode: {}/{} · scope: {} · {}: {} · {}",
+                        app.t("SAFETY", "KEAMANAN"),
+                        app.t("not set", "belum diatur"),
                         sanitize_line(&app.header.mode),
-                        sanitize_line(&app.header.autonomy)
+                        sanitize_line(&app.header.autonomy),
+                        app.t("NONE", "TIDAK ADA"),
+                        app.t("research headers", "header riset"),
+                        app.t("OFF", "MATI"),
+                        app.t("network: BLOCKED", "jaringan: DIBLOKIR")
                     ),
-                    " Press s for Scope Setup before network work. Local audit (a) does not send target traffic."
+                    app.t(" Press s for Scope Setup before network work. Local audit (a) does not send target traffic.", " Tekan s untuk Scope Setup sebelum pekerjaan jaringan. Audit lokal (a) tidak mengirim trafik target.")
                         .to_string(),
                     app.theme.warn,
                 )
@@ -1897,10 +2798,13 @@ fn draw_agent_safety_banner(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_agent(frame: &mut Frame, app: &App, area: Rect) {
+    // Compact mode (short terminals): safety banner keeps its key
+    // first line only, so conversation + input stay usable.
+    let banner_h = if area.height < 16 { 1 } else { 2 };
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(2),
+            Constraint::Length(banner_h),
             Constraint::Min(3),
             Constraint::Length(3),
         ])
@@ -1917,12 +2821,12 @@ fn draw_agent(frame: &mut Frame, app: &App, area: Rect) {
             .split(rows[1]);
         (cols[0], cols[1], false)
     } else {
+        // Border + 3 simple-mode lines (5) / detail lines (7):
+        // shrinking further would clip the model/budget line.
+        let stats_h = if app.show_agent_details { 7 } else { 5 };
         let split = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Min(3),
-                Constraint::Length(if app.show_agent_details { 7 } else { 5 }),
-            ])
+            .constraints([Constraint::Min(3), Constraint::Length(stats_h)])
             .split(rows[1]);
         (split[0], split[1], true)
     };
@@ -1932,22 +2836,26 @@ fn draw_agent(frame: &mut Frame, app: &App, area: Rect) {
     if app.scrollback.is_empty() {
         use crate::app::OnboardingStep;
         lines.push(Line::from(Span::styled(
-            "No messages yet — start here:",
+            app.t(
+                "No messages yet — start here:",
+                "Belum ada pesan — mulai di sini:",
+            ),
             app.theme.title,
         )));
         match app.onboarding_step() {
             OnboardingStep::Provider => lines.push(Line::from(Span::styled(
-                "Provider not set: press 1, then p to connect the AI model.",
+                app.t("Provider not set: press 1, then p to connect the AI model.", "Provider belum diatur: tekan 1, lalu p untuk menghubungkan model AI."),
                 app.theme.warn,
             ))),
             OnboardingStep::Scope => lines.push(Line::from(Span::styled(
-                "Scope not set: press s to declare authorized targets before network work.",
+                app.t("Scope not set: press s to declare authorized targets before network work.", "Scope belum diatur: tekan s untuk mendeklarasikan target berwenang sebelum pekerjaan jaringan."),
                 app.theme.warn,
             ))),
             OnboardingStep::FirstTarget | OnboardingStep::Done if app.agent_prompt.is_empty() => {
                 for wrapped in wrap_conversation_line(
                     &format!(
-                        "Example placeholder (not input, not sent): {}",
+                        "{}: {}",
+                        app.t("Example placeholder (not input, not sent)", "Contoh placeholder (bukan input, tidak dikirim)"),
                         app.example_prompt()
                     ),
                     inner_w,
@@ -1958,7 +2866,10 @@ fn draw_agent(frame: &mut Frame, app: &App, area: Rect) {
             OnboardingStep::FirstTarget | OnboardingStep::Done => {}
         }
         lines.push(Line::from(Span::styled(
-            "i/Enter type · w web scan · a local audit · s Scope Setup · Ctrl-O details",
+            app.t(
+                "i/Enter type · w web scan · a local audit · s Scope Setup · Ctrl-O details",
+                "i/Enter ketik · w web scan · a audit lokal · s Scope Setup · Ctrl-O detail",
+            ),
             app.theme.dim,
         )));
     }
@@ -1981,8 +2892,8 @@ fn draw_agent(frame: &mut Frame, app: &App, area: Rect) {
         lines.push(Line::from(Span::styled(activity, app.theme.title)));
     }
     let conversation_title = match app.activity_line() {
-        Some(activity) => format!("Conversation ({activity})"),
-        None => "Conversation".to_string(),
+        Some(activity) => format!("{} ({activity})", app.t("Conversation", "Percakapan")),
+        None => app.t("Conversation", "Percakapan").to_string(),
     };
     draw_lines(
         frame,
@@ -1997,10 +2908,28 @@ fn draw_agent(frame: &mut Frame, app: &App, area: Rect) {
     // Always-visible chat input. Empty shows a placeholder; typed
     // text scrolls horizontally so the cursor stays in view.
     let prompt_focused = app.agent_prompt_focused();
-    let prompt_title = if prompt_focused {
-        "[TYPING] Message — Enter send · Esc navigation"
+    let prompt_title = if area.width < 80 {
+        if prompt_focused {
+            app.t(
+                "[TYPING] Message · Enter send · Esc nav",
+                "[MENGETIK] Pesan · Enter kirim · Esc nav",
+            )
+        } else {
+            app.t(
+                "[NAV] Message · i/Enter to type",
+                "[NAV] Pesan · i/Enter untuk mengetik",
+            )
+        }
+    } else if prompt_focused {
+        app.t(
+            "[TYPING] Message — Enter send · Esc navigation",
+            "[MENGETIK] Pesan — Enter kirim · Esc navigasi",
+        )
     } else {
-        "[NAVIGATION] Message — press i or Enter to type"
+        app.t(
+            "[NAVIGATION] Message — press i or Enter to type",
+            "[NAVIGASI] Pesan — tekan i atau Enter untuk mengetik",
+        )
     };
     let input_area = rows[2];
     let text_width = (input_area.width.saturating_sub(4) as usize).max(1);
@@ -2014,9 +2943,21 @@ fn draw_agent(frame: &mut Frame, app: &App, area: Rect) {
             Span::styled(
                 fit(
                     &if prompt_focused {
-                        format!("Example (placeholder, not sent): {}", app.example_prompt())
+                        format!(
+                            "{}: {}",
+                            app.t(
+                                "Example (placeholder, not sent)",
+                                "Contoh (placeholder, tidak dikirim)"
+                            ),
+                            app.example_prompt()
+                        )
                     } else {
-                        format!("Press i/Enter to type. Example: {}", app.example_prompt())
+                        format!(
+                            "{}. {}: {}",
+                            app.t("Press i/Enter to type", "Tekan i/Enter untuk mengetik"),
+                            app.t("Example", "Contoh"),
+                            app.example_prompt()
+                        )
                     },
                     text_width,
                 ),
@@ -2074,23 +3015,135 @@ fn draw_sessions(frame: &mut Frame, app: &App, area: Rect) {
             app.sessions.len()
         );
         if rows.is_empty() {
+            let inner_w = list_area.width.saturating_sub(2) as usize;
+            let mut lines: Vec<Line> = Vec::new();
+            if app.sessions.is_empty() {
+                lines.extend(wrap_lines(
+                    app.t("No sessions yet.", "Belum ada sesi."),
+                    inner_w,
+                ));
+                lines.extend(wrap_lines(
+                    app.t("Next: Dashboard (1) — Provider and Scope panels guide setup, then send the first Agent message.", "Berikutnya: Dasbor (1) — panel Provider dan Scope memandu setup, lalu kirim pesan Agent pertama."),
+                    inner_w,
+                ));
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    app.t("What a session is", "Apa itu sesi"),
+                    app.theme.title,
+                )));
+                lines.extend(wrap_lines(
+                    "One Agent conversation/task run with its mode, token usage, tasks, and findings. Sessions are created automatically by your first Agent message, w web scan, or a local audit — there is nothing to create here by hand.",
+                    inner_w,
+                ));
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    "Example (illustration only, not a real session)",
+                    app.theme.title,
+                )));
+                lines.extend(wrap_lines(
+                    "sess_example  first recon          bug-bounty completed tasks=1 findings=0 tok=1234",
+                    inner_w,
+                ));
+                lines.extend(wrap_lines(
+                    "Read it as: id · title · mode · status · task count · finding count · tokens used. Enter opens detail; R resumes in Agent (approvals are never carried over).",
+                    inner_w,
+                ));
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    app.t("Next steps", "Langkah berikutnya"),
+                    app.theme.title,
+                )));
+                lines.extend(wrap_lines(
+                    if app.provider_ready() && app.scope_ready() {
+                        "1. Setup is ready: press 2 (Agent), review the example placeholder, type your authorized target, Enter sends."
+                    } else {
+                        "1. Finish Dashboard setup first (p Provider, s Scope), then press 2 (Agent) for the first task."
+                    },
+                    inner_w,
+                ));
+                lines.extend(wrap_lines(
+                    "2. Or press w on Agent for a guided web scan, a for a local audit. Risky tools ask approval each run.",
+                    inner_w,
+                ));
+                lines.extend(wrap_lines(
+                    "3. Come back here to resume (R), rename (e), archive (A), delete (D, confirm), or export (x). Browsing spends zero tokens.",
+                    inner_w,
+                ));
+            } else {
+                lines.extend(wrap_lines(
+                    app.t(
+                        "No sessions match this filter — press Esc to clear it.",
+                        "Tidak ada sesi cocok filter ini — tekan Esc untuk membersihkan.",
+                    ),
+                    inner_w,
+                ));
+                lines.extend(wrap_lines(
+                    &format!(
+                        "{} session(s) exist; the filter hides all of them. / edits the filter.",
+                        app.sessions.len()
+                    ),
+                    inner_w,
+                ));
+            }
+            draw_lines(frame, app, list_area, &title, lines, 0);
+        } else if list_area.height >= 16 && !app.detail_open {
+            // Summary strip under the list: totals + selected next
+            // action, instead of empty box space under few rows.
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(3), Constraint::Length(6)])
+                .split(list_area);
+            draw_list(
+                frame,
+                app,
+                chunks[0],
+                &title,
+                rows,
+                app.selected[Screen::Sessions.index()],
+            );
+            let inner_w = chunks[1].width.saturating_sub(2) as usize;
+            let tasks: u64 = app.sessions.iter().map(|s| s.task_count).sum();
+            let findings: u64 = app.sessions.iter().map(|s| s.findings_count).sum();
+            let tokens: u64 = app
+                .sessions
+                .iter()
+                .map(|s| s.input_tokens + s.output_tokens)
+                .sum();
+            let archived = app.sessions.iter().filter(|s| s.archived).count();
+            let mut lines: Vec<Line> = Vec::new();
+            lines.extend(wrap_lines(
+                &format!(
+                    "{} session(s) · {} task(s) · {} finding(s) · {} tokens total · {} archived",
+                    app.sessions.len(),
+                    tasks,
+                    findings,
+                    tokens,
+                    archived
+                ),
+                inner_w,
+            ));
+            if let Some(session) = app.selected_session() {
+                lines.extend(wrap_lines(
+                    &format!(
+                        "selected {} ({}, {}): Enter detail · R resume in Agent · e rename · A {} · x export · D delete (confirm)",
+                        sanitize_line(&session.id),
+                        sanitize_line(&session.mode),
+                        sanitize_line(&session.status),
+                        if session.archived { "unarchive" } else { "archive" }
+                    ),
+                    inner_w,
+                ));
+            }
+            lines.extend(wrap_lines(
+                "Resume never carries approvals over; scope is re-checked before network work.",
+                inner_w,
+            ));
             draw_lines(
                 frame,
                 app,
-                list_area,
-                &title,
-                if app.sessions.is_empty() {
-                    vec![
-                        Line::from("No sessions yet."),
-                        Line::from(
-                            "Next: Dashboard (1) — Provider and Scope panels guide setup, then send the first Agent message.",
-                        ),
-                    ]
-                } else {
-                    vec![Line::from(
-                        "No sessions match this filter — press Esc to clear it.",
-                    )]
-                },
+                chunks[1],
+                app.t("Sessions summary", "Ringkasan sesi"),
+                lines,
                 0,
             );
         } else {
@@ -2142,7 +3195,10 @@ fn draw_sessions(frame: &mut Frame, app: &App, area: Rect) {
         match &app.session_detail {
             Some(d) => {
                 lines.push(Line::from(""));
-                lines.push(Line::from(Span::styled("Tasks", app.theme.title)));
+                lines.push(Line::from(Span::styled(
+                    app.t("Tasks", "Task"),
+                    app.theme.title,
+                )));
                 for t in &d.tasks {
                     lines.push(Line::from(format!(
                         "{} {} {}",
@@ -2167,7 +3223,14 @@ fn draw_sessions(frame: &mut Frame, app: &App, area: Rect) {
         lines.push(Line::from(
             "R resume · e rename · A archive · D delete (confirm) · x export bundle; CLI: session …",
         ));
-        draw_lines(frame, app, detail, "Session detail — Esc back", lines, 0);
+        draw_lines(
+            frame,
+            app,
+            detail,
+            app.t("Session detail — Esc back", "Detail sesi — Esc kembali"),
+            lines,
+            0,
+        );
     }
 }
 
@@ -2175,16 +3238,39 @@ fn draw_sessions(frame: &mut Frame, app: &App, area: Rect) {
 /// that are not findings yet, with state/class/signal/next step.
 fn draw_candidates(frame: &mut Frame, app: &App, area: Rect) {
     let inner_w = area.width.saturating_sub(2) as usize;
+    let inner_h = area.height.saturating_sub(2) as usize;
     let mut lines: Vec<Line> = Vec::new();
     if app.candidates.is_empty() {
-        lines.push(Line::from(
+        lines.extend(wrap_lines(
             "none yet — suspicious signals appear here as candidates before they can become findings",
+            inner_w,
+        ));
+        lines.extend(wrap_lines(
+            "next: Agent (2) recon or w web scan; then [ ] picks a candidate and T hands it to Agent for safe testing",
+            inner_w,
         ));
     } else {
-        for candidate in &app.candidates {
-            lines.push(Line::from(fit(
+        // Window keeps the selected candidate visible.
+        let start = if app.candidate_selected >= inner_h.max(1) {
+            app.candidate_selected + 1 - inner_h.max(1)
+        } else {
+            0
+        };
+        for (i, candidate) in app
+            .candidates
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(inner_h.max(1))
+        {
+            let marker = if i == app.candidate_selected {
+                ">"
+            } else {
+                " "
+            };
+            let text = fit(
                 &format!(
-                    "{} [{} / {}] {} — signal: {} · next: {}",
+                    "{marker} {} [{} / {}] {} — signal: {} · next: {}",
                     sanitize_line(&candidate.id),
                     sanitize_line(&candidate.state),
                     sanitize_line(&candidate.class),
@@ -2193,7 +3279,12 @@ fn draw_candidates(frame: &mut Frame, app: &App, area: Rect) {
                     sanitize_line(&candidate.next_step)
                 ),
                 inner_w,
-            )));
+            );
+            lines.push(if i == app.candidate_selected {
+                Line::from(Span::styled(text, app.theme.selected))
+            } else {
+                Line::from(text)
+            });
         }
     }
     draw_lines(
@@ -2201,7 +3292,7 @@ fn draw_candidates(frame: &mut Frame, app: &App, area: Rect) {
         app,
         area,
         &format!(
-            "Candidates — not findings yet ({}; proof required)",
+            "Candidates — not findings yet ({}; proof required; [ ] select · T test in Agent)",
             app.candidates.len()
         ),
         lines,
@@ -2212,8 +3303,11 @@ fn draw_candidates(frame: &mut Frame, app: &App, area: Rect) {
 fn draw_findings(frame: &mut Frame, app: &App, area: Rect) {
     let (list_area, detail_area) = list_detail_areas(area, app.detail_open);
     // Findings list on top, candidates section below it.
-    let (findings_area, candidates_area) = if list_area.height >= 10 {
-        let candidates_h = (list_area.height / 3).clamp(4, 8);
+    let (findings_area, candidates_area) = if list_area.height >= 8 {
+        // Compact terminals still get the candidates strip (the
+        // T test action must stay reachable); 3 rows = border +
+        // selected candidate.
+        let candidates_h = (list_area.height / 3).clamp(3, 8);
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(3), Constraint::Length(candidates_h)])
@@ -2255,15 +3349,20 @@ fn draw_findings(frame: &mut Frame, app: &App, area: Rect) {
                 &title,
                 if app.findings.is_empty() {
                     vec![
-                        Line::from(
+                        Line::from(app.t(
                             "No findings yet — RustySec records findings only with evidence.",
-                        ),
-                        Line::from("Next: Agent (2), w for a web scan, or a for a local audit."),
+                            "Belum ada temuan — RustySec mencatat temuan hanya dengan bukti.",
+                        )),
+                        Line::from(app.t(
+                            "Next: Agent (2), w for a web scan, or a for a local audit.",
+                            "Berikutnya: Agent (2), w untuk web scan, atau a untuk audit lokal.",
+                        )),
                     ]
                 } else {
-                    vec![Line::from(
+                    vec![Line::from(app.t(
                         "No findings match this filter — press Esc to clear it.",
-                    )]
+                        "Tidak ada temuan cocok filter ini — tekan Esc untuk membersihkan.",
+                    ))]
                 },
                 0,
             );
@@ -2394,7 +3493,14 @@ fn draw_findings(frame: &mut Frame, app: &App, area: Rect) {
         lines.push(Line::from(
             "t status · v validate (confirm, intrusive) · x export json; CLI: findings status/validate/prioritize/coverage",
         ));
-        draw_lines(frame, app, detail, "Finding detail — Esc back", lines, 0);
+        draw_lines(
+            frame,
+            app,
+            detail,
+            app.t("Finding detail — Esc back", "Detail temuan — Esc kembali"),
+            lines,
+            0,
+        );
     }
 }
 
@@ -2405,7 +3511,7 @@ fn draw_tools(frame: &mut Frame, app: &App, area: Rect) {
             frame,
             app,
             area,
-            "Tools doctor",
+            app.t("Tools doctor", "Dokter alat"),
             vec![Line::from("probing tool versions… (r refresh)")],
             0,
         ),
@@ -2414,68 +3520,139 @@ fn draw_tools(frame: &mut Frame, app: &App, area: Rect) {
                 // Grouped: ready (built-in + installed) first,
                 // optional missing second (filtered_tools order).
                 let ready = tools.iter().filter(|t| t.available).count();
-                let built_in = tools.iter().filter(|t| t.binary == "built-in").count();
+                let built_in = tools
+                    .iter()
+                    .filter(|t| t.available && tool_is_built_in(t))
+                    .count();
+                let installed_external = ready - built_in;
                 let missing = tools.len() - ready;
-                let (summary_area, tools_area) = if list_area.height >= 12 {
+                // Summary height scales with the terminal: compact
+                // terminals keep the beginner guidance (ready +
+                // first installs) instead of dropping it entirely.
+                let summary_h = if list_area.height >= 18 {
+                    9
+                } else if list_area.height >= 16 {
+                    8
+                } else if list_area.height >= 12 {
+                    6
+                } else if list_area.height >= 9 {
+                    4
+                } else {
+                    0
+                };
+                let (summary_area, tools_area) = if summary_h > 0 {
                     let chunks = Layout::default()
                         .direction(Direction::Vertical)
-                        .constraints([Constraint::Length(7), Constraint::Min(3)])
+                        .constraints([Constraint::Length(summary_h), Constraint::Min(3)])
                         .split(list_area);
                     (Some(chunks[0]), chunks[1])
                 } else {
                     (None, list_area)
                 };
                 if let Some(summary_area) = summary_area {
+                    let inner_w = summary_area.width.saturating_sub(2) as usize;
+                    let beginner_missing: Vec<&str> = ["httpx", "katana", "nuclei"]
+                        .into_iter()
+                        .filter(|binary| tools.iter().any(|t| t.binary == *binary && !t.available))
+                        .collect();
+                    // Beginner emphasis order: start-now, first
+                    // installs, wordlist, and only then the missing
+                    // count. Names/hints are in the list below.
+                    let mut lines: Vec<Line> = Vec::new();
+                    lines.extend(wrap_lines(
+                        &format!(
+                            "READY: {ready} (built-in {built_in} + installed external {installed_external}) · OPTIONAL MISSING: {missing}"
+                        ),
+                        inner_w,
+                    ));
+                    lines.extend(wrap_lines(
+                        "Start now: built-ins + ready tools already work — Agent (2), w web scan (default pipeline), a local audit. You do not need every tool installed.",
+                        inner_w,
+                    ));
+                    if beginner_missing.is_empty() {
+                        lines.extend(wrap_lines(
+                            "Beginner tools ready: httpx (probing), katana (crawling), nuclei (template checks).",
+                            inner_w,
+                        ));
+                    } else {
+                        lines.extend(wrap_lines(
+                            &format!(
+                                "Beginner recommendation: install {} first — httpx probing, katana crawling, nuclei template checks. Enter on a row shows its install hint; RustySec never auto-installs.",
+                                beginner_missing.join(", ")
+                            ),
+                            inner_w,
+                        ));
+                    }
+                    lines.extend(wrap_lines(
+                        app.tools_wordlist.as_deref().unwrap_or(
+                            app.t("Fuzzing requires ffuf + SecLists (sudo apt install seclists ffuf) or a custom wordlist.", "Fuzzing butuh ffuf + SecLists (sudo apt install seclists ffuf) atau wordlist kustom."),
+                        ),
+                        inner_w,
+                    ));
+                    lines.extend(wrap_lines(
+                        &format!(
+                            "Missing optional tools ({missing}) are okay — ignore them until a task needs one; they are listed below the READY rows."
+                        ),
+                        inner_w,
+                    ));
                     draw_lines(
                         frame,
                         app,
                         summary_area,
-                        "Tools — ready vs optional",
-                        vec![
-                            Line::from(format!(
-                                "READY: {ready} (built-in {built_in} + installed external {}) · OPTIONAL MISSING: {missing}",
-                                ready - built_in.min(ready)
-                            )),
-                            Line::from(
-                                "Beginner recommendation: install httpx, katana, and nuclei first — they cover probing, crawling, and template checks.",
-                            ),
-                            Line::from(
-                                "Missing optional tools are okay and never auto-installed; built-ins keep working.",
-                            ),
-                            Line::from(sanitize_line(
-                                app.tools_wordlist.as_deref().unwrap_or(
-                                    "Fuzzing requires ffuf + SecLists (sudo apt install seclists ffuf) or a custom wordlist.",
-                                ),
-                            )),
-                            Line::from(
-                                "New users: install SecLists before fuzzing; RustySec has no bundled wordlist and never downloads one.",
-                            ),
-                        ],
+                        app.t(
+                            "Tools — ready first, optional later",
+                            "Alat — siap dulu, opsional nanti",
+                        ),
+                        lines,
                         0,
                     );
                 }
+                let tools_inner_w = tools_area.width.saturating_sub(2) as usize;
                 let rows: Vec<Line> = app
                     .filtered_tools()
                     .iter()
                     .map(|&i| {
                         let t = &tools[i];
-                        Line::from(format!(
-                            "{:<16} {:<16} {:<10} {:<16} {:<16} {}",
-                            if t.available {
-                                if t.binary == "built-in" {
-                                    "READY built-in"
-                                } else {
-                                    "READY installed"
-                                }
+                        let status = if t.available {
+                            if tool_is_built_in(t) {
+                                "READY built-in"
                             } else {
-                                "OPTIONAL missing"
-                            },
-                            sanitize_line(&t.tool),
-                            sanitize_line(&t.binary),
-                            sanitize_line(&t.risk_class),
-                            sanitize_line(&t.cache_class),
-                            sanitize_line(&t.availability)
-                        ))
+                                "READY installed"
+                            }
+                        } else {
+                            "OPTIONAL missing"
+                        };
+                        // Fixed column widths sized to the longest
+                        // catalog values (tool 19, binary
+                        // "typed transform (native)" 24, risk 15)
+                        // so columns line up on every row. The
+                        // availability label only appears when it
+                        // adds information beyond the status word
+                        // (too old / not configured / probe failed).
+                        let extra = if matches!(t.availability.as_str(), "built-in" | "missing")
+                            || t.availability.starts_with("available")
+                        {
+                            String::new()
+                        } else {
+                            format!(" · {}", sanitize_line(&t.availability))
+                        };
+                        if tools_inner_w >= 102 {
+                            Line::from(format!(
+                                "{status:<16} {:<20} {:<24} {:<16} {}{extra}",
+                                sanitize_line(&t.tool),
+                                sanitize_line(&t.binary),
+                                sanitize_line(&t.risk_class),
+                                sanitize_line(&t.cache_class),
+                            ))
+                        } else {
+                            // Narrow: status + tool + risk stay
+                            // aligned; binary/cache live in detail.
+                            Line::from(format!(
+                                "{status:<16} {:<20} {}{extra}",
+                                sanitize_line(&t.tool),
+                                sanitize_line(&t.risk_class),
+                            ))
+                        }
                     })
                     .collect();
                 if rows.is_empty() {
@@ -2485,9 +3662,9 @@ fn draw_tools(frame: &mut Frame, app: &App, area: Rect) {
                         tools_area,
                         "Tools doctor (r re-probe, Enter detail)",
                         vec![
-                            Line::from("No tools match this filter — press Esc to clear it."),
+                            Line::from(app.t("No tools match this filter — press Esc to clear it.", "Tidak ada alat cocok filter ini — tekan Esc untuk membersihkan.")),
                             Line::from(
-                                "Missing optional tools are okay; RustySec never auto-installs them.",
+                                app.t("Missing optional tools are okay; RustySec never auto-installs them.", "Tool opsional yang hilang tidak apa; RustySec tidak pernah menginstal otomatis."),
                             ),
                         ],
                         0,
@@ -2497,7 +3674,7 @@ fn draw_tools(frame: &mut Frame, app: &App, area: Rect) {
                         frame,
                         app,
                         tools_area,
-                        "Tools doctor — READY first, OPTIONAL missing below (r re-probe, Enter detail)",
+                        app.t("Tools doctor — READY first, OPTIONAL missing below (r re-probe, Enter detail)", "Dokter alat — SIAP dulu, OPSIONAL hilang di bawah (r probe ulang, Enter detail)"),
                         rows,
                         app.selected[Screen::Tools.index()],
                     );
@@ -2522,9 +3699,19 @@ fn draw_tools(frame: &mut Frame, app: &App, area: Rect) {
                         "hint: {}",
                         sanitize_line(&t.install_hint)
                     )));
-                    lines.push(Line::from("RustySec never auto-installs tools (SEC-12)."));
+                    lines.push(Line::from(app.t(
+                        "RustySec never auto-installs tools (SEC-12).",
+                        "RustySec tidak pernah menginstal tool otomatis (SEC-12).",
+                    )));
                 }
-                draw_lines(frame, app, detail, "Tool detail — Esc back", lines, 0);
+                draw_lines(
+                    frame,
+                    app,
+                    detail,
+                    app.t("Tool detail — Esc back", "Detail alat — Esc kembali"),
+                    lines,
+                    0,
+                );
             }
         }
     }
@@ -2544,9 +3731,10 @@ fn draw_scope(frame: &mut Frame, app: &App, area: Rect) {
                 ));
             }
             lines.push(Line::from("No scope file loaded (--scope, [scope] scope_file, or security.default_scope_path)."));
-            lines.push(Line::from(
+            lines.push(Line::from(app.t(
                 "Network-active work without a declared scope is blocked by the gate.",
-            ));
+                "Pekerjaan network-active tanpa scope terdeklarasi diblokir gate.",
+            )));
             lines.push(Line::from(format!(
                 "Press s for Scope Setup — create {} without writing TOML by hand.",
                 app.scope_path
@@ -2603,12 +3791,15 @@ fn draw_scope(frame: &mut Frame, app: &App, area: Rect) {
                 }
             )));
             lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled("Allowlist", app.theme.title)));
+            lines.push(Line::from(Span::styled(
+                app.t("Allowlist", "Allowlist"),
+                app.theme.title,
+            )));
             for entry in &s.allowlist {
                 lines.push(Line::from(format!("  {}", sanitize_line(entry))));
             }
             lines.push(Line::from(Span::styled(
-                "Exclusions (always win)",
+                app.t("Exclusions (always win)", "Exclusions (selalu menang)"),
                 app.theme.title,
             )));
             if s.exclusions.is_empty() {
@@ -2642,7 +3833,10 @@ fn draw_scope(frame: &mut Frame, app: &App, area: Rect) {
         frame,
         app,
         area,
-        "Scope viewer + matcher test",
+        app.t(
+            "Scope viewer + matcher test",
+            "Penampil scope + uji matcher",
+        ),
         lines,
         app.scroll[Screen::Scope.index()],
     );
@@ -2650,58 +3844,143 @@ fn draw_scope(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_report(frame: &mut Frame, app: &App, area: Rect) {
     let r = &app.report;
-    let mut lines: Vec<Line> = vec![Line::from(format!(
-        "type={} format={} size={} bytes findings={}{} (t type, f format, x export, r refresh)",
-        sanitize_line(&r.report_type),
-        sanitize_line(&r.format),
-        r.size_bytes,
-        r.findings_total,
-        if r.truncated {
-            format!(" truncated of {}", r.total_matching)
-        } else {
-            String::new()
-        }
-    ))];
+    let inner_w = area.width.saturating_sub(2) as usize;
+    let mut lines: Vec<Line> = Vec::new();
+    lines.extend(wrap_lines(
+        &format!(
+            "type={} format={} size={} bytes findings={}{} (t type, f format, x export, r refresh)",
+            sanitize_line(&r.report_type),
+            sanitize_line(&r.format),
+            r.size_bytes,
+            r.findings_total,
+            if r.truncated {
+                format!(" truncated of {}", r.total_matching)
+            } else {
+                String::new()
+            }
+        ),
+        inner_w,
+    ));
     match &r.redaction_gate {
-        Some(class) => lines.push(Line::from(Span::styled(
-            format!("REDACTION GATE: {class} pattern present — export would block (D8-12)"),
-            app.theme.error,
-        ))),
+        Some(class) => lines.extend(wrap_lines(
+            &format!("REDACTION GATE: {class} pattern present — export would block (D8-12)"),
+            inner_w,
+        )),
         None => lines.push(Line::from(Span::styled(
             "redaction gate: clean",
             app.theme.ok,
         ))),
     }
     for e in &r.completeness_errors {
-        lines.push(Line::from(Span::styled(
-            format!("completeness error: {}", sanitize_line(e)),
-            app.theme.error,
-        )));
-    }
-    for w in &r.completeness_warnings {
-        lines.push(Line::from(Span::styled(
-            format!("completeness warning: {}", sanitize_line(w)),
-            app.theme.warn,
-        )));
-    }
-    if r.findings_total == 0 {
-        lines.push(Line::from(
-            "No findings to report yet — run Agent (2), w web scan, or a local audit first; then press r here.",
+        lines.extend(wrap_lines(
+            &format!("completeness error: {}", sanitize_line(e)),
+            inner_w,
         ));
     }
-    lines.push(Line::from(
+    for w in &r.completeness_warnings {
+        lines.extend(wrap_lines(
+            &format!("completeness warning: {}", sanitize_line(w)),
+            inner_w,
+        ));
+    }
+    // Concrete next steps for the state on screen, before the
+    // preview — not generic advice.
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        app.t("Next steps", "Langkah berikutnya"),
+        app.theme.title,
+    )));
+    let mut steps: Vec<String> = Vec::new();
+    if let Some(class) = &r.redaction_gate {
+        steps.push(format!(
+            "Do not export or share yet: a {class} secret pattern is in the report and x export will block. Remove/rotate the exposed secret at its source, fix the finding detail, then press r to re-check the gate."
+        ));
+    }
+    if !r.completeness_errors.is_empty() {
+        steps.push(
+            "Fix completeness errors first: Findings (4) → Enter detail → t status with evidence/proof, or v validate for a safe re-probe; then r here to rebuild the preview."
+                .to_string(),
+        );
+    } else if !r.completeness_warnings.is_empty() {
+        steps.push(
+            "Review completeness warnings above; add evidence/proof in Findings (4) if a warning would weaken the report, then r to refresh."
+                .to_string(),
+        );
+    }
+    if r.findings_total == 0 {
+        steps.push(
+            app.t("No findings to report yet — run Agent (2), w web scan, or a local audit first; then press r here.", "Belum ada temuan untuk dilaporkan — jalankan Agent (2), w web scan, atau audit lokal dulu; lalu tekan r di sini.")
+                .to_string(),
+        );
+        if !app.candidates.is_empty() {
+            steps.push(format!(
+                "{} candidate(s) are waiting in Findings (4): [ ] selects one, T hands it to Agent for safe testing (not sent until you press Enter; approvals still ask).",
+                app.candidates.len()
+            ));
+        }
+        steps.push(
+            app.t("Candidates are not findings: only evidence-backed, validated results belong in a report.", "Kandidat bukan temuan: hanya hasil terbukti dan tervalidasi yang masuk laporan.")
+                .to_string(),
+        );
+    } else {
+        let mut by_sev: BTreeMap<String, u64> = BTreeMap::new();
+        for f in &app.findings {
+            *by_sev.entry(f.severity.clone()).or_default() += 1;
+        }
+        if !by_sev.is_empty() {
+            steps.push(format!(
+                "Review the preview below (j/k scroll): {} finding(s) loaded — {}.",
+                app.findings.len(),
+                by_sev
+                    .iter()
+                    .map(|(k, v)| format!("{}={v}", sanitize_line(k)))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ));
+        } else {
+            steps.push("Review the preview below (j/k scroll) before exporting.".to_string());
+        }
+        if r.truncated {
+            steps.push(format!(
+                "Preview is truncated ({} of {} matching): export still uses the report cap — narrow with t type, or export findings JSON from Findings (4) x for the full list.",
+                r.findings_total, r.total_matching
+            ));
+        }
+        if r.redaction_gate.is_none() && r.completeness_errors.is_empty() {
+            steps.push(format!(
+                "Ready to export: t cycles type (now {}), f cycles format (now {}), x exports to a path you confirm (atomic 0600 + audit + redaction gate).",
+                sanitize_line(&r.report_type),
+                sanitize_line(&r.format)
+            ));
+            steps.push(
+                "After export, submit through the program's own channel yourself — RustySec never submits for you. Keep the exported file private; it contains target data."
+                    .to_string(),
+            );
+        }
+    }
+    for (i, step) in steps.iter().enumerate() {
+        lines.extend(wrap_lines(&format!("{}. {step}", i + 1), inner_w));
+    }
+    lines.push(Line::from(""));
+    lines.extend(wrap_lines(
         "preview (x export via Phase 8 path: atomic 0600 + audit + redaction gate; CLI: report):",
+        inner_w,
     ));
     lines.push(Line::from(""));
     // Cap preview lines in memory/render; size above is exact.
+    // Preview lines wrap to the panel width: a long summary line
+    // must never clip at the border (exported file is unchanged).
     for line in sanitize_text(&r.text).lines().take(2_000) {
-        lines.push(Line::from(sanitize_line(line)));
+        lines.extend(wrap_lines(&sanitize_line(line), inner_w));
     }
     draw_lines(
         frame,
         app,
         area,
-        "Report preview (deterministic, zero LLM calls)",
+        app.t(
+            "Report preview (deterministic, zero LLM calls)",
+            "Pratinjau laporan (deterministik, nol panggilan LLM)",
+        ),
         lines,
         app.scroll[Screen::Report.index()],
     );
@@ -2730,98 +4009,153 @@ fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
     let rect = centered(area, 86, 92);
     let q = app.keymap.key_for(crate::keys::Action::Quit).unwrap_or('q');
     let lines = vec![
-        Line::from("START HERE: Dashboard Enter follows 1 Provider → 2 Scope → 3 First target."),
-        Line::from("s always means Scope Setup, except inside the approval modal (s = session)."),
+        Line::from(app.t("START HERE: Dashboard Enter follows 1 Provider → 2 Scope → 3 First target.", "MULAI DI SINI: Enter di Dasbor mengikuti 1 Provider → 2 Scope → 3 Target pertama.")),
+        Line::from(app.t("s always means Scope Setup, except inside the approval modal (s = session).", "s selalu berarti Scope Setup, kecuali di modal persetujuan (s = sesi).")),
         Line::from(
-            "Found scope inactive: Enter/e activates, s setup. Example = placeholder; Ctrl-A/E/U/K edit.",
+            app.t("Found scope inactive: Enter/e activates, s setup. Example = placeholder; Ctrl-A/E/U/K edit.", "Scope ditemukan tidak aktif: Enter/e mengaktifkan, s setup. Contoh = placeholder; Ctrl-A/E/U/K edit."),
         ),
         Line::from(
-            "Agent input: [TYPING] letters go to the message; [NAVIGATION] letters are shortcuts.",
+            app.t("Agent input: [TYPING] letters go to the message; [NAVIGATION] letters are shortcuts.", "Input Agent: [MENGETIK] huruf masuk ke pesan; [NAVIGASI] huruf adalah shortcut."),
         ),
-        Line::from("1-9 / Tab / Shift-Tab   switch screen (incl. Auth, Engage)"),
-        Line::from("j/k, arrows             move / scroll"),
-        Line::from("d/u, PgUp/PgDn          page down/up"),
-        Line::from("g/G, Home/End           top/bottom"),
-        Line::from("/                       filter list (Sessions/Findings/Tools)"),
-        Line::from("Enter                   detail / focus input"),
-        Line::from("Esc                     back one level"),
-        Line::from("r                       refresh (no polling); spinner = task/action running"),
-        Line::from("t / f / x               report type / format / export (Report)"),
-        Line::from("Agent: i/Enter type/send · Esc nav · w web scan · a audit · s scope · Ctrl-O"),
-        Line::from("Sessions: R resume e rename A archive D delete x export"),
-        Line::from("Findings: t status (Tab cycle) v validate (confirm) x export json"),
-        Line::from("Auth: labels/expiry only; D forget (confirm); add via CLI `auth add`"),
-        Line::from("Engage: coverage/budget/intent queue/chains; Enter proof viewer;"),
+        Line::from(app.t("1-9 / Tab / Shift-Tab   switch screen (incl. Auth, Engage)", "1-9 / Tab / Shift-Tab   pindah layar (termasuk Auth, Hunt)")),
+        Line::from(app.t("j/k, arrows             move / scroll", "j/k, panah              gerak / gulir")),
+        Line::from(app.t("d/u, PgUp/PgDn          page down/up", "d/u, PgUp/PgDn          halaman bawah/atas")),
+        Line::from(app.t("g/G, Home/End           top/bottom", "g/G, Home/End           atas/bawah")),
+        Line::from(app.t("/                       filter list (Sessions/Findings/Tools)", "/                       filter daftar (Sesi/Temuan/Alat)")),
+        Line::from(app.t("Enter                   detail / focus input", "Enter                   detail / fokus input")),
+        Line::from(app.t("Esc                     back one level", "Esc                     kembali satu level")),
+        Line::from(app.t("r                       refresh (no polling); spinner = task/action running", "r                       muat ulang (tanpa polling); spinner = task/aksi berjalan")),
+        Line::from(app.t("t / f / x               report type / format / export (Report)", "t / f / x               tipe laporan / format / ekspor (Laporan)")),
+        Line::from(app.t("Agent: i/Enter type · w web scan · a audit · s scope · Ctrl-O details", "Agent: i/Enter ketik · w web scan · a audit · s scope · Ctrl-O detail")),
+        Line::from(app.t("Sessions: R resume e rename A archive D delete x export", "Sesi: R lanjutkan e ganti nama A arsip D hapus x ekspor")),
+        Line::from(app.t("Findings: t status · v validate · x export · [ ] candidate · T test", "Temuan: t status · v validasi · x ekspor · [ ] kandidat · T uji")),
+        Line::from(app.t("Auth: labels/expiry only; D forget (confirm); add via CLI `auth add`", "Auth: hanya label/kedaluwarsa; D lupakan (konfirmasi); tambah via CLI `auth add`")),
+        Line::from(app.t("Engage: n create from active scope (s scope first, e activate found);", "Hunt: n buat dari scope aktif (s scope dulu, e aktifkan yang ditemukan);")),
+        Line::from(app.t("        Enter proof viewer / create wizard; coverage/intents/chains;", "        Enter penampil proof / wizard buat; coverage/intent/chain;")),
         Line::from(
-            "        A approve intent S skip (confirm; intrusive still approve-each); [ ] switch engagement",
-        ),
-        Line::from(
-            "        c/x/l interest pause; p pushback; D deep-coverage; X decline (confirm)",
+            app.t("        A approve intent S skip (confirm; intrusive still approve-each); [ ] switch engagement", "        A setujui intent S lewati (konfirmasi; intrusive tetap approve-each); [ ] pindah engagement"),
         ),
         Line::from(
-            "Web scan form (w): no tools selected = default pipeline; Tab tools -> auth label",
+            app.t("        c/x/l interest pause; p pushback; D deep-coverage; X decline (confirm)", "        c/x/l jeda minat; p pushback; D deep-coverage; X tolak (konfirmasi)"),
         ),
-        Line::from("Dashboard: Enter next/activate found scope · e use found · p Provider Setup"),
-        Line::from("Provider presets: Alt+1 Groq Alt+2 OpenAI Alt+3 OpenRouter Alt+4 Ollama"),
         Line::from(
-            "Dashboard/Scope/Agent: s Scope Setup (5 steps, preview+diff, Enter save, Esc back)",
+            app.t("Web scan form (w): no tools selected = default pipeline; Tab tools -> auth label", "Form web scan (w): tanpa tool terpilih = pipeline default; Tab tool -> label auth"),
         ),
-        Line::from("Esc/Ctrl-C              cancel running task; again to exit"),
-        Line::from(format!("{q}                       quit (idle)")),
-        Line::from("Ctrl-C                  quit (idle); cancel task; deny in modal"),
-        Line::from("Approval modal (fixed keys, not rebindable):"),
-        Line::from("  y once · s session (only if offered) · n/Esc deny · a abort · v full args"),
-        Line::from("  Enter/Space never approve; paste and mouse cannot approve;"),
-        Line::from("  keys arm 300 ms after the modal opens; focus starts on Deny."),
-        Line::from("Browsing spends zero tokens; provider built only on submit."),
+        Line::from(app.t("Dashboard: Enter next/activate found scope · e use found · p Provider Setup", "Dasbor: Enter lanjut/aktifkan scope ditemukan · e pakai · p Provider Setup")),
+        Line::from(app.t("Provider presets: Alt+1 Groq Alt+2 OpenAI Alt+3 OpenRouter Alt+4 Ollama", "Preset provider: Alt+1 Groq Alt+2 OpenAI Alt+3 OpenRouter Alt+4 Ollama")),
         Line::from(
-            "CLI parity: usage / chat / session / findings / tools doctor / report / graph chains|prioritize / intent.",
+            app.t("Dashboard/Scope/Agent: s Scope Setup (5 steps, preview+diff, Enter save, Esc back)", "Dasbor/Scope/Agent: s Scope Setup (5 langkah, pratinjau+diff, Enter simpan, Esc kembali)"),
+        ),
+        Line::from(app.t("Esc/Ctrl-C              cancel running task; again to exit", "Esc/Ctrl-C              batalkan task berjalan; sekali lagi keluar")),
+        Line::from(format!("{q}                       {}", app.t("quit (idle)", "keluar (diam)"))),
+        Line::from(app.t("Ctrl-C                  quit (idle); cancel task; deny in modal", "Ctrl-C                  keluar (diam); batalkan task; tolak di modal")),
+        Line::from(app.t("Approval modal (fixed keys, not rebindable):", "Modal persetujuan (tombol tetap, tidak bisa diubah):")),
+        Line::from(app.t("  y once · s session (only if offered) · n/Esc deny · a abort · v full args", "  y sekali · s sesi (hanya jika ditawarkan) · n/Esc tolak · a abort · v args penuh")),
+        Line::from(app.t("  Enter/Space never approve; paste and mouse cannot approve;", "  Enter/Space tidak pernah menyetujui; paste dan mouse tidak bisa menyetujui;")),
+        Line::from(app.t("  keys arm 300 ms after the modal opens; focus starts on Deny.", "  tombol aktif 300 ms setelah modal terbuka; fokus mulai di Tolak.")),
+        Line::from(app.t("Browsing spends zero tokens; provider built only on submit.", "Browsing nol token; provider dibuat hanya saat submit.")),
+        Line::from(
+            app.t("CLI parity: usage / chat / session / findings / tools doctor / report / graph chains|prioritize / intent.", "Paritas CLI: usage / chat / session / findings / tools doctor / report / graph chains|prioritize / intent."),
         ),
         Line::from(""),
-        Line::from("j/k or ↑↓ scroll help · Esc or ? closes help."),
+        Line::from(app.t("j/k or ↑↓ scroll help · Esc or ? closes help.", "j/k atau ↑↓ gulir bantuan · Esc atau ? menutup bantuan.")),
     ];
     let inner_h = rect.height.saturating_sub(2) as usize;
     let visible = window(&lines, app.help_scroll, inner_h);
     frame.render_widget(Clear, rect);
     frame.render_widget(
         Paragraph::new(visible)
-            .block(block(app, "Help — j/k scroll"))
+            .block(block(
+                app,
+                app.t("Help — j/k scroll", "Bantuan — j/k gulir"),
+            ))
             .wrap(Wrap { trim: false }),
         rect,
     );
 }
 
-fn risk_meaning(risk: &str) -> &'static str {
+fn risk_meaning(lang: crate::i18n::UiLanguage, risk: &str) -> &'static str {
     match risk {
-        "read-only" => "reads local data, no network",
-        "network-passive" => "queries third parties about the target",
-        "network-active" => "sends traffic to the target",
-        "intrusive" => "intrusive validation; approval every run, never session-approved",
-        "filesystem-write" => "writes files; approval every run",
-        "shell-template" => "allowlisted read-only shell template",
-        _ => "see CLI approval prompt",
+        "read-only" => lang.pick(
+            "reads local data, no network",
+            "membaca data lokal, tanpa jaringan",
+        ),
+        "network-passive" => lang.pick(
+            "queries third parties about the target",
+            "bertanya ke pihak ketiga soal target",
+        ),
+        "network-active" => lang.pick("sends traffic to the target", "mengirim trafik ke target"),
+        "intrusive" => lang.pick(
+            "intrusive validation; approval every run, never session-approved",
+            "validasi intrusive; persetujuan tiap jalan, tidak pernah sesi",
+        ),
+        "filesystem-write" => lang.pick(
+            "writes files; approval every run",
+            "menulis file; persetujuan tiap jalan",
+        ),
+        "shell-template" => lang.pick(
+            "allowlisted read-only shell template",
+            "template shell read-only yang diizinkan",
+        ),
+        _ => lang.pick("see CLI approval prompt", "lihat prompt persetujuan CLI"),
     }
 }
 
-fn risk_impact(risk: &str) -> &'static str {
+fn risk_impact(lang: crate::i18n::UiLanguage, risk: &str) -> &'static str {
     match risk {
-        "read-only" => "no network traffic and no intended change",
-        "network-passive" => "third parties are queried; no direct target traffic",
-        "network-active" => "target gets traffic; may log/rate-limit it",
-        "intrusive" => "may trigger defenses or change test state",
-        "filesystem-write" => "local files may be created or changed",
-        "shell-template" => "allowlisted local command runs",
-        _ => "review the exact arguments before deciding",
+        "read-only" => lang.pick(
+            "no network traffic and no intended change",
+            "tanpa trafik jaringan dan tanpa perubahan yang disengaja",
+        ),
+        "network-passive" => lang.pick(
+            "third parties are queried; no direct target traffic",
+            "pihak ketiga ditanya; tanpa trafik langsung ke target",
+        ),
+        "network-active" => lang.pick(
+            "target gets traffic; may log/rate-limit it",
+            "target menerima trafik; mungkin mencatat/rate-limit",
+        ),
+        "intrusive" => lang.pick(
+            "may trigger defenses or change test state",
+            "bisa memicu pertahanan atau mengubah state uji",
+        ),
+        "filesystem-write" => lang.pick(
+            "local files may be created or changed",
+            "file lokal bisa dibuat atau diubah",
+        ),
+        "shell-template" => lang.pick(
+            "allowlisted local command runs",
+            "perintah lokal yang diizinkan berjalan",
+        ),
+        _ => lang.pick(
+            "review the exact arguments before deciding",
+            "tinjau argumen persisnya sebelum memutuskan",
+        ),
     }
 }
 
-fn scope_meaning(verdict: &str) -> &'static str {
+fn scope_meaning(lang: crate::i18n::UiLanguage, verdict: &str) -> &'static str {
     match verdict {
-        "in-scope" => "target is inside the declared allowlist",
-        "out-of-scope" => "target is outside the declared allowlist",
-        "excluded" => "target is explicitly excluded; exclusions win",
-        "no-scope-required" => "this local action does not need a network scope",
-        _ => "review scope before deciding",
+        "in-scope" => lang.pick(
+            "target is inside the declared allowlist",
+            "target di dalam allowlist terdeklarasi",
+        ),
+        "out-of-scope" => lang.pick(
+            "target is outside the declared allowlist",
+            "target di luar allowlist terdeklarasi",
+        ),
+        "excluded" => lang.pick(
+            "target is explicitly excluded; exclusions win",
+            "target eksplisit dikecualikan; exclusions menang",
+        ),
+        "no-scope-required" => lang.pick(
+            "this local action does not need a network scope",
+            "aksi lokal ini tidak butuh scope jaringan",
+        ),
+        _ => lang.pick(
+            "review scope before deciding",
+            "tinjau scope sebelum memutuskan",
+        ),
     }
 }
 
@@ -2837,51 +4171,67 @@ fn draw_approval(frame: &mut Frame, app: &App, area: Rect) {
     let arg_lines: Vec<&str> = args.lines().collect();
     let target = sanitize_line(req.target.as_deref().unwrap_or("(local)"));
     let summary = format!(
-        "Decision: allow {} ({}) on {}? Impact: {}.",
+        "{}: {} {} ({}) {} {}? {}: {}.",
+        app.t("Decision", "Keputusan"),
+        app.t("allow", "izinkan"),
         sanitize_line(&req.tool),
         req.risk_class.as_str(),
+        app.t("on", "pada"),
         target,
-        risk_impact(req.risk_class.as_str())
+        app.t("Impact", "Dampak"),
+        risk_impact(app.lang, req.risk_class.as_str())
     );
     let mut lines: Vec<Line> = vec![
         Line::from(Span::styled(
-            "Approval required — default is DENY",
+            app.t(
+                "Approval required — default is DENY",
+                "Persetujuan dibutuhkan — default TOLAK",
+            ),
             app.theme.warn,
         )),
         Line::from(Span::styled(
             fit(&summary, rect.width.saturating_sub(2) as usize),
             app.theme.title,
         )),
-        Line::from("If unsure, press n. Approving once does not widen scope."),
+        Line::from(app.t(
+            "If unsure, press n. Approving once does not widen scope.",
+            "Jika ragu, tekan n. Menyetujui sekali tidak memperluas scope.",
+        )),
         Line::from(format!("tool: {}", sanitize_line(&req.tool))),
         Line::from(format!(
-            "risk: {} ({})",
+            "{}: {} ({})",
+            app.t("risk", "risiko"),
             req.risk_class.as_str(),
-            risk_meaning(req.risk_class.as_str())
+            risk_meaning(app.lang, req.risk_class.as_str())
         )),
-        Line::from(format!("target: {target}")),
+        Line::from(format!("{}: {target}", app.t("target", "target"))),
         Line::from(format!(
-            "scope verdict: {} ({})",
+            "{}: {} ({})",
+            app.t("scope verdict", "putusan scope"),
             req.scope_verdict.as_str(),
-            scope_meaning(req.scope_verdict.as_str())
+            scope_meaning(app.lang, req.scope_verdict.as_str())
         )),
         Line::from(format!(
             "cache: {}",
             if req.cached {
-                "cached result"
+                app.t("cached result", "hasil cache")
             } else {
-                "fresh execution"
+                app.t("fresh execution", "eksekusi baru")
             }
         )),
         Line::from(format!(
-            "session tokens so far: {}{}",
+            "{}: {}{}",
+            app.t("session tokens so far", "token sesi sejauh ini"),
             req.session_tokens,
             prompt
                 .budget_remaining
-                .map(|b| format!(" · task budget remaining: {b}"))
+                .map(|b| format!(
+                    " · {}: {b}",
+                    app.t("task budget remaining", "sisa budget task")
+                ))
                 .unwrap_or_default()
         )),
-        Line::from("args (redacted):"),
+        Line::from(app.t("args (redacted):", "args (teredaksi):")),
     ];
     // Show as many arg lines as fit; truncation is disclosed, never
     // silent. `v` opens the full scrollable view (§7.2).
@@ -2929,25 +4279,34 @@ fn draw_approval(frame: &mut Frame, app: &App, area: Rect) {
         }
     };
     lines.push(Line::from(vec![
-        choice("y once", ApprovalChoice::Once, true),
-        choice("s session", ApprovalChoice::Session, prompt.session_offered),
-        choice("n deny", ApprovalChoice::Deny, true),
-        choice("a abort", ApprovalChoice::Abort, true),
+        choice(app.t("y once", "y sekali"), ApprovalChoice::Once, true),
+        choice(
+            app.t("s session", "s sesi"),
+            ApprovalChoice::Session,
+            prompt.session_offered,
+        ),
+        choice(app.t("n deny", "n tolak"), ApprovalChoice::Deny, true),
+        choice(app.t("a abort", "a abort"), ApprovalChoice::Abort, true),
     ]));
     lines.push(Line::from(
-        "Enter/Space never approve · paste/mouse cannot approve · keys arm 300 ms after open · v full args",
+        app.t("Enter/Space never approve · paste/mouse cannot approve · keys arm 300 ms after open · v full args", "Enter/Space tidak pernah menyetujui · paste/mouse tidak bisa menyetujui · tombol aktif 300 ms setelah terbuka · v args penuh"),
     ));
     let queued = app.approval_queue_count();
     if queued > 0 {
-        lines.push(Line::from(format!("{queued} more approval(s) queued")));
+        lines.push(Line::from(format!(
+            "{queued} {}",
+            app.t("more approval(s) queued", "persetujuan lagi antre")
+        )));
     }
     if app.approval_timeout_secs > 0 {
         lines.push(Line::from(format!(
-            "auto-deny after {}s without a decision",
-            app.approval_timeout_secs
+            "{} {}s {}",
+            app.t("auto-deny after", "tolak otomatis setelah"),
+            app.approval_timeout_secs,
+            app.t("without a decision", "tanpa keputusan")
         )));
     }
-    let title = format!(" Approval #{} ", prompt.id);
+    let title = format!(" {} #{} ", app.t("Approval", "Persetujuan"), prompt.id);
     let modal_block = Block::default()
         .borders(Borders::ALL)
         .border_style(app.theme.modal_border)
@@ -3043,64 +4402,122 @@ fn draw_provider_form(frame: &mut Frame, app: &App, area: Rect) {
         let key_display = if form.api_key.is_empty() {
             if p.key_set() {
                 format!(
-                    "•••••••• (saved via {}; leave empty to keep, type to replace)",
-                    p.key_source
+                    "•••••••• ({} {}; {})",
+                    app.t("saved via", "tersimpan via"),
+                    p.key_source,
+                    app.t(
+                        "leave empty to keep, type to replace",
+                        "kosongkan untuk tetap, ketik untuk ganti"
+                    )
                 )
             } else {
-                "(paste or type your API key)".to_string()
+                app.t(
+                    "(paste or type your API key)",
+                    "(tempel atau ketik API key kamu)",
+                )
+                .to_string()
             }
         } else if form.show_key {
             sanitize_line(&form.api_key)
         } else {
             "•".repeat(form.api_key.chars().count().min(32))
         };
-        lines.push(Line::from(Span::styled(
-            "Step 1/2 — endpoint + API key. Models are fetched from the provider next; the key goes ONLY to the separate credential file (0600)",
-            app.theme.title,
-        )));
-        lines.push(Line::from(fit(
-            &format!(
-                "config: {} · credentials: {} · {} env overrides the file",
-                p.config_path, p.credential_path, p.api_key_env
-            ),
+        let compact_wizard = inner_w < 90;
+        lines.extend(wrap_styled_lines(
+            if compact_wizard {
+                app.t("Step 1/2 — endpoint + API key (key → credential file 0600 only)", "Langkah 1/2 — endpoint + API key (key → file kredensial 0600 saja)")
+            } else {
+                app.t("Step 1/2 — endpoint + API key. Models are fetched from the provider next; the key goes ONLY to the separate credential file (0600)", "Langkah 1/2 — endpoint + API key. Model diambil dari provider berikutnya; key HANYA ke file kredensial terpisah (0600)")
+            },
             inner_w,
-        )));
-        lines.push(Line::from(Span::styled(
-            "Presets (Alt+1..4 or Shift-Tab cycles; fills endpoint only, never a key):",
             app.theme.title,
-        )));
+        ));
+        if compact_wizard {
+            lines.extend(wrap_lines(
+                &format!(
+                    "{}: {} · {} {}",
+                    app.t("credentials", "kredensial"),
+                    p.credential_path,
+                    p.api_key_env,
+                    app.t("env overrides", "env mengalahkan")
+                ),
+                inner_w,
+            ));
+        } else {
+            lines.extend(wrap_lines(
+                &format!(
+                    "config: {} · {}: {} · {} {}",
+                    p.config_path,
+                    app.t("credentials", "kredensial"),
+                    p.credential_path,
+                    p.api_key_env,
+                    app.t("env overrides the file", "env mengalahkan file")
+                ),
+                inner_w,
+            ));
+        }
+        lines.extend(wrap_styled_lines(
+            if compact_wizard {
+                app.t("Presets (Alt+1..4 / Shift-Tab; endpoint only):", "Preset (Alt+1..4 / Shift-Tab; endpoint saja):")
+            } else {
+                app.t("Presets (Alt+1..4 or Shift-Tab cycles; fills endpoint only, never a key):", "Preset (Alt+1..4 atau Shift-Tab bergilir; hanya mengisi endpoint, tidak pernah key):")
+            },
+            inner_w,
+            app.theme.title,
+        ));
         for (i, preset) in PROVIDER_PRESETS.iter().enumerate() {
             let marker = if form.preset_index() == Some(i) {
                 ">"
             } else {
                 " "
             };
-            lines.push(Line::from(fit(
-                &format!(
-                    "{marker} Alt+{} {:<14} {} — {}",
-                    i + 1,
-                    preset.name,
-                    preset.base_url,
-                    preset.note
-                ),
-                inner_w,
-            )));
+            let head = format!(
+                "{marker} Alt+{} {:<14} {}",
+                i + 1,
+                preset.name,
+                preset.base_url
+            );
+            let note = app.t(preset.note, preset.note_id);
+            if compact_wizard {
+                // Narrow modal: name + endpoint only; the note
+                // shows in the status line when selected. Keeps
+                // the endpoint/key fields on screen at 80x24.
+                lines.push(Line::from(fit(&head, inner_w)));
+            } else if head.chars().count() + 3 + note.chars().count() <= inner_w {
+                lines.push(Line::from(format!("{head} — {note}")));
+            } else {
+                // Note on its own line, aligned under the URL,
+                // instead of ellipsizing it.
+                lines.push(Line::from(head));
+                for wrapped in
+                    wrap_conversation_line(&format!("— {note}"), inner_w.saturating_sub(23).max(10))
+                {
+                    lines.push(Line::from(format!(
+                        "{}{wrapped}",
+                        " ".repeat(23.min(inner_w.saturating_sub(1)))
+                    )));
+                }
+            }
         }
         lines.push(Line::from(""));
         lines.push(field_line(0, "endpoint", &sanitize_line(&form.base_url)));
         lines.push(field_line(1, "api key", &key_display));
         lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "Alt+1..4 preset · Tab/↑↓ field · Enter next / fetch models · Ctrl-T fetch · F2 show/hide key · Ctrl-U clear",
+        lines.extend(wrap_styled_lines(
+            app.t("Alt+1..4 preset · Tab/↑↓ field · Enter next / fetch models · Ctrl-T fetch · F2 show/hide key · Ctrl-U clear", "Alt+1..4 preset · Tab/↑↓ kolom · Enter lanjut / ambil model · Ctrl-T ambil · F2 tampil/sembunyi key · Ctrl-U bersihkan"),
+            inner_w,
             app.theme.dim,
-        )));
-        lines.push(Line::from(Span::styled(
-            "Ctrl-D remove saved key (confirm) · Esc cancel (entered key discarded) · paste supported",
-            app.theme.dim,
-        )));
+        ));
+        if !compact_wizard {
+            lines.extend(wrap_styled_lines(
+                app.t("Ctrl-D remove saved key (confirm) · Esc cancel (entered key discarded) · paste supported", "Ctrl-D hapus key tersimpan (konfirmasi) · Esc batal (key yang dimasukkan dibuang) · paste didukung"),
+                inner_w,
+                app.theme.dim,
+            ));
+        }
     } else {
         lines.push(Line::from(Span::styled(
-            "Step 2/2 — choose ONE model; it is saved for all tiers (cheap = standard = strong)",
+            app.t("Step 2/2 — choose ONE model; it is saved for all tiers (cheap = standard = strong)", "Langkah 2/2 — pilih SATU model; disimpan untuk semua tier (cheap = standard = strong)"),
             app.theme.title,
         )));
         lines.push(Line::from(fit(
@@ -3122,24 +4539,26 @@ fn draw_provider_form(frame: &mut Frame, app: &App, area: Rect) {
                 app.theme.selected,
             )));
             lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
+            lines.extend(wrap_styled_lines(
                 if form.models.is_empty() {
-                    "type the model name · Enter/Ctrl-S save · Ctrl-U clear · Esc back to endpoint/key"
+                    app.t("type the model name · Enter/Ctrl-S save · Ctrl-U clear · Esc back to endpoint/key", "ketik nama model · Enter/Ctrl-S simpan · Ctrl-U bersihkan · Esc kembali ke endpoint/key")
                 } else {
-                    "type the model name · Enter/Ctrl-S save · Tab back to provider list · Esc back"
+                    app.t("type the model name · Enter/Ctrl-S save · Tab back to provider list · Esc back", "ketik nama model · Enter/Ctrl-S simpan · Tab kembali ke daftar provider · Esc kembali")
                 },
+                inner_w,
                 app.theme.dim,
-            )));
+            ));
         } else {
             let filtered = form.filtered_models();
             lines.push(Line::from(fit(
                 &format!(
-                    "filter: {}_  ({}/{} shown{})",
+                    "filter: {}_  ({}/{} {}{})",
                     sanitize_line(&form.filter),
                     filtered.len(),
                     form.models.len(),
+                    app.t("shown", "ditampilkan"),
                     if form.models_truncated {
-                        format!(" of {} total", form.models_total)
+                        format!(" {} {} total", app.t("of", "dari"), form.models_total)
                     } else {
                         String::new()
                     }
@@ -3169,26 +4588,31 @@ fn draw_provider_form(frame: &mut Frame, app: &App, area: Rect) {
                 }
             }
             if filtered.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    "no model matches the filter — Backspace/Ctrl-U to clear, or Tab for manual entry",
+                lines.extend(wrap_styled_lines(
+                    app.t("no model matches the filter — Backspace/Ctrl-U to clear, or Tab for manual entry", "tidak ada model cocok filter — Backspace/Ctrl-U untuk membersihkan, atau Tab untuk entri manual"),
+                    inner_w,
                     app.theme.warn,
-                )));
+                ));
             } else if filtered.len() > view_h {
                 lines.push(Line::from(Span::styled(
                     format!(
-                        "showing {}–{} of {} · PgUp/PgDn/Home/End jump",
+                        "{} {}–{} {} {} · PgUp/PgDn/Home/End {}",
+                        app.t("showing", "menampilkan"),
                         start + 1,
                         (start + view_h).min(filtered.len()),
-                        filtered.len()
+                        app.t("of", "dari"),
+                        filtered.len(),
+                        app.t("jump", "lompat")
                     ),
                     app.theme.dim,
                 )));
             }
             lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                "type to filter · ↑↓ choose · Enter/Ctrl-S save · Tab manual entry · Esc back to endpoint/key",
+            lines.extend(wrap_styled_lines(
+                app.t("type to filter · ↑↓ choose · Enter/Ctrl-S save · Tab manual entry · Esc back to endpoint/key", "ketik untuk filter · ↑↓ pilih · Enter/Ctrl-S simpan · Tab entri manual · Esc kembali ke endpoint/key"),
+                inner_w,
                 app.theme.dim,
-            )));
+            ));
         }
     }
     if let Some(activity) = app.activity_line() {
@@ -3199,17 +4623,22 @@ fn draw_provider_form(frame: &mut Frame, app: &App, area: Rect) {
         )));
     } else if let Some(message) = &form.message {
         lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            fit(&sanitize_line(message), inner_w),
+        lines.extend(wrap_styled_lines(
+            &sanitize_line(message),
+            inner_w,
             app.theme.warn,
-        )));
+        ));
     }
     frame.render_widget(Clear, rect);
     frame.render_widget(
         Paragraph::new(lines)
             .block(block(
                 app,
-                &format!("Provider Setup — step {}/2", form.step),
+                &format!(
+                    "Provider Setup — {} {}/2",
+                    app.t("step", "langkah"),
+                    form.step
+                ),
             ))
             .wrap(Wrap { trim: false }),
         rect,
@@ -3276,39 +4705,50 @@ fn draw_scope_form(frame: &mut Frame, app: &App, area: Rect) {
             )));
         }
     };
-    lines.push(Line::from(Span::styled(
-        fit(
-            "Scope is technical enforcement, not legal permission — only test systems the program authorizes you to test.",
-            inner_w,
-        ),
+    lines.extend(wrap_styled_lines(
+        app.t("Scope is technical enforcement, not legal permission — only test systems the program authorizes you to test.", "Scope adalah penegakan teknis, bukan izin hukum — hanya uji sistem yang program izinkan kamu uji."),
+        inner_w,
         app.theme.warn,
-    )));
-    lines.push(Line::from(fit(
+    ));
+    lines.extend(wrap_lines(
         &format!(
-            "file: {} · saved scope is active for the next submit (no restart)",
-            app.scope_path
+            "file: {} · {}",
+            app.scope_path,
+            app.t(
+                "saved scope is active for the next submit (no restart)",
+                "scope tersimpan aktif untuk submit berikutnya (tanpa restart)"
+            )
         ),
         inner_w,
-    )));
+    ));
     lines.push(Line::from(""));
     match form.step {
         1 => {
             lines.push(Line::from(Span::styled(
-                "Step 1/5 — program name, platform, engagement type",
+                app.t(
+                    "Step 1/5 — program name, platform, engagement type",
+                    "Langkah 1/5 — nama program, platform, tipe engagement",
+                ),
                 app.theme.title,
             )));
-            field_line(&mut lines, 0, "name", &form.name);
+            field_line(&mut lines, 0, app.t("name", "nama"), &form.name);
             field_line(&mut lines, 1, "platform", &form.platform);
-            field_line(&mut lines, 2, "engagement type", &form.engagement_type);
+            field_line(
+                &mut lines,
+                2,
+                app.t("engagement type", "tipe engagement"),
+                &form.engagement_type,
+            );
             lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                fit("platform: hackerone|bugcrowd|intigriti|immunefi|vdp|private|none (blank = none) · type: ←→ cycle bug-bounty|red-team|pentest|internal-audit|lab|learn", inner_w),
+            lines.extend(wrap_styled_lines(
+                app.t("platform: hackerone|bugcrowd|intigriti|immunefi|vdp|private|none (blank = none) · type: ←→ cycle bug-bounty|red-team|pentest|internal-audit|lab|learn", "platform: hackerone|bugcrowd|intigriti|immunefi|vdp|private|none (kosong = none) · tipe: ←→ bergilir bug-bounty|red-team|pentest|internal-audit|lab|learn"),
+                inner_w,
                 app.theme.dim,
-            )));
+            ));
         }
         2 => {
             lines.push(Line::from(Span::styled(
-                "Step 2/5 — allowlist / exclusions (one entry per line, live validation)",
+                app.t("Step 2/5 — allowlist / exclusions (one entry per line, live validation)", "Langkah 2/5 — allowlist / exclusions (satu entri per baris, validasi langsung)"),
                 app.theme.title,
             )));
             multi_lines(
@@ -3323,33 +4763,40 @@ fn draw_scope_form(frame: &mut Frame, app: &App, area: Rect) {
                 1,
                 "exclusions",
                 &form.exclusions_text,
-                "always win",
+                app.t("always win", "selalu menang"),
             );
-            lines.push(Line::from(Span::styled(
-                "Enter = new entry · Tab = next field/step · no allow-all outside lab type",
+            lines.extend(wrap_styled_lines(
+                app.t("Enter = new entry · Tab = next field/step · no allow-all outside lab type", "Enter = entri baru · Tab = kolom/langkah berikutnya · tanpa allow-all di luar tipe lab"),
+                inner_w,
                 app.theme.dim,
-            )));
+            ));
         }
         3 => {
             lines.push(Line::from(Span::styled(
-                "Step 3/5 — rate limit + allowed risk classes",
+                app.t(
+                    "Step 3/5 — rate limit + allowed risk classes",
+                    "Langkah 3/5 — rate limit + kelas risiko yang diizinkan",
+                ),
                 app.theme.title,
             )));
             field_line(&mut lines, 0, "rate /min/target", &form.rate_text);
-            lines.push(Line::from(Span::styled(
-                fit(
-                    &format!(
-                        "{} risk classes (↑↓ + Space; none selected = all, approvals still apply)",
-                        if form.field == 1 { ">" } else { " " }
-                    ),
-                    inner_w,
+            lines.extend(wrap_styled_lines(
+                &format!(
+                    "{} {} (↑↓ + Space; {})",
+                    if form.field == 1 { ">" } else { " " },
+                    app.t("risk classes", "kelas risiko"),
+                    app.t(
+                        "none selected = all, approvals still apply",
+                        "kosong = semua, persetujuan tetap berlaku"
+                    )
                 ),
+                inner_w,
                 if form.field == 1 {
                     app.theme.selected
                 } else {
                     app.theme.title
                 },
-            )));
+            ));
             for (i, (class, on)) in form.risk.iter().enumerate() {
                 let text = format!(
                     "    {} [{}] {}",
@@ -3376,59 +4823,80 @@ fn draw_scope_form(frame: &mut Frame, app: &App, area: Rect) {
                 .filter(|(_, on)| *on)
                 .map(|(class, _)| class.as_str())
                 .collect();
-            lines.push(Line::from(Span::styled(
-                fit(
-                    &if selected.is_empty() {
-                        "risk selection empty = ALL classes allowed by scope; approvals, scope, and rate still apply (not auto-approve)".to_string()
-                    } else {
-                        format!(
-                            "risk selection: {} — other classes are blocked by scope; approvals still apply",
-                            selected.join(", ")
+            lines.extend(wrap_styled_lines(
+                &if selected.is_empty() {
+                    app.t("risk selection empty = ALL classes allowed by scope; approvals, scope, and rate still apply (not auto-approve)", "pilihan risiko kosong = SEMUA kelas diizinkan scope; persetujuan, scope, dan rate tetap berlaku (bukan auto-approve)").to_string()
+                } else {
+                    format!(
+                        "{}: {} — {}",
+                        app.t("risk selection", "pilihan risiko"),
+                        selected.join(", "),
+                        app.t(
+                            "other classes are blocked by scope; approvals still apply",
+                            "kelas lain diblokir scope; persetujuan tetap berlaku"
                         )
-                    },
-                    inner_w,
-                ),
+                    )
+                },
+                inner_w,
                 app.theme.warn,
-            )));
-            lines.push(Line::from(Span::styled(
-                "presets (risk list focused): 1 safe (read-only+passive) · 2 standard (+network-active) · 3 all · 0 clear",
+            ));
+            lines.extend(wrap_styled_lines(
+                app.t("presets (risk list focused): 1 safe (read-only+passive) · 2 standard (+network-active) · 3 all · 0 clear", "preset (daftar risiko fokus): 1 aman (read-only+passive) · 2 standar (+network-active) · 3 semua · 0 bersihkan"),
+                inner_w,
                 app.theme.dim,
-            )));
-            lines.push(Line::from(Span::styled(
-                "rate blank = config default · scope can only lower the rate",
+            ));
+            lines.extend(wrap_styled_lines(
+                app.t(
+                    "rate blank = config default · scope can only lower the rate",
+                    "rate kosong = default config · scope hanya bisa menurunkan rate",
+                ),
+                inner_w,
                 app.theme.dim,
-            )));
+            ));
         }
         4 => {
             lines.push(Line::from(Span::styled(
-                "Step 4/5 — research headers (optional) + User-Agent (optional)",
+                app.t(
+                    "Step 4/5 — research headers (optional) + User-Agent (optional)",
+                    "Langkah 4/5 — research header (opsional) + User-Agent (opsional)",
+                ),
                 app.theme.title,
             )));
-            lines.push(Line::from(Span::styled(
-                "Optional: leave blank unless the program requires a research header / User-Agent.",
+            lines.extend(wrap_styled_lines(
+                app.t("Optional: leave blank unless the program requires a research header / User-Agent.", "Opsional: kosongkan kecuali program mewajibkan research header / User-Agent."),
+                inner_w,
                 app.theme.dim,
-            )));
+            ));
             multi_lines(
                 &mut lines,
                 0,
-                "headers (optional)",
+                app.t("headers (optional)", "header (opsional)"),
                 &form.headers_text,
-                "Name: value per line",
+                app.t("Name: value per line", "Nama: nilai per baris"),
             );
-            field_line(&mut lines, 1, "user-agent (opt)", &form.user_agent);
-            lines.push(Line::from(Span::styled(
-                fit("header values never enter the model prompt/envelope/audit (names only) · adapters without a header channel stay unadvertised", inner_w),
+            field_line(
+                &mut lines,
+                1,
+                app.t("user-agent (opt)", "user-agent (ops)"),
+                &form.user_agent,
+            );
+            lines.extend(wrap_styled_lines(
+                app.t("header values never enter the model prompt/envelope/audit (names only) · adapters without a header channel stay unadvertised", "nilai header tidak pernah masuk prompt/envelope/audit model (hanya nama) · adapter tanpa kanal header tidak diiklankan"),
+                inner_w,
                 app.theme.dim,
-            )));
+            ));
         }
         _ => {
             lines.push(Line::from(Span::styled(
-                "Step 5/5 — preview TOML + diff (Enter saves: backup .toml.bak + atomic 0600)",
+                app.t("Step 5/5 — preview TOML + diff (Enter saves: backup .toml.bak + atomic 0600)", "Langkah 5/5 — pratinjau TOML + diff (Enter simpan: backup .toml.bak + atomik 0600)"),
                 app.theme.title,
             )));
             match &form.preview {
                 None => {
-                    lines.push(Line::from("building preview… (spinner in header/footer)"));
+                    lines.push(Line::from(app.t(
+                        "building preview… (spinner in header/footer)",
+                        "membangun pratinjau… (spinner di header/footer)",
+                    )));
                 }
                 Some(preview) => {
                     lines.push(Line::from(fit(
@@ -3436,12 +4904,21 @@ fn draw_scope_form(frame: &mut Frame, app: &App, area: Rect) {
                         inner_w,
                     )));
                     let mut body: Vec<String> = Vec::new();
-                    body.push("--- diff vs current file ---".to_string());
+                    body.push(
+                        app.t(
+                            "--- diff vs current file ---",
+                            "--- diff vs file saat ini ---",
+                        )
+                        .to_string(),
+                    );
                     body.extend(preview.diff_text.lines().map(|l| l.to_string()));
                     for warning in &preview.warnings {
-                        body.push(format!("warning: {warning}"));
+                        body.push(format!("{}: {warning}", app.t("warning", "peringatan")));
                     }
-                    body.push("--- scope.toml preview ---".to_string());
+                    body.push(
+                        app.t("--- scope.toml preview ---", "--- pratinjau scope.toml ---")
+                            .to_string(),
+                    );
                     body.extend(preview.rendered.lines().map(|l| l.to_string()));
                     let reserved = lines.len() + 4;
                     let view_h = inner_h.saturating_sub(reserved).max(1);
@@ -3455,10 +4932,14 @@ fn draw_scope_form(frame: &mut Frame, app: &App, area: Rect) {
                     if body.len() > view_h {
                         lines.push(Line::from(Span::styled(
                             format!(
-                                "showing {}–{} of {} lines · j/k/PgUp/PgDn scroll",
+                                "{} {}–{} {} {} {} · j/k/PgUp/PgDn {}",
+                                app.t("showing", "menampilkan"),
                                 start + 1,
                                 (start + view_h).min(body.len()),
-                                body.len()
+                                app.t("of", "dari"),
+                                body.len(),
+                                app.t("lines", "baris"),
+                                app.t("scroll", "gulir")
                             ),
                             app.theme.dim,
                         )));
@@ -3474,22 +4955,32 @@ fn draw_scope_form(frame: &mut Frame, app: &App, area: Rect) {
         let errors = form.visible_errors();
         let warnings = form.visible_warnings();
         for error in errors.iter().take(4) {
-            lines.push(Line::from(Span::styled(
-                fit(&format!("error: {}", sanitize_line(error)), inner_w),
+            lines.extend(wrap_styled_lines(
+                &format!("error: {}", sanitize_line(error)),
+                inner_w,
                 app.theme.error,
-            )));
+            ));
         }
         if errors.len() > 4 {
             lines.push(Line::from(Span::styled(
-                format!("(+{} more errors)", errors.len() - 4),
+                format!(
+                    "(+{} {})",
+                    errors.len() - 4,
+                    app.t("more errors", "error lagi")
+                ),
                 app.theme.error,
             )));
         }
         for warning in warnings.iter().take(2) {
-            lines.push(Line::from(Span::styled(
-                fit(&format!("warning: {}", sanitize_line(warning)), inner_w),
+            lines.extend(wrap_styled_lines(
+                &format!(
+                    "{}: {}",
+                    app.t("warning", "peringatan"),
+                    sanitize_line(warning)
+                ),
+                inner_w,
                 app.theme.warn,
-            )));
+            ));
         }
     }
     if let Some(activity) = app.activity_line() {
@@ -3501,13 +4992,226 @@ fn draw_scope_form(frame: &mut Frame, app: &App, area: Rect) {
     } else if let Some(message) = &form.message {
         lines.push(Line::from(""));
         for text in sanitize_text(message).lines().take(4) {
-            lines.push(Line::from(Span::styled(fit(text, inner_w), app.theme.warn)));
+            lines.extend(wrap_styled_lines(text, inner_w, app.theme.warn));
         }
     }
     frame.render_widget(Clear, rect);
     frame.render_widget(
         Paragraph::new(lines)
-            .block(block(app, &format!("Scope Setup — step {}/5", form.step)))
+            .block(block(
+                app,
+                &format!("Scope Setup — {} {}/5", app.t("step", "langkah"), form.step),
+            ))
+            .wrap(Wrap { trim: false }),
+        rect,
+    );
+}
+
+/// Engage creation wizard modal (active scope only). Review step
+/// shows exactly what will be bound — scope name/hash/counts and
+/// research-header *names* — never header values.
+fn draw_engage_form(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(form) = &app.engage_form else { return };
+    let rect = centered(area, 84, 62);
+    let inner_w = rect.width.saturating_sub(2) as usize;
+    let mut lines: Vec<Line> = Vec::new();
+    let scope_line = match &app.scope {
+        Some(scope) => format!(
+            "{}: {} · hash {} · allow {} · excl {} · {} {}",
+            app.t("active scope", "scope aktif"),
+            sanitize_line(
+                scope
+                    .name
+                    .as_deref()
+                    .unwrap_or(app.t("(unnamed)", "(tanpa nama)"))
+            ),
+            &scope.hash[..12.min(scope.hash.len())],
+            scope.allowlist.len(),
+            scope.exclusions.len(),
+            app.t("research headers", "header riset"),
+            if scope.required_headers.is_empty() {
+                app.t("off", "mati").to_string()
+            } else {
+                format!(
+                    "{} ({})",
+                    app.t("ON", "AKTIF"),
+                    scope
+                        .required_headers
+                        .iter()
+                        .map(|(name, _)| sanitize_line(name))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
+        ),
+        None => format!(
+            "{}: {} — {}",
+            app.t("active scope", "scope aktif"),
+            app.t("NONE", "TIDAK ADA"),
+            app.t(
+                "press Esc, then s for Scope Setup",
+                "tekan Esc, lalu s untuk Scope Setup"
+            )
+        ),
+    };
+    lines.extend(wrap_lines(&scope_line, inner_w));
+    lines.push(Line::from(""));
+    match form.step {
+        1 => {
+            lines.extend(wrap_lines(
+                app.t("Step 1/3 — name this engagement (structured hunt container; creating it spends zero tokens and runs no tools).", "Langkah 1/3 — beri nama engagement ini (wadah hunt terstruktur; membuatnya nol token dan tidak menjalankan tool)."),
+                inner_w,
+            ));
+            lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                Span::styled(format!("> {}: ", app.t("name", "nama")), app.theme.title),
+                Span::styled(sanitize_line(&form.name), app.theme.input),
+                Span::styled("_", app.theme.title),
+            ]));
+            lines.extend(wrap_lines(
+                app.t("Example: example-program-2026. Enter/Ctrl-N next · Esc cancel (nothing created).", "Contoh: example-program-2026. Enter/Ctrl-N lanjut · Esc batal (belum dibuat)."),
+                inner_w,
+            ));
+        }
+        2 => {
+            lines.extend(wrap_lines(
+                app.t(
+                    "Step 2/3 — engagement type and optional token budget.",
+                    "Langkah 2/3 — tipe engagement dan budget token opsional.",
+                ),
+                inner_w,
+            ));
+            lines.push(Line::from(""));
+            let type_marker = if form.field == 0 { ">" } else { " " };
+            lines.extend(wrap_lines(
+                &format!(
+                    "{type_marker} {}: < {} >  (←→ {}: {})",
+                    app.t("engagement type", "tipe engagement"),
+                    sanitize_line(&form.engagement_type),
+                    app.t("choose", "pilih"),
+                    SCOPE_ENGAGEMENT_TYPES.join(" | ")
+                ),
+                inner_w,
+            ));
+            let budget_marker = if form.field == 1 { ">" } else { " " };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!(
+                        "{budget_marker} {}: ",
+                        app.t("budget tokens (optional)", "budget token (opsional)")
+                    ),
+                    app.theme.title,
+                ),
+                Span::styled(
+                    if form.budget_text.is_empty() {
+                        app.t(
+                            "(empty = no engagement cap; task/session caps still apply)",
+                            "(kosong = tanpa batas engagement; batas task/sesi tetap berlaku)",
+                        )
+                        .to_string()
+                    } else {
+                        sanitize_line(&form.budget_text)
+                    },
+                    app.theme.input,
+                ),
+            ]));
+            lines.extend(wrap_lines(
+                app.t("Tab switches type/budget · Enter/Ctrl-N review · Esc back. Type sets the discipline/mode; it never widens scope.", "Tab pindah tipe/budget · Enter/Ctrl-N tinjau · Esc kembali. Tipe mengatur disiplin/mode; tidak pernah memperluas scope."),
+                inner_w,
+            ));
+        }
+        _ => {
+            lines.extend(wrap_lines(
+                app.t("Step 3/3 — review. Enter creates this engagement bound to the active scope above.", "Langkah 3/3 — tinjau. Enter membuat engagement ini terikat ke scope aktif di atas."),
+                inner_w,
+            ));
+            lines.push(Line::from(""));
+            lines.push(Line::from(format!(
+                "{}: {}",
+                app.t("name", "nama"),
+                sanitize_line(&form.name)
+            )));
+            lines.push(Line::from(format!(
+                "{}: {}",
+                app.t("engagement type", "tipe engagement"),
+                sanitize_line(&form.engagement_type)
+            )));
+            lines.push(Line::from(format!(
+                "budget: {}",
+                form.budget_tokens()
+                    .map(|b| format!("{b} {}", app.t("tokens", "token")))
+                    .unwrap_or_else(|| {
+                        app.t(
+                            "no engagement cap (task/session caps still apply)",
+                            "tanpa batas engagement (batas task/sesi tetap berlaku)",
+                        )
+                        .into()
+                    })
+            )));
+            if let Some(scope) = &app.scope {
+                lines.extend(wrap_lines(
+                    &format!(
+                        "{}: {} (hash {}…) · platform {} · allowlist {} · exclusions {} ({})",
+                        app.t("bound scope", "scope terikat"),
+                        sanitize_line(
+                            scope
+                                .name
+                                .as_deref()
+                                .unwrap_or(app.t("(unnamed)", "(tanpa nama)"))
+                        ),
+                        &scope.hash[..12.min(scope.hash.len())],
+                        sanitize_line(
+                            scope
+                                .platform
+                                .as_deref()
+                                .unwrap_or(app.t("none", "tidak ada"))
+                        ),
+                        scope.allowlist.len(),
+                        scope.exclusions.len(),
+                        app.t("exclusions always win", "exclusions selalu menang")
+                    ),
+                    inner_w,
+                ));
+            }
+            lines.extend(wrap_lines(
+                app.t("Next after create: Agent (2) for a first target; coverage/intents/chains fill in here as work is recorded. Approvals and scope checks are unchanged. Esc back to edit.", "Setelah dibuat: Agent (2) untuk target pertama; coverage/intent/chain terisi di sini saat pekerjaan tercatat. Persetujuan dan cek scope tidak berubah. Esc kembali untuk edit."),
+                inner_w,
+            ));
+        }
+    }
+    for error in form.step_errors().iter().take(3) {
+        lines.extend(wrap_styled_lines(
+            &format!("error: {}", sanitize_line(error)),
+            inner_w,
+            app.theme.error,
+        ));
+    }
+    if let Some(activity) = app.activity_line() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            fit(&activity, inner_w),
+            app.theme.title,
+        )));
+    } else if let Some(message) = &form.message {
+        lines.push(Line::from(""));
+        for wrapped in wrap_conversation_line(&sanitize_line(message), inner_w) {
+            lines.push(Line::from(Span::styled(wrapped, app.theme.warn)));
+        }
+    }
+    let title = format!(
+        " {} — {} {}/3 ",
+        app.t("Create engagement", "Buat engagement"),
+        app.t("step", "langkah"),
+        form.step
+    );
+    let modal_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(app.theme.modal_border)
+        .title(Span::styled(title, app.theme.title));
+    frame.render_widget(Clear, rect);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(modal_block)
             .wrap(Wrap { trim: false }),
         rect,
     );
@@ -3518,22 +5222,25 @@ fn draw_confirm(frame: &mut Frame, app: &App, area: Rect) {
     let rect = centered(area, 84, 40);
     let lines = vec![
         Line::from(Span::styled(
-            format!("{} — default is KEEP (deny)", sanitize_line(&confirm.title)),
+            format!("{} — {}", sanitize_line(&confirm.title), app.t("default is KEEP (deny)", "default SIMPAN (tolak)")),
             app.theme.warn,
         )),
         Line::from(""),
         Line::from(sanitize_line(&confirm.body)),
         Line::from(""),
-        Line::from(" [y confirm]  [n/Esc keep] "),
+        Line::from(format!(" [y {}]  [n/Esc {}] ", app.t("confirm", "konfirmasi"), app.t("keep", "simpan"))),
         Line::from(Span::styled(
-            "Enter/Space never confirm · paste/mouse cannot confirm · keys arm 300 ms after open",
+            app.t("Enter/Space never confirm · paste/mouse cannot confirm · keys arm 300 ms after open", "Enter/Space tidak pernah konfirmasi · paste/mouse tidak bisa konfirmasi · tombol aktif 300 ms setelah terbuka"),
             app.theme.dim,
         )),
     ];
     let modal_block = Block::default()
         .borders(Borders::ALL)
         .border_style(app.theme.modal_border)
-        .title(Span::styled(" Confirm ", app.theme.warn));
+        .title(Span::styled(
+            format!(" {} ", app.t("Confirm", "Konfirmasi")),
+            app.theme.warn,
+        ));
     frame.render_widget(Clear, rect);
     frame.render_widget(
         Paragraph::new(lines)

@@ -143,7 +143,7 @@ pub enum EngagementAction {
         /// Engagement token budget cap (intents must fit)
         #[arg(long = "budget-tokens")]
         budget_tokens: Option<u64>,
-        /// Engagement type (BM-1): bug-bounty|red-team|pentest|
+        /// Engagement type: bug-bounty|red-team|pentest|
         /// internal-audit|lab|learn. Omit only to leave unset:
         /// hunt then asks once (proposing bug-bounty) and refuses
         /// active intents until confirmed.
@@ -152,7 +152,7 @@ pub enum EngagementAction {
         #[command(flatten)]
         program: ProgramArgs,
     },
-    /// Set/confirm the engagement type (BM-1 ask-once resolution)
+    /// Set/confirm the engagement type
     SetType {
         engagement: String,
         /// bug-bounty|red-team|pentest|internal-audit|lab|learn
@@ -165,19 +165,19 @@ pub enum EngagementAction {
         #[command(flatten)]
         program: ProgramArgs,
     },
-    /// Define/Select/Execute hunt-session records (BM-4)
+    /// Define/Select/Execute hunt-session records
     Sessions {
         engagement: String,
         #[arg(long, default_value_t = 20)]
         limit: u64,
     },
-    /// Hygiene context observations (BM-3: context, never findings)
+    /// Hygiene context observations
     Context {
         engagement: String,
         #[arg(long, default_value_t = 100)]
         limit: u64,
     },
-    /// Wave B 5-phase state + transitions + effort guidance (BM-6);
+    /// Hunt-session phase state + transitions + effort guidance;
     /// --move records an explicit operator phase move
     Phase {
         engagement: String,
@@ -189,7 +189,7 @@ pub enum EngagementAction {
         #[arg(long, default_value_t = 20)]
         limit: u64,
     },
-    /// Wave B interest pauses (BM-8); decide a pending pause with
+    /// Interest pauses; decide a pending pause with
     /// --asset <asset_id> --decision continue|skip|later
     Pause {
         engagement: String,
@@ -198,7 +198,7 @@ pub enum EngagementAction {
         #[arg(long)]
         decision: Option<String>,
     },
-    /// Wave B rotation timers (BM-7); decide with
+    /// Rotation timers; decide with
     /// --kind <timer-kind> --key <key> --decision rotate|continue|stop
     Timers {
         engagement: String,
@@ -209,13 +209,13 @@ pub enum EngagementAction {
         #[arg(long)]
         decision: Option<String>,
     },
-    /// Wave B negative results: tested-clean coverage evidence (BM-7)
+    /// Negative results: tested-clean coverage evidence
     Negatives {
         engagement: String,
         #[arg(long, default_value_t = 100)]
         limit: u64,
     },
-    /// Wave F pushback protocol (BM-22): load 3 additional
+    /// Pushback protocol: load 3 additional
     /// surface-matched hunt skills, re-attack the same surface,
     /// document negatives; --report enforces the gate and prints
     /// the concrete tested list (never a defensive summary)
@@ -234,7 +234,7 @@ pub enum EngagementAction {
         #[arg(long)]
         report: bool,
     },
-    /// Wave F deep coverage (BM-23): opt-in last-stage only;
+    /// Deep coverage: opt-in last-stage only;
     /// --offer / --accept / --decline / --complete, else show
     /// state + gap map + ranked hypotheses
     DeepCoverage {
@@ -255,7 +255,7 @@ pub enum EngagementAction {
         #[arg(long = "material-change")]
         material_change: bool,
     },
-    /// Wave F escalation/chaining paths (BM-24 minimum proof)
+    /// Escalation/chaining paths
     /// with optional 0-1-click / affected-user quantification
     Escalate {
         engagement: String,
@@ -274,7 +274,7 @@ pub enum EngagementAction {
         #[arg(long)]
         basis: Option<String>,
     },
-    /// Wave F A->B sibling cluster (confirm A, map siblings,
+    /// A->B sibling cluster (confirm A, map siblings,
     /// test, chain, quantify); --propose queues sibling-hunt intents
     Siblings {
         engagement: String,
@@ -291,7 +291,7 @@ pub enum EngagementAction {
         #[arg(long)]
         propose: bool,
     },
-    /// Wave F coverage vocabulary with honest adapter/manual/gap
+    /// Coverage vocabulary with honest adapter/manual/gap
     /// status per class (csrf/cors/oauth/jwt/graphql/xxe/
     /// business-logic/ato/deserialization disclosed, never fake-tested)
     CoverageVocab { engagement: String },
@@ -347,7 +347,7 @@ pub enum GraphAction {
         #[arg(long, default_value_t = 200)]
         limit: u64,
     },
-    /// Wave F attack chains (deterministic correlation, proof-per-link)
+    /// Attack chains (deterministic correlation, proof-per-link)
     Chains {
         #[arg(long)]
         engagement: String,
@@ -355,7 +355,7 @@ pub enum GraphAction {
         #[arg(long)]
         validated: bool,
     },
-    /// Wave F prioritized open intents (transparent score components)
+    /// Prioritized open intents (transparent score components)
     Prioritize {
         #[arg(long)]
         engagement: String,

@@ -64,7 +64,7 @@ pub struct HuntOptions {
     /// Planner: deterministic (default, zero-token) | llm (opt-in, budgeted)
     #[arg(long, default_value = "deterministic")]
     pub planner: String,
-    /// Worker pool size (1..=3, DH-5)
+    /// Worker pool size (1..=3)
     #[arg(long, default_value_t = 3)]
     pub workers: usize,
     /// Max intents executed this run
@@ -84,7 +84,7 @@ pub struct HuntOptions {
     /// Auth profile label from `rustysec auth add`
     #[arg(long = "auth")]
     pub auth: Option<String>,
-    /// Second auth profile label (Wave E IDOR two-account, DH-16)
+    /// Second auth profile label (two-account IDOR)
     #[arg(long = "auth-b")]
     pub auth_b: Option<String>,
     /// Stop when tested coverage reaches this percent (1..=100)
@@ -98,12 +98,12 @@ pub struct HuntOptions {
     /// executing tools or writing intents
     #[arg(long = "plan-only")]
     pub plan_only: bool,
-    /// Engagement type (BM-1): bug-bounty|red-team|pentest|
+    /// Engagement type: bug-bounty|red-team|pentest|
     /// internal-audit|lab|learn. Required when the engagement has
     /// none set; hunt refuses active intents until it is confirmed.
     #[arg(long = "type")]
     pub engagement_type: Option<String>,
-    /// Define (BM-4): target feature/domain for this session,
+    /// Define: target feature/domain for this session,
     /// e.g. --define checkout --impact ato --select idor,race --route deep
     #[arg(long = "define")]
     pub define: Option<String>,
@@ -121,7 +121,7 @@ pub struct HuntOptions {
     /// previous Define/Select (recorded in the exploration graph)
     #[arg(long = "widen-reason")]
     pub widen_reason: Option<String>,
-    /// Interest-pause threshold (BM-8, default 20): pause between
+    /// Interest-pause threshold (default 20): pause between
     /// intent batches when a newly observed asset scores at/above
     /// this; interactive runs ask continue/skip/later,
     /// non-interactive runs record the pause point and stop cleanly

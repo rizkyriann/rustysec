@@ -5,10 +5,13 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords.workspace = true
 description = "Token Optimization Engine core for RustySec: estimator, budgets, routing, cache keys, accounting"
 
 [dependencies]
-rustysec-core = { path = "../rustysec-core" }
+rustysec-core = { path = "../rustysec-core", version = "0.1.0" }
 serde.workspace = true
 # Phase 4: sha2 (already a workspace dep) for cache keys; serde_json for
 # canonical arg encoding. No new external crates (plan §4.2).

@@ -271,10 +271,10 @@ fn derive_category(name: &str, rel_path: &str, parsed: &ParsedFrontmatter) -> (S
         ("penetration-testing", "vulnerability-research"),
     ];
     let top = rel_path.split('/').next().unwrap_or("");
-    if top == "core" {
-        if let Some((_, cat)) = core_table.iter().find(|(n, _)| *n == name) {
-            return (cat.to_string(), format!("path {rel_path} (core table)"));
-        }
+    if top == "core"
+        && let Some((_, cat)) = core_table.iter().find(|(n, _)| *n == name)
+    {
+        return (cat.to_string(), format!("path {rel_path} (core table)"));
     }
     // Name-keyword overrides, first match wins.
     let overrides: &[(&[&str], &str)] = &[
@@ -1521,10 +1521,10 @@ pub fn derive_cached(
     let key = crate::sha256_hex(
         format!("{rel_path}\u{1f}{}\u{1f}{text}", reference_files.join(",")).as_bytes(),
     );
-    if let Ok(mut cache) = cache.lock() {
-        if let Some(hit) = cache.get(&key) {
-            return hit.clone();
-        }
+    if let Ok(mut cache) = cache.lock()
+        && let Some(hit) = cache.get(&key)
+    {
+        return hit.clone();
     }
     let derivation = derive(
         parsed,

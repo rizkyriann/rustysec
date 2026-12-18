@@ -95,6 +95,11 @@ pub(crate) struct ImportArgs {
     /// Override the program name from scope.md
     #[arg(long)]
     pub(crate) name: Option<String>,
+    /// Your HackerOne username for a placeholder
+    /// `X-HackerOne-Research: [H1 username]` header in scope.md
+    /// (explicit input, never guessed; interactive runs prompt)
+    #[arg(long = "hackerone-username")]
+    pub(crate) hackerone_username: Option<String>,
     /// Explicit lab mode: permits broad entries (*, 0.0.0.0/0)
     #[arg(long)]
     pub(crate) lab: bool,
@@ -344,7 +349,65 @@ pub(crate) fn run_import(
     if let Some(name) = &args.name {
         import.draft.name = Some(name.clone());
     }
+    // Placeholder research header (e.g. X-HackerOne-Research:
+    // [H1 username]): explicit operator input only. Flag wins;
+    // interactive runs prompt; a dry-run may preview unresolved
+    // (disclosed), but writing without the header fails closed —
+    // testing without it can forfeit bounty.
+    if !import.header_placeholders.is_empty() {
+        let placeholders = import.header_placeholders.clone();
+        for placeholder in &placeholders {
+            let supplied = if placeholder
+                .name
+                .eq_ignore_ascii_case("x-hackerone-research")
+            {
+                args.hackerone_username.clone()
+            } else {
+                None
+            };
+            let supplied = match supplied {
+                Some(value) => Some(value),
+                None if interactive => prompt_optional(
+                    input,
+                    output,
+                    &format!(
+                        "Enter your HackerOne username for the {} header (placeholder '{}' in scope.md; required, never guessed): ",
+                        placeholder.name, placeholder.placeholder
+                    ),
+                )?,
+                None => None,
+            };
+            match supplied {
+                Some(value) => import
+                    .resolve_header_placeholder(&placeholder.name, &value)
+                    .map_err(|e| CliError::new(2, e))?,
+                None if !args.dry_run => {
+                    return Err(CliError::new(
+                        3,
+                        format!(
+                            "confirmation required: scope.md has placeholder '{}' for {}; re-run with --hackerone-username <your-username> (or interactively) so the header is enforced; nothing written",
+                            placeholder.placeholder, placeholder.name
+                        ),
+                    ));
+                }
+                None => {}
+            }
+        }
+    } else if let Some(username) = &args.hackerone_username {
+        // Flag supplied without a placeholder in the source:
+        // honor it as an explicit required header.
+        import
+            .resolve_header_placeholder("X-HackerOne-Research", username)
+            .map_err(|e| CliError::new(2, e))?;
+    }
     writeln!(output, "{}", import.render_report()).map_err(|e| CliError::new(1, e.to_string()))?;
+    if args.dry_run && !import.header_placeholders.is_empty() {
+        writeln!(
+            output,
+            "note: dry-run preview only — writing requires --hackerone-username <your-username> for the placeholder header above"
+        )
+        .map_err(|e| CliError::new(1, e.to_string()))?;
+    }
     if !import.errors.is_empty() {
         return Err(CliError::new(
             2,
@@ -361,6 +424,9 @@ pub(crate) fn run_import(
         "csv_rejected": import.csv_rejected.len(),
         "unenforced_lines": import.unenforced.len(),
         "confirmation_items": import.confirmation_items.len(),
+        "hackerone_csv": import.hackerone_csv,
+        "csv_excluded": import.csv_excluded.len(),
+        "non_network_assets": import.non_network_assets.len(),
     });
     preview_confirm_write(
         &import.draft,
@@ -1202,6 +1268,7 @@ mod tests {
             targets: Some(csv_path),
             out: out_path.clone(),
             name: None,
+            hackerone_username: None,
             lab: false,
             dry_run: false,
             yes: true,
@@ -1226,6 +1293,114 @@ mod tests {
         assert!(text.contains("provenance scope.md sha256="), "{text}");
         let scope = NetworkScope::parse(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
         assert_eq!(scope.verdict("api.example.com"), ScopeVerdict::InScope);
+    }
+
+    #[test]
+    fn import_hackerone_placeholder_needs_explicit_username() {
+        let dir = tempfile::tempdir().unwrap();
+        let md_path = dir.path().join("scope.md");
+        let csv_path = dir.path().join("target.csv");
+        std::fs::write(
+            &md_path,
+            "# Example — HackerOne Program Policy\n# Testing Plan\n* Add the following headers to requests: `X-HackerOne-Research: [H1 username]`. Testing without headers can forfeit bounty.\n# Out of scope\n* Network DoS/DDoS attacks\n* Brute force attacks\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &csv_path,
+            "identifier,asset_type,instruction,eligible_for_bounty,eligible_for_submission\nexample.com,URL,\"Main, everybody.\",true,true\n*.example.com,WILDCARD,\"Anything else, with exceptions.\",true,true\npress.example.com,URL,\"Third-party, not authorized.\",false,false\ncom.example.android,GOOGLE_PLAY_APP_ID,\"App, see store.\",true,true\n",
+        )
+        .unwrap();
+        let out_path = dir.path().join("scope.toml");
+        let base = ImportArgs {
+            scope_md: md_path,
+            targets: Some(csv_path),
+            out: out_path.clone(),
+            name: Some("example-hackerone".into()),
+            hackerone_username: None,
+            lab: false,
+            dry_run: true,
+            yes: false,
+            expect_hash: None,
+            write_project_config: false,
+        };
+        // Dry-run previews unresolved, writes nothing.
+        let mut input = Cursor::new(Vec::new());
+        let mut output = Vec::new();
+        let code = run_import(
+            &base,
+            &mut input,
+            &mut output,
+            false,
+            &dir.path().join("config.toml"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        assert!(!out_path.exists());
+        let text = String::from_utf8(output).unwrap();
+        assert!(
+            text.contains("target.csv (HackerOne): 2 eligible"),
+            "{text}"
+        );
+        assert!(text.contains("1 ineligible -> exclusions"), "{text}");
+        assert!(text.contains("non-network"), "{text}");
+        assert!(text.contains("--hackerone-username"), "{text}");
+        assert!(text.contains("\"*.example.com\""), "{text}");
+        assert!(
+            !text.contains("\"Network\""),
+            "prose exclusion leaked: {text}"
+        );
+
+        // Writing without the username fails closed.
+        let mut args = base.clone();
+        args.dry_run = false;
+        args.yes = true;
+        let mut output = Vec::new();
+        let err = run_import(
+            &args,
+            &mut input,
+            &mut output,
+            false,
+            &dir.path().join("config.toml"),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, 3);
+        assert!(
+            err.message.contains("--hackerone-username"),
+            "{}",
+            err.message
+        );
+        assert!(!out_path.exists());
+
+        // Explicit username writes; value in file, never in report.
+        args.hackerone_username = Some("researcher-97".into());
+        let mut output = Vec::new();
+        let code = run_import(
+            &args,
+            &mut input,
+            &mut output,
+            false,
+            &dir.path().join("config.toml"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        let text = String::from_utf8(output).unwrap();
+        // Import report (before the operator's own TOML preview)
+        // names the header only, never its value.
+        let report = text.split("--- preview").next().unwrap();
+        assert!(
+            !report.contains("researcher-97"),
+            "header value in report: {report}"
+        );
+        let scope = NetworkScope::parse(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
+        assert_eq!(scope.verdict("api.example.com"), ScopeVerdict::InScope);
+        assert_eq!(scope.verdict("press.example.com"), ScopeVerdict::Excluded);
+        assert_eq!(
+            scope.program.as_ref().unwrap().required_headers[0].value,
+            "researcher-97"
+        );
     }
 
     #[test]

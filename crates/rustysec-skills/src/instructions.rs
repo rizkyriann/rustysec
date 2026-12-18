@@ -1,7 +1,10 @@
 //! Instruction segmentation/loading (PRD §13, plan §5, D3-10).
-//! The six `instructions/*.md` files become prioritized segments; missing
-//! files are a clear error — there is no silent fallback to a weaker
-//! built-in prompt. Security/scope segments are never dropped.
+//! The six `instructions/*.md` files become prioritized segments.
+//! The same six files are embedded in the binary and auto-installed
+//! on first use when missing (never overwriting existing files, so
+//! user edits always win); loading a directory that is still
+//! incomplete after that is a clear error, never a silent fallback
+//! to a weaker prompt. Security/scope segments are never dropped.
 
 use crate::Segment;
 use rustysec_core::Mode;
@@ -19,6 +22,98 @@ pub const INSTRUCTION_FILES: &[(&str, u8, u64)] = &[
     ("tool-policy", 5, 1500),
     ("reporting-policy", 5, 1500),
 ];
+
+/// Embedded copies of the repo `instructions/*.md`, compiled in
+/// so a freshly installed binary needs no manual copy step.
+/// Single source of truth: `assets/instructions/*.md` are
+/// symlinks to the repo `instructions/*.md` (cargo copies the
+/// content into the .crate file), not a second maintained copy.
+pub const EMBEDDED_INSTRUCTIONS: &[(&str, &str)] = &[
+    ("system", include_str!("../assets/instructions/system.md")),
+    (
+        "security-policy",
+        include_str!("../assets/instructions/security-policy.md"),
+    ),
+    (
+        "scope-policy",
+        include_str!("../assets/instructions/scope-policy.md"),
+    ),
+    (
+        "token-policy",
+        include_str!("../assets/instructions/token-policy.md"),
+    ),
+    (
+        "tool-policy",
+        include_str!("../assets/instructions/tool-policy.md"),
+    ),
+    (
+        "reporting-policy",
+        include_str!("../assets/instructions/reporting-policy.md"),
+    ),
+];
+
+/// Install any missing instruction files into `dir` from the
+/// embedded copies. Existing files are never overwritten or
+/// modified (user edits win, even if empty — loading then
+/// reports the problem instead of silently replacing the file).
+/// Returns the file names installed. Refuses to write through a
+/// symlinked directory or onto a symlinked file.
+pub fn ensure_instructions_installed(dir: &Path) -> Result<Vec<String>, String> {
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "instructions directory {} is a symlink; refusing to auto-install through it (set paths.instructions_dir to a real directory)",
+                dir.display()
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(format!(
+                "instructions path {} exists and is not a directory",
+                dir.display()
+            ));
+        }
+    }
+    std::fs::create_dir_all(dir).map_err(|e| {
+        format!(
+            "cannot create instructions directory {}: {e}",
+            dir.display()
+        )
+    })?;
+    let mut installed = Vec::new();
+    for (stem, content) in EMBEDDED_INSTRUCTIONS {
+        let path = dir.join(format!("{stem}.md"));
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(format!(
+                "instruction file {} is a symlink; refusing to auto-install over it",
+                path.display()
+            ));
+        }
+        // create_new: atomic no-overwrite, race-safe.
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                use std::io::Write;
+                file.write_all(content.as_bytes()).map_err(|e| {
+                    format!("cannot write instruction file {}: {e}", path.display())
+                })?;
+                installed.push(format!("{stem}.md"));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(format!(
+                    "cannot install instruction file {}: {e}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(installed)
+}
 
 #[derive(Debug, Clone)]
 pub struct InstructionSet {
@@ -78,7 +173,7 @@ pub fn load_instructions(dir: &Path) -> Result<InstructionSet, String> {
         let path = canonical.join(format!("{stem}.md"));
         let resolved = path.canonicalize().map_err(|_| {
             format!(
-                "missing instruction file {} (all six instructions/*.md files are required; there is no built-in fallback)",
+                "missing instruction file {} (all six instructions/*.md files are required)",
                 path.display()
             )
         })?;
@@ -235,5 +330,47 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let err = load_instructions(dir.path()).unwrap_err();
         assert!(err.contains("missing instruction file"), "{err}");
+    }
+    #[test]
+    fn auto_install_fills_missing_never_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("nested/instructions");
+        let installed = ensure_instructions_installed(&target).unwrap();
+        assert_eq!(installed.len(), 6, "{installed:?}");
+        // Installed set loads and matches the embedded content.
+        let set = load_instructions(&target).unwrap();
+        assert_eq!(set.segments.len(), 6);
+        for (stem, content) in EMBEDDED_INSTRUCTIONS {
+            assert_eq!(
+                std::fs::read_to_string(target.join(format!("{stem}.md"))).unwrap(),
+                *content
+            );
+        }
+        // Second run: nothing installed, user edit preserved.
+        std::fs::write(target.join("system.md"), "# my edit\nCustom.\n").unwrap();
+        std::fs::remove_file(target.join("token-policy.md")).unwrap();
+        let installed = ensure_instructions_installed(&target).unwrap();
+        assert_eq!(installed, vec!["token-policy.md".to_string()]);
+        assert_eq!(
+            std::fs::read_to_string(target.join("system.md")).unwrap(),
+            "# my edit\nCustom.\n"
+        );
+        // Even an empty user file is never overwritten; the
+        // loader reports it instead.
+        std::fs::write(target.join("system.md"), "").unwrap();
+        assert!(ensure_instructions_installed(&target).unwrap().is_empty());
+        assert!(load_instructions(&target).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_install_refuses_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(ensure_instructions_installed(&link).is_err());
+        assert!(std::fs::read_dir(&real).unwrap().next().is_none());
     }
 }

@@ -603,6 +603,8 @@ fn class_of(tool: &str) -> Option<&'static str> {
 /// Signal score per class helper: keyword hits weigh 3 each; generic
 /// words that appear on almost every page (token/user/path) were
 /// removed from the table so they cannot pin a wrong class.
+/// (Test-only wrapper; production goes through EngageGuard.)
+#[cfg(test)]
 fn engage_helpers(signal: &str, step: u64) -> Vec<&'static str> {
     EngageGuard::default().helpers(signal, step)
 }
@@ -657,7 +659,7 @@ impl EngageGuard {
                 // Rotation tie-break: classes take turns leading when
                 // no signal separates them, so an opaque prompt still
                 // cycles through every class across steps.
-                let rotation = if hits == 0 && (i as u64 + step) % 4 == 0 {
+                let rotation = if hits == 0 && (i as u64 + step).is_multiple_of(4) {
                     1
                 } else {
                     0
@@ -672,7 +674,7 @@ impl EngageGuard {
             && CLASS_HELPERS
                 .iter()
                 .all(|(kws, _, _)| !kws.iter().any(|k| h.contains(k)))
-            && step % 4 == 0
+            && step.is_multiple_of(4)
         {
             out[3] = "katana_crawl";
         }
@@ -1962,10 +1964,10 @@ impl<'a> Agent<'a> {
             }
             if let Some(nudge) = pending_nudge.take() {
                 messages.push(rustysec_providers::Message::user(nudge));
-            } else if let Some(hint) = engage_hint {
-                if steps > 1 {
-                    messages.push(rustysec_providers::Message::user(hint));
-                }
+            } else if let Some(hint) = engage_hint
+                && steps > 1
+            {
+                messages.push(rustysec_providers::Message::user(hint));
             }
             // First action step and post-narration retries require a
             // tool call; later steps stay auto so the model can
@@ -2268,7 +2270,7 @@ impl<'a> Agent<'a> {
                         &proposal.name,
                         None,
                         ErrorCode::Validation,
-                        &format!("Blocked (engage anti-loop): {reason}"),
+                        format!("Blocked (engage anti-loop): {reason}"),
                     );
                     emit(
                         on_event,
@@ -2339,10 +2341,10 @@ impl<'a> Agent<'a> {
                         approval_decision: gate_outcome.approval_decision.clone(),
                     },
                 );
-                if let Some(ev) = &envelope.evidence_id {
-                    if !memory.evidence_ids.contains(ev) {
-                        memory.evidence_ids.push(ev.clone());
-                    }
+                if let Some(ev) = &envelope.evidence_id
+                    && !memory.evidence_ids.contains(ev)
+                {
+                    memory.evidence_ids.push(ev.clone());
                 }
                 memory.ledger.push(format!(
                     "{} {} -> {} {}",
@@ -2502,10 +2504,10 @@ impl<'a> Agent<'a> {
                 budget.session_limit
             );
         }
-        if termination == TerminationReason::Completed {
-            if let Some(warning) = grounding_warning(&final_text, &memory.evidence_ids) {
-                final_text.push_str(&warning);
-            }
+        if termination == TerminationReason::Completed
+            && let Some(warning) = grounding_warning(&final_text, &memory.evidence_ids)
+        {
+            final_text.push_str(&warning);
         }
         TaskOutcome {
             final_text,

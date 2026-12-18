@@ -484,16 +484,16 @@ fn proxy_run(
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                if let Ok(meta) = std::fs::metadata(&key_path) {
-                    if meta.permissions().mode() & 0o077 != 0 {
-                        return Err(CliError::new(
-                            3,
-                            format!(
-                                "CA key {} is group/world-accessible; chmod 600 it before use (DH-9)",
-                                key_path.display()
-                            ),
-                        ));
-                    }
+                if let Ok(meta) = std::fs::metadata(&key_path)
+                    && meta.permissions().mode() & 0o077 != 0
+                {
+                    return Err(CliError::new(
+                        3,
+                        format!(
+                            "CA key {} is group/world-accessible; chmod 600 it before use (DH-9)",
+                            key_path.display()
+                        ),
+                    ));
                 }
             }
             let key_pem = std::fs::read_to_string(&key_path).map_err(|e| {

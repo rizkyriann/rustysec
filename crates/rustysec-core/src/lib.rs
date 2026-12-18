@@ -5,6 +5,7 @@ pub mod config;
 pub mod coverage;
 pub mod discipline;
 pub mod engage;
+pub mod language;
 pub mod methodology;
 pub mod redact;
 pub mod triage;
@@ -16,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use config::Config;
+pub use language::UiLanguage;
 
 /// Model routing tier (PRD §11.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,10 +194,10 @@ fn random_u128() -> u128 {
     {
         use std::io::Read;
         let mut buf = [0u8; 16];
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-            if f.read_exact(&mut buf).is_ok() {
-                return u128::from_le_bytes(buf);
-            }
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+            && f.read_exact(&mut buf).is_ok()
+        {
+            return u128::from_le_bytes(buf);
         }
     }
     let nanos = SystemTime::now()

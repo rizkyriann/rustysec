@@ -378,13 +378,13 @@ pub fn scan_roots(
                         meta.name, cand.dir_name
                     )));
                 }
-                if let Some(cat_dir) = &cand.category_dir {
-                    if &meta.category != cat_dir {
-                        issues.push(Issue::error(format!(
-                            "category `{}` does not match directory `{cat_dir}`",
-                            meta.category
-                        )));
-                    }
+                if let Some(cat_dir) = &cand.category_dir
+                    && &meta.category != cat_dir
+                {
+                    issues.push(Issue::error(format!(
+                        "category `{}` does not match directory `{cat_dir}`",
+                        meta.category
+                    )));
                 }
                 if body_est > crate::validate::BODY_HARD_CAP {
                     issues.push(Issue::error(format!(
@@ -519,10 +519,10 @@ fn resolve_compat_dependencies(index: &mut SkillIndex) {
             if node == target {
                 return true;
             }
-            if seen.insert(node.clone()) {
-                if let Some(deps) = graph.get(&node) {
-                    stack.extend(deps.iter().cloned());
-                }
+            if seen.insert(node.clone())
+                && let Some(deps) = graph.get(&node)
+            {
+                stack.extend(deps.iter().cloned());
             }
         }
         false
@@ -742,18 +742,18 @@ pub fn full_validate(entry: &SkillEntry) -> Vec<Issue> {
             }
         }
         // Declared references must exist under references/.
-        if let Some(meta) = &entry.metadata {
-            if let Some(dir) = entry.path.parent() {
-                for reference in &meta.references {
-                    let ref_path = dir.join("references").join(reference);
-                    if !ref_path.is_file() {
-                        issues.push(
-                            Issue::error(format!(
-                                "declared reference `{reference}` not found under references/"
-                            ))
-                            .field("references"),
-                        );
-                    }
+        if let Some(meta) = &entry.metadata
+            && let Some(dir) = entry.path.parent()
+        {
+            for reference in &meta.references {
+                let ref_path = dir.join("references").join(reference);
+                if !ref_path.is_file() {
+                    issues.push(
+                        Issue::error(format!(
+                            "declared reference `{reference}` not found under references/"
+                        ))
+                        .field("references"),
+                    );
                 }
             }
         }

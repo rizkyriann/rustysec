@@ -14,15 +14,16 @@
 pub mod app;
 pub mod bridge;
 pub mod data;
+pub mod i18n;
 pub mod keys;
 pub mod render;
 pub mod sanitize;
 pub mod theme;
 
 pub use app::{
-    ActionRequest, Activity, ActivityPhase, App, ApprovalPrompt, ConfirmPrompt, Effect, Form,
-    FormKind, Header, OnboardingStep, PROVIDER_PRESETS, ProviderForm, ProviderPreset, ScopeForm,
-    ScopeSetupDraft, Screen, UiEvent, update,
+    ActionRequest, Activity, ActivityPhase, App, ApprovalPrompt, ConfirmPrompt, Effect, EngageForm,
+    Form, FormKind, Header, OnboardingStep, PROVIDER_PRESETS, ProviderForm, ProviderPreset,
+    ScopeForm, ScopeSetupDraft, Screen, UiEvent, update,
 };
 pub use bridge::{
     ActionOutcome, AgentUiEvent, ApprovalBridge, Backend, BridgeControl, EventBridge, NoBackend,
@@ -32,6 +33,7 @@ pub use data::{
     CandidateView, DataPatch, Loader, ProviderModelList, ProviderSetupData, ScopeData,
     ScopePreviewData, Snapshot,
 };
+pub use i18n::UiLanguage;
 pub use keys::Keymap;
 pub use theme::{Theme, ThemeKind};
 
@@ -187,6 +189,13 @@ pub fn run(options: TuiOptions) -> Result<u8, String> {
         options.report_format.clone(),
         snapshot,
     );
+    // UI language: flag/env/config already merged into
+    // ui.language by the CLI loader; auto follows the locale.
+    let locale = std::env::var("LC_ALL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var("LANG").ok());
+    app.lang = options.config.ui_language(locale.as_deref());
     if let Ok((w, h)) = crossterm::terminal::size() {
         app.size = (w, h);
     }
@@ -498,8 +507,11 @@ fn refresh_patch(loader: &Loader, app: &App, screen: Screen) -> DataPatch {
             // Scope Setup (s) saves through the writer and updates
             // the panel + next submit without restart.
             DataPatch::Notice(
-                "scope shown is the active one; press s for Scope Setup (external file edits need a restart)"
-                    .to_string(),
+                app.t(
+                    "scope shown is the active one; press s for Scope Setup (external file edits need a restart)",
+                    "scope yang tampil adalah yang aktif; tekan s untuk Scope Setup (edit file eksternal perlu restart)",
+                )
+                .to_string(),
             )
         }
     }

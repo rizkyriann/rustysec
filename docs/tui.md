@@ -200,6 +200,9 @@ the program requires a research header.
 ## Config
 
 ```toml
+[ui]
+language = "auto"          # en | id | auto (see Language below)
+
 [tui]
 theme = "default"          # default | high-contrast | mono
 mouse = false              # off preserves terminal text selection
@@ -227,6 +230,35 @@ approval modal, `s` consistently means Scope Setup. Unknown
 `[tui]` keys warn like other config sections. `NO_COLOR` (any
 value) and `TERM=dumb` force the mono theme; severity/status are
 always text labels, never color alone.
+
+## Language (English / Indonesian)
+
+The TUI renders in English or Indonesian. Selection, highest
+precedence first: `--lang en|id|auto` flag, `RUSTYSEC_LANG`
+environment variable, `[ui] language` in config, the
+`tui.language` alias, then `auto` — which follows the POSIX
+locale (`LC_ALL`, then `LANG`; `id_ID.UTF-8` → Indonesian) and
+falls back to English for anything else. English is therefore
+the default on a non-Indonesian locale:
+
+```sh
+rustysec --lang id tui     # Indonesian TUI
+RUSTYSEC_LANG=id rustysec tui
+```
+
+Localized surfaces: tabs, header/footer, Dashboard panels,
+Agent empty state/safety banner/stats/placeholder,
+Sessions/Findings/Tools/Scope/Report/Auth/Engage titles and
+empty states, the help overlay, the approval modal
+(decision/impact/risk/scope summaries and choices), and the
+Provider/Scope/Engage form steps. Anything not yet translated
+— deep detail views, backend/status messages, tool/finding/
+session data, report preview content, and all CLI output —
+stays in English. Identifiers, commands, config keys, tool
+names, risk-class slugs, and status values are never
+localized, so TUI text still matches CLI output, config files,
+and audit records exactly. Language is presentation only: it
+cannot change scope, approvals, budgets, or any policy.
 
 ## Terminal behavior
 

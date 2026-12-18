@@ -351,15 +351,15 @@ fn validate_dalfox(args: DalfoxArgs) -> Result<ValidatedDalfox, ToolError> {
                 }
             }
         }
-        if params.is_empty() {
-            if let Some(data) = &args.data {
-                for pair in data.split('&') {
-                    let name = pair.split('=').next().unwrap_or("");
-                    if valid_param_name(name) && !credential_key(&format!("{name}=")) {
-                        let pinned = format!("{name}:body");
-                        if !params.contains(&pinned) {
-                            params.push(pinned);
-                        }
+        if params.is_empty()
+            && let Some(data) = &args.data
+        {
+            for pair in data.split('&') {
+                let name = pair.split('=').next().unwrap_or("");
+                if valid_param_name(name) && !credential_key(&format!("{name}=")) {
+                    let pinned = format!("{name}:body");
+                    if !params.contains(&pinned) {
+                        params.push(pinned);
                     }
                 }
             }

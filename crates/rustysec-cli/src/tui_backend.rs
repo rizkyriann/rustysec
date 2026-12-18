@@ -770,6 +770,99 @@ impl CliBackend {
                     ))),
                 })
             }
+            ActionRequest::EngagementCreate {
+                name,
+                engagement_type,
+                budget_tokens,
+            } => {
+                // Engage wizard: bind to the *active* scope only —
+                // the same precedence the TUI loaded at startup
+                // (--scope > [scope] scope_file >
+                // security.default_scope_path), where --scope also
+                // covers a scope saved/activated in this TUI
+                // session. Deliberately no `./scope.toml` fallback:
+                // a found-but-inactive file must be activated by
+                // the operator first, never used implicitly.
+                let (loaded, store) = phase6_cli::open_store(cli).map_err(err)?;
+                let scope_path = cli
+                    .scope
+                    .clone()
+                    .or_else(|| {
+                        loaded
+                            .config
+                            .scope
+                            .scope_file
+                            .as_ref()
+                            .map(|p| crate::config_load::expand_home(p))
+                    })
+                    .or_else(|| {
+                        loaded
+                            .config
+                            .security
+                            .default_scope_path
+                            .as_ref()
+                            .map(|p| crate::config_load::expand_home(p))
+                    })
+                    .ok_or_else(|| {
+                        "no active scope: press s for Scope Setup (or e to activate a found scope), then create the engagement with n".to_string()
+                    })?;
+                let scope = crate::scope_cli::load_scope_file(&scope_path)?;
+                // Type from the wizard, else the scope declaration
+                // (same rule as CLI engagement new); mode follows
+                // the type, autonomy follows CLI/config.
+                let declared_type = engagement_type.or_else(|| scope.engagement_type.clone());
+                let parsed_type = match &declared_type {
+                    Some(raw) => Some(
+                        raw.parse::<rustysec_core::methodology::EngagementType>()
+                            .map_err(|e| err(crate::CliError::new(2, e)))?,
+                    ),
+                    None => None,
+                };
+                let mode = parsed_type
+                    .map(|kind| kind.mode_str().to_string())
+                    .unwrap_or_else(|| {
+                        cli.mode
+                            .clone()
+                            .unwrap_or_else(|| loaded.config.agent.mode.clone())
+                    });
+                let autonomy = cli
+                    .autonomy
+                    .clone()
+                    .unwrap_or_else(|| loaded.config.agent.autonomy.clone());
+                let program = scope.program.clone().unwrap_or_default();
+                let eng = store
+                    .create_engagement_typed(
+                        &name,
+                        &scope.hash,
+                        scope.name.as_deref(),
+                        &mode,
+                        &autonomy,
+                        budget_tokens,
+                        parsed_type.map(|kind| kind.as_str()),
+                        &program,
+                    )
+                    .map_err(|e| err(phase6_cli::storage_err(e)))?;
+                Ok(ActionOutcome {
+                    notice: format!(
+                        "engagement '{}' created from active scope {} (hash {}…, type {}, mode {}, autonomy {}{}) · next: Agent (2) for a first target, or stay here for coverage/intents as work is recorded · zero tokens spent",
+                        eng.name,
+                        scope_path.display(),
+                        &eng.scope_hash[..12.min(eng.scope_hash.len())],
+                        eng.engagement_type.as_deref().unwrap_or("unset"),
+                        eng.mode,
+                        eng.autonomy,
+                        eng.budget_tokens
+                            .map(|b| format!(", budget {b} tokens"))
+                            .unwrap_or_default()
+                    ),
+                    refresh: Some(Screen::Engagement),
+                    session_id: None,
+                    provider: None,
+                    provider_models: None,
+                    scope_preview: None,
+                    scope: None,
+                })
+            }
             ActionRequest::ReportExport {
                 report_type,
                 format,
@@ -1436,6 +1529,86 @@ mod tests {
         let db = dir.path().join("data/rustysec.db");
         let store = rustysec_storage::Store::open(&db).unwrap();
         assert!(store.audit_event_count().unwrap() >= 1);
+    }
+
+    #[test]
+    fn engagement_create_from_active_scope_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = write_config(
+            dir.path(),
+            "http://127.0.0.1:9/v1",
+            "RUSTYSEC_TUI_MISSING_KEY_XYZ",
+        );
+        let scope_path = dir.path().join("scope.toml");
+        std::fs::write(
+            &scope_path,
+            "name=\"Example Program\"\nallowlist=[\"example.com\"]\nengagement_type=\"bug-bounty\"\n[program]\nplatform=\"hackerone\"\n[[program.required_headers]]\nname=\"X-HackerOne-Research\"\nvalue=\"researcher-97\"\n",
+        )
+        .unwrap();
+
+        // No active scope (file merely exists nearby): refused,
+        // never a silent ./scope.toml fallback.
+        let cli =
+            Cli::try_parse_from(["rustysec", "--config", cfg.to_str().unwrap(), "tui"]).unwrap();
+        let mut backend = CliBackend::new(cli.for_tui_backend());
+        let err = backend
+            .action(ActionRequest::EngagementCreate {
+                name: "example-program".into(),
+                engagement_type: Some("bug-bounty".into()),
+                budget_tokens: None,
+            })
+            .unwrap_err();
+        assert!(err.contains("no active scope"), "{err}");
+
+        // Active scope via --scope: created, bound to its hash and
+        // program rules; header value never in the notice.
+        let cli = Cli::try_parse_from([
+            "rustysec",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--scope",
+            scope_path.to_str().unwrap(),
+            "tui",
+        ])
+        .unwrap();
+        let mut backend = CliBackend::new(cli.for_tui_backend());
+        let out = backend
+            .action(ActionRequest::EngagementCreate {
+                name: "example-program".into(),
+                engagement_type: Some("bug-bounty".into()),
+                budget_tokens: Some(50_000),
+            })
+            .unwrap();
+        assert!(
+            out.notice.contains("created from active scope"),
+            "{}",
+            out.notice
+        );
+        assert!(out.notice.contains("zero tokens"), "{}", out.notice);
+        assert!(!out.notice.contains("researcher-97"), "{}", out.notice);
+        assert_eq!(out.refresh, Some(Screen::Engagement));
+        let db = dir.path().join("data/rustysec.db");
+        let store = rustysec_storage::Store::open(&db).unwrap();
+        let eng = store.get_engagement("example-program").unwrap();
+        let scope = rustysec_tools::scope::NetworkScope::parse(
+            &std::fs::read_to_string(&scope_path).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(eng.scope_hash, scope.hash);
+        assert_eq!(eng.engagement_type.as_deref(), Some("bug-bounty"));
+        assert_eq!(eng.budget_tokens, Some(50_000));
+        assert_eq!(eng.program.platform.as_deref(), Some("hackerone"));
+        assert_eq!(eng.program.required_headers.len(), 1);
+
+        // Duplicate name surfaces as an error for the wizard.
+        let err = backend
+            .action(ActionRequest::EngagementCreate {
+                name: "example-program".into(),
+                engagement_type: Some("bug-bounty".into()),
+                budget_tokens: None,
+            })
+            .unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
     }
 
     #[test]

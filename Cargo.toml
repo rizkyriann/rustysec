@@ -20,6 +20,8 @@ edition = "2024"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 authors = ["the RustySec contributors"]
+repository = "https://github.com/rizkyriann/rustysec"
+keywords = ["security", "agent", "llm", "bug-bounty", "recon"]
 
 [workspace.dependencies]
 clap = { version = "4.6", features = ["derive"] }

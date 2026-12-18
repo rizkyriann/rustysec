@@ -57,7 +57,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const EXAMPLE_CONFIG: &str = include_str!("../../../examples/config.toml");
+// Symlink to examples/config.toml (single source; cargo copies
+// the content into the .crate file so packaging stays complete).
+const EXAMPLE_CONFIG: &str = include_str!("../assets/config.toml");
 
 const DEFAULT_AUDIT_PROMPT: &str = "Audit this local path read-only: summarize its structure, flag secret-pattern matches (never print secret values), risky configuration, and obvious security issues. Cite evidence IDs for observations. This is a basic guided review only.";
 
@@ -106,21 +108,19 @@ pub(crate) struct ChatOptions {
 #[command(
     name = "rustysec",
     version,
-    about = "RustySec — CLI-first, token-efficient AI cybersecurity agent (Phase 9 TUI; Phase 6 sessions/findings/memory/data; Phase 5 adapters/scan)",
-    long_about = "RustySec provides a bounded agent loop with policy-gated typed tools \
-(read-only filesystem tools and Git read-only shell templates), instruction-file context \
-(instructions/*.md), a skills engine that discovers/validates/routes your existing SKILL.md \
-skills (no catalog is shipped), enforced token budgets with soft warnings and hard stops, \
-budgeted context assembly with deterministic compression, a persistent tool-output cache \
-with age disclosure, evidence-slice retrieval, approval prompts, scope enforcement, a basic \
-guided audit command, configuration management, and token/cost usage reporting by phase/task \
-with cache and estimator statistics. Phase 6 adds session list/show/resume/delete/export/import, a durable findings store, explicit long-term memory, and data status/check/prune/backup/restore/audit-verify (offline). Phase 5 adds external adapters (gitleaks, semgrep, subfinder, httpx, nuclei; user-installed only), a guided scan command, and tools list|doctor. Phase 10 Wave A adds nmap/katana adapters and an auth-session vault (auth add|list|show|forget; scan/chat --auth <profile>, header values never model-visible). Wave B adds ffuf/whatweb/trivy adapters (operator wordlist + volume estimate, aggression-gated fingerprinting, offline-DB local SCA/misconfig). Wave C adds the dalfox_xss adapter (dalfox v3, reflected-only default, intrusive approve-each, no cache) and the findings validation engine (findings validate: safe deterministic re-probes, promotion only with probe evidence, zero LLM calls). Wave D adds the knowledge layer: skill reference indexing/slicing (skills show/explain, --reference <skill>:<file>#<section>), deterministic CWE/CVE mapping, engagement prioritization (findings prioritize), and coverage-gap disclosure (findings coverage, scan/report), plus recon-full/web-authenticated/validate-findings workflows. Phase 11 adds the engagement graph/coverage/intents, planner-worker hunt loop, Wave C recording proxy (loopback, scope-bound, operator CA never auto-installed) with proof binding (validated requires proof) and the replay-diff retester, and Wave D deep recon (archive_urls/gau, cert_mining/crt.sh native, dns_resolve/dnsx + takeover candidates, js_analyze + optional offline jsluice, param_discover typed probe, ffuf vhost mode), and Wave E active validation (ssrf_probe operator callback, ssti_probe canary, sqlmap_detect + nuclei sqli/ssti tags, idor_probe two-account, race/cache/smuggling safe probes; all intrusive approve-each, detection-only), and Wave F synthesis (deterministic chaining with proof-per-link, transparent intent prioritization, graph chains|prioritize, report --engagement coverage/proof/chain sections, TUI Engage screen + proof viewer; zero LLM tokens). bb-methodology Wave E adds tool routing (37 adapters): naabu CONNECT breadth + wafw00f context adopted, native reflection triage + URL dedup, and constrained approve-each interactsh (self-hosted preferred)/waymore/arjun/nomore403/amass/puredns/s3scanner/trufflehog adapters; ghauri/mantra/subzy/byp4xx/cewl/paramspider rejected with no adapter. bb-methodology Wave F adds pushback protocol (3 additional hunt skills + re-attack + documented negatives + tested list), deep-coverage opt-in (last-stage, explicit acceptance, gap map, ranked hypotheses, high-impact stop), escalation/chaining methodology paths with minimum-proof stop conditions and 0-1-click/affected-user quantification, A->B sibling clusters, csrf/cors/oauth/jwt/graphql/xxe/business-logic/ato/deserialization coverage vocabulary with honest manual/gap status, and TUI Engage parity (engagement pushback|deep-coverage|escalate|siblings|coverage-vocab; migration 0011).\n\n\
+    help_template = "{about-with-newline}\n{usage-heading} {usage}\n\nStart:\n  tui         Terminal UI over the same core as the CLI (requires a TTY)\n  chat        Chat with the agent (REPL, one-shot, or piped stdin)\n  config      Inspect and manage configuration (offline)\n  provider    Provider endpoint/model/key status (masked)\n  scope       Network scope setup: init wizard/flags, import scope.md/target.csv\n  tools       External tool adapters: list/doctor (offline)\n  skills      Skills engine: list/install/show/validate (offline)\n\nRecon:\n  scan        Guided external-tool scan of an in-scope target (requires --scope)\n  audit       Basic guided read-only audit of a local path\n  hunt        Planner-worker hunt loop over an engagement\n  engage      Autonomous lab engagement loop (requires --scope, lab mode only)\n  workflow    Deterministic workflow templates over guided tools + report\n  auth        Auth-session vault: add/list/show/forget (offline)\n  engagement  Engagements: new/list/show/archive/export (offline)\n\nReport:\n  findings    Durable findings store: list/show/status/validate/export\n  report      Deterministic reports from the findings store (offline)\n  candidate   Candidate state machine: hypothesis -> report-ready\n  discipline  Discipline gates: marker/body-diff/timing/layer-ordering checks\n  triage      Triage gates: 7-Question Gate, pre-severity, platform reports\n  graph       Engagement graph: assets/edges/coverage/gaps (offline)\n  intent      Intents: list/show/approve/skip/propose (offline)\n  proof       Proof binding: bind/list recorded request/response proof\n\nAdvanced:\n  session     Sessions: list/show/resume/rename/archive/delete/export/import\n  memory      Explicit long-term memory: list/show/add/forget (offline)\n  data        Storage: status/check/prune/backup/restore/audit-verify (offline)\n  usage       Token/cost usage report (offline)\n  proxy       Recording proxy: ca init/show, run (loopback), captures\n  help        Print this message or the help of the given subcommand(s)\n\nOptions:\n{options}",
+    about = "RustySec — CLI-first, token-efficient AI cybersecurity agent for authorized security work",
+    long_about = "RustySec is a token-efficient recon/audit assistant: deterministic Rust code parses, filters, scope-checks, budgets, and stores evidence locally, and the LLM is called only for judgment with compact structured context. Typed tools run through a policy gate (scope, approval, rate limit, audit) — there is no raw shell path. Bring your own SKILL.md skills; no skill catalog ships with RustySec.\n\n\
+Start: `rustysec tui` for the guided Dashboard, or `rustysec chat \"...\"`. Network work needs a scope file (`rustysec scope init` / `scope import`); scope is technical enforcement, not legal permission. Browsing, reports, usage, and `tools doctor` are offline and spend \
+zero LLM tokens. Instruction files are embedded and auto-installed on first agent run \
+(existing files are never overwritten).\n\n\
 Exit codes: 0 success · 1 general error · 2 usage/config/not-found error · \
 3 policy/scope block · 4 budget/context hard stop · 5 provider error · \
 6 tool/no-progress/limit · 130 user interrupt · 141 broken pipe (SIGPIPE).\n\n\
 Prompts and compact tool-result envelopes are sent to the provider endpoint you configure; \
 raw tool output stays in the local evidence store. API keys are read only from the \
-environment variable named by provider.api_key_env (env wins) or the separate 0600 credential file written by Dashboard Provider Setup; never config.toml."
+environment variable named by provider.api_key_env (env wins) or the separate 0600 credential \
+file written by Dashboard Provider Setup; never config.toml."
 )]
 pub(crate) struct Cli {
     /// Use this config file instead of user/project config
@@ -138,6 +138,11 @@ pub(crate) struct Cli {
     /// Autonomy: manual|assisted|autonomous
     #[arg(long, global = true)]
     autonomy: Option<String>,
+    /// UI language for the TUI: en|id|auto (auto follows
+    /// LC_ALL/LANG, English fallback; overrides RUSTYSEC_LANG
+    /// and [ui] language; commands/identifiers unchanged)
+    #[arg(long, global = true, value_parser = ["en", "id", "auto"])]
+    pub(crate) lang: Option<String>,
     /// Machine-readable JSON output (one-shot chat, usage, config show)
     #[arg(long, global = true)]
     pub(crate) json: bool,
@@ -147,7 +152,7 @@ pub(crate) struct Cli {
     /// Suppress status and usage lines
     #[arg(long, global = true)]
     quiet: bool,
-    /// Override the task token budget for this run (phase caps scale;
+    /// Override the task token budget for this run (budget caps scale;
     /// operator-only, audit-logged)
     #[arg(long = "budget-tokens", global = true, conflicts_with = "no_budget")]
     budget_tokens: Option<u64>,
@@ -158,8 +163,8 @@ pub(crate) struct Cli {
     /// Network scope file (allowlist/exclusions TOML)
     #[arg(long, global = true)]
     pub(crate) scope: Option<PathBuf>,
-    /// Operator override (SS-7): allow adapters with no required-
-    /// header channel (nmap/whatweb/naabu/browser) to run under a
+    /// Operator override: allow adapters with no channel for
+    /// required headers (nmap/whatweb/naabu/browser) to run under a
     /// program that requires research headers. Their requests will
     /// NOT bear the headers; every use is audit-logged. Default:
     /// such adapters are not advertised and are blocked.
@@ -197,6 +202,7 @@ impl Cli {
             tier: self.tier.clone(),
             mode: self.mode.clone(),
             autonomy: self.autonomy.clone(),
+            lang: self.lang.clone(),
             json: false,
             verbose: self.verbose,
             quiet: self.quiet,
@@ -219,7 +225,7 @@ enum Command {
     Chat {
         /// Prompt for one-shot mode; omit for interactive REPL
         prompt: Vec<String>,
-        /// Plain Phase 1 chat: no tools advertised or executed
+        /// Plain chat: no tools advertised or executed
         #[arg(long = "no-tools")]
         no_tools: bool,
         /// Additional filesystem scope root (repeatable)
@@ -255,13 +261,13 @@ enum Command {
         /// model sees the label, never header values)
         #[arg(long = "auth")]
         auth: Option<String>,
-        /// Second auth profile label (Wave E IDOR two-account)
+        /// Second auth profile label (two-account IDOR)
         #[arg(long = "auth-b")]
         auth_b: Option<String>,
-        /// Engagement id/name: graph writes + coverage (Phase 11)
+        /// Engagement id/name: graph writes + coverage
         #[arg(long = "engagement")]
         engagement: Option<String>,
-        /// Resume an existing session by id/prefix (Phase 6)
+        /// Resume an existing session by id/prefix
         #[arg(long = "session")]
         session: Option<String>,
         /// Session title (display-only)
@@ -274,9 +280,9 @@ enum Command {
         #[arg(long = "no-transcript")]
         no_transcript: bool,
     },
-    /// Autonomous lab engagement loop (AX-3; requires --scope, lab mode)
+    /// Autonomous lab engagement loop (requires --scope, lab mode only)
     Engage {
-        /// AX-13 lab pre-approval (loopback scope only, audited)
+        /// Lab pre-approval (loopback scope only, audited)
         #[arg(long = "lab-preapprove")]
         lab_preapprove: bool,
         /// Prompt, e.g. "Target: http://127.0.0.1:8080 find the flag"
@@ -334,10 +340,10 @@ enum Command {
         /// Auth profile label from `rustysec auth add` (authenticated scan)
         #[arg(long = "auth")]
         auth: Option<String>,
-        /// Second auth profile label (Wave E IDOR two-account)
+        /// Second auth profile label (two-account IDOR)
         #[arg(long = "auth-b")]
         auth_b: Option<String>,
-        /// Engagement id/name: graph writes + coverage (Phase 11)
+        /// Engagement id/name: graph writes + coverage
         #[arg(long = "engagement")]
         engagement: Option<String>,
         /// Resume an existing session by id/prefix (scope hash must match)
@@ -422,10 +428,10 @@ enum Command {
         /// Pin a local scanner step (repeatable, executed deterministically by Rust before synthesis): gitleaks_scan|semgrep_scan|trivy_scan
         #[arg(long = "tool")]
         tools: Vec<String>,
-        /// Engagement id/name: graph writes + coverage (Phase 11)
+        /// Engagement id/name: graph writes + coverage
         #[arg(long = "engagement")]
         engagement: Option<String>,
-        /// Resume an existing session by id/prefix (Phase 6)
+        /// Resume an existing session by id/prefix
         #[arg(long = "session")]
         session: Option<String>,
         #[arg(long)]
@@ -447,7 +453,7 @@ enum Command {
         #[arg(long)]
         mock: bool,
         /// Acknowledge a live benchmark (requires a fresh API key in
-        /// the environment; see docs/live-smoke-phase-4.md)
+        /// the environment)
         #[arg(long)]
         live: bool,
         /// Repeat runs (mock runs must be identical)
@@ -457,7 +463,7 @@ enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Sessions: list/show/resume/rename/archive/delete/export/import (Phase 6)
+    /// Sessions: list/show/resume/rename/archive/delete/export/import
     Session {
         #[command(subcommand)]
         action: phase6_cli::SessionAction,
@@ -467,20 +473,20 @@ enum Command {
         #[command(subcommand)]
         action: phase6_cli::FindingsAction,
     },
-    /// Candidate state machine (bb-methodology Wave C, BM-14):
+    /// Candidate state machine:
     /// hypothesis -> signal -> reproduced -> chain-proven ->
     /// 7q-passed -> report-ready, plus rejected/retracted
     Candidate {
         #[command(subcommand)]
         action: discipline_cli::CandidateAction,
     },
-    /// Discipline gates (bb-methodology Wave C, BM-10..BM-13):
+    /// Discipline gates:
     /// marker/body-diff/timing/layer-ordering checks (offline)
     Discipline {
         #[command(subcommand)]
         action: discipline_cli::DisciplineAction,
     },
-    /// Triage gates (bb-methodology Wave D, BM-15..BM-18):
+    /// Triage gates:
     /// 7-Question Gate, pre-submission gates, Pre-Severity,
     /// never-submit classification, evidence hygiene, platform
     /// reports, submittable aggregate (offline)
@@ -498,7 +504,7 @@ enum Command {
         #[command(subcommand)]
         action: phase6_cli::DataAction,
     },
-    /// Deterministic reports from the findings store (offline; narrative opt-in, Phase 8)
+    /// Deterministic reports from the findings store (offline; narrative opt-in)
     #[command(args_conflicts_with_subcommands = true)]
     Report {
         #[command(flatten)]
@@ -506,18 +512,18 @@ enum Command {
         #[command(subcommand)]
         action: Option<phase8_cli::ReportAction>,
     },
-    /// Terminal UI over the same core as the CLI (Phase 9; requires a TTY)
+    /// Terminal UI over the same core as the CLI (requires a TTY)
     Tui {
         /// Opt-in compat skills directory (repeatable)
         #[arg(long = "skills-compat")]
         skills_compat: Vec<PathBuf>,
     },
-    /// Deterministic workflow templates over guided tools + report (Phase 8)
+    /// Deterministic workflow templates over guided tools + report
     Workflow {
         #[command(subcommand)]
         action: phase8_cli::WorkflowAction,
     },
-    /// Engagements: new/list/show/archive/export (Phase 11 Wave A, offline)
+    /// Engagements: new/list/show/archive/export (offline)
     Engagement {
         #[command(subcommand)]
         action: phase11_cli::EngagementAction,
@@ -532,20 +538,20 @@ enum Command {
         #[command(subcommand)]
         action: phase11_cli::IntentAction,
     },
-    /// Planner-worker hunt loop over an engagement (Phase 11 Wave B;
-    /// deterministic planner default, zero-token routine decisions)
+    /// Planner-worker hunt loop over an engagement
+    /// (deterministic planner default, zero-token routine decisions)
     Hunt {
         #[command(flatten)]
         args: Box<hunt::HuntArgs>,
     },
     /// Recording proxy: ca init/show, run (loopback, scope-bound),
-    /// captures (Phase 11 Wave C; zero LLM calls)
+    /// captures (zero LLM calls)
     Proxy {
         #[command(subcommand)]
         action: proxy_cli::ProxyAction,
     },
     /// Proof binding: bind/list recorded request/response proof
-    /// (verbatim-quote checked; required for validated, DH-10)
+    /// (verbatim-quote checked; required for validated findings)
     Proof {
         #[command(subcommand)]
         action: proxy_cli::ProofAction,
@@ -759,6 +765,7 @@ fn overrides(cli: &Cli) -> Overrides {
         tier: cli.tier.clone(),
         mode: cli.mode.clone(),
         autonomy: cli.autonomy.clone(),
+        lang: cli.lang.clone(),
     }
 }
 
@@ -2608,31 +2615,53 @@ fn load_instructions_cached(
 }
 
 fn resolve_instructions(cli: &Cli, loaded: &Loaded) -> CliResult<rustysec_skills::InstructionSet> {
-    // Live-test fix: resolution must work from any cwd. An explicit
-    // relative `paths.instructions_dir` resolves against the config
-    // file that supplied it (never the cwd); empty/unset auto-discovers
-    // exe-relative ancestors, then the user config dir. If an explicit
-    // relative dir does not exist, auto-discovery candidates are still
-    // tried before erroring, and the error lists every searched path.
+    // Resolution must work from any cwd. An explicit relative
+    // `paths.instructions_dir` resolves against the config file
+    // that supplied it (never the cwd); empty/unset auto-discovers
+    // exe-relative ancestors (a repo checkout), then the user
+    // config dir.
+    //
+    // First-run friction fix: the six instruction files are
+    // embedded in the binary. When no complete set is found, the
+    // missing files are auto-installed (explicit dir if
+    // configured, else <user config>/instructions) — existing
+    // files are never overwritten, so user edits always win and
+    // no manual `cp -r instructions ...` step is needed.
     let configured = loaded.config.paths.instructions_dir.trim();
-    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut explicit: Option<PathBuf> = None;
     if !configured.is_empty() {
         let expanded = config_load::expand_home(configured);
         if expanded.is_absolute() {
-            candidates.push(expanded);
-        } else if let Some(config_file) = loaded.leaf_files.get("paths.instructions_dir") {
-            if let Some(parent) = config_file.parent() {
-                let base = if parent.is_absolute() {
-                    parent.to_path_buf()
-                } else {
-                    std::env::current_dir()
-                        .unwrap_or_else(|_| PathBuf::from("."))
-                        .join(parent)
-                };
-                candidates.push(base.join(&expanded));
-            }
+            explicit = Some(expanded);
+        } else if let Some(config_file) = loaded.leaf_files.get("paths.instructions_dir")
+            && let Some(parent) = config_file.parent()
+        {
+            let base = if parent.is_absolute() {
+                parent.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .unwrap_or_else(|_| PathBuf::from("."))
+                    .join(parent)
+            };
+            explicit = Some(base.join(&expanded));
         }
     }
+    let complete = |dir: &std::path::Path| {
+        rustysec_skills::instructions::INSTRUCTION_FILES
+            .iter()
+            .all(|(stem, _, _)| dir.join(format!("{stem}.md")).is_file())
+    };
+    if let Some(dir) = &explicit {
+        if complete(dir) {
+            return load_instructions_cached(dir, cli.no_cache);
+        }
+        // Fill only the missing files in the configured dir.
+        let installed =
+            rustysec_skills::ensure_instructions_installed(dir).map_err(|e| CliError::new(2, e))?;
+        notice_instructions_installed(cli, dir, &installed);
+        return load_instructions_cached(dir, cli.no_cache);
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         let mut dir = exe.parent().map(|p| p.to_path_buf());
         for _ in 0..6 {
@@ -2642,22 +2671,36 @@ fn resolve_instructions(cli: &Cli, loaded: &Loaded) -> CliResult<rustysec_skills
             }
         }
     }
-    candidates.push(config_load::home_dir().join(".config/rustysec/instructions"));
+    let user_dir = loaded
+        .paths
+        .user_config
+        .parent()
+        .map(|p| p.join("instructions"))
+        .unwrap_or_else(|| config_load::home_dir().join(".config/rustysec/instructions"));
+    candidates.push(user_dir.clone());
     candidates.dedup();
-    let mut searched: Vec<String> = Vec::new();
     for candidate in &candidates {
-        searched.push(candidate.display().to_string());
-        if candidate.join("system.md").is_file() {
+        if complete(candidate) {
             return load_instructions_cached(candidate, cli.no_cache);
         }
     }
-    Err(CliError::new(
-        2,
-        format!(
-            "instructions directory not found (searched: {}); set paths.instructions_dir (absolute, or relative to the config file) to the directory containing system.md, security-policy.md, scope-policy.md, token-policy.md, tool-policy.md, reporting-policy.md",
-            searched.join(", ")
-        ),
-    ))
+    // Nothing complete found (fresh install, or a partial user
+    // dir): auto-install missing files into the user config dir.
+    // A partial exe-relative checkout is never written into.
+    let installed = rustysec_skills::ensure_instructions_installed(&user_dir)
+        .map_err(|e| CliError::new(2, e))?;
+    notice_instructions_installed(cli, &user_dir, &installed);
+    load_instructions_cached(&user_dir, cli.no_cache)
+}
+
+fn notice_instructions_installed(cli: &Cli, dir: &std::path::Path, installed: &[String]) {
+    if !installed.is_empty() && !cli.quiet && !stderr_notices_suppressed() {
+        eprintln!(
+            "rustysec: installed {} instruction file(s) to {} (embedded defaults; existing files are never overwritten — edit them to customize)",
+            installed.len(),
+            dir.display()
+        );
+    }
 }
 
 fn skills_install_context(cli: &Cli, loaded: &Loaded) -> skills_install::InstallContext {
@@ -3221,15 +3264,15 @@ fn skills_command(cli: &Cli, action: &SkillsAction) -> CliResult<u8> {
                     temperature: Some(0.0),
                     max_output_tokens: Some(200),
                 };
-                if let Ok(outcome) = runtime.block_on(provider.complete(&request)) {
-                    if let Some(applied) = rustysec_skills::routing::apply_fallback(
+                if let Ok(outcome) = runtime.block_on(provider.complete(&request))
+                    && let Some(applied) = rustysec_skills::routing::apply_fallback(
                         &decision,
                         &index,
                         &outcome.content,
                         loaded.config.context.max_skills_per_task as usize,
-                    ) {
-                        decision = applied;
-                    }
+                    )
+                {
+                    decision = applied;
                 }
             }
             let selected_entries: Vec<&rustysec_skills::SkillEntry> = decision
@@ -4760,27 +4803,27 @@ pub(crate) fn prepare_chat(
     } else {
         None
     };
-    if let Some(index) = &skill_index {
-        if !options.pinned_skills.is_empty() {
-            // Pin precheck: bad pins are usage errors (exit 2), not task failures.
-            let check = rustysec_skills::route(
-                index,
-                &rustysec_skills::RoutingInput {
-                    prompt: String::new(),
-                    mode,
-                    autonomy,
-                    classification: "general".into(),
-                    needs_tools: true,
-                    pinned: options.pinned_skills.clone(),
-                    allow_missing_tools: options.allow_missing_tools,
-                    max_skills: cfg.context.max_skills_per_task as usize,
-                    has_scope: network_scope.is_some(),
-                    guided_synthesis: false,
-                },
-            );
-            if let Some(error) = check.error {
-                return Err(CliError::new(2, error));
-            }
+    if let Some(index) = &skill_index
+        && !options.pinned_skills.is_empty()
+    {
+        // Pin precheck: bad pins are usage errors (exit 2), not task failures.
+        let check = rustysec_skills::route(
+            index,
+            &rustysec_skills::RoutingInput {
+                prompt: String::new(),
+                mode,
+                autonomy,
+                classification: "general".into(),
+                needs_tools: true,
+                pinned: options.pinned_skills.clone(),
+                allow_missing_tools: options.allow_missing_tools,
+                max_skills: cfg.context.max_skills_per_task as usize,
+                has_scope: network_scope.is_some(),
+                guided_synthesis: false,
+            },
+        );
+        if let Some(error) = check.error {
+            return Err(CliError::new(2, error));
         }
     }
 
@@ -5594,18 +5637,18 @@ fn run_agent_task(
     }
     refresh_memory(cli, ctx, prompt);
     // Stat-based index freshness (D3-12): rescan when files changed.
-    if let Some(index) = &ctx.skill_index {
-        if index.is_stale() {
-            if !cli.quiet && !cli.json && !ctx.suppress_output() {
-                eprintln!("[skills index stale; rescanning]");
-            }
-            ctx.skill_index = Some(scan_skills(
-                &ctx.loaded,
-                &ctx.options.skills_dirs,
-                &ctx.options.skills_compat_dirs,
-                ctx.options.trust_project_skills,
-            )?);
+    if let Some(index) = &ctx.skill_index
+        && index.is_stale()
+    {
+        if !cli.quiet && !cli.json && !ctx.suppress_output() {
+            eprintln!("[skills index stale; rescanning]");
         }
+        ctx.skill_index = Some(scan_skills(
+            &ctx.loaded,
+            &ctx.options.skills_dirs,
+            &ctx.options.skills_compat_dirs,
+            ctx.options.trust_project_skills,
+        )?);
     }
     let cfg = &ctx.loaded.config;
     let cheap_model = cfg.models.model_for(Tier::Cheap).to_string();
@@ -6130,13 +6173,12 @@ fn plain_context(
         let mut loaded_entries = Vec::new();
         let mut still_selected = Vec::new();
         for name in &decision.selected {
-            if let Some(entry) = index.get(name) {
-                if let Ok(segment) = rustysec_skills::discovery::load_skill_body_for(entry, prompt)
-                {
-                    skill_segments.push(segment);
-                    loaded_entries.push(entry);
-                    still_selected.push(name.clone());
-                }
+            if let Some(entry) = index.get(name)
+                && let Ok(segment) = rustysec_skills::discovery::load_skill_body_for(entry, prompt)
+            {
+                skill_segments.push(segment);
+                loaded_entries.push(entry);
+                still_selected.push(name.clone());
             }
         }
         decision.selected = still_selected;
@@ -6391,12 +6433,13 @@ async fn send_message(
             });
         }
     }
-    if !cli.json && !cli.quiet && !ctx.suppress_output() {
-        if let Some(decision) = &routing {
-            if !decision.selected.is_empty() {
-                eprintln!("[skills routed: {}]", decision.selected.join(", "));
-            }
-        }
+    if !cli.json
+        && !cli.quiet
+        && !ctx.suppress_output()
+        && let Some(decision) = &routing
+        && !decision.selected.is_empty()
+    {
+        eprintln!("[skills routed: {}]", decision.selected.join(", "));
     }
     // Budgeted assembly + pre-flight hard stop (plan §6-7): plain chat
     // is budget-enforced exactly like the agent loop.

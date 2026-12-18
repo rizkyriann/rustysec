@@ -120,7 +120,7 @@ pub enum FindingsAction {
     },
     /// Show one finding with observations and evidence links
     Show { id: String },
-    /// Change finding status (operator action; validated needs bound proof, DH-10)
+    /// Change finding status (operator action; validated needs bound proof)
     Status {
         id: String,
         status: String,
@@ -135,7 +135,7 @@ pub enum FindingsAction {
     },
     /// Merge finding <other> into <survivor> (operator action)
     Merge { survivor: String, other: String },
-    /// Set the internal-audit control mapping (BM-3), e.g. "NIST AC-3"
+    /// Set the internal-audit control mapping, e.g. "NIST AC-3"
     ControlMapping {
         id: String,
         /// Control reference (PCI/ISO/NIST/GDPR…)
@@ -162,13 +162,13 @@ pub enum FindingsAction {
         #[arg(long)]
         yes: bool,
     },
-    /// Set CVSS 3.1 vector; Rust computes the score (Phase 8)
+    /// Set CVSS 3.1 vector; Rust computes the score
     Cvss {
         id: String,
         #[arg(long)]
         vector: String,
     },
-    /// Attach an operator citation record (never fetched, Phase 8)
+    /// Attach an operator citation record (never fetched)
     Cite {
         id: String,
         #[arg(long)]
@@ -181,7 +181,7 @@ pub enum FindingsAction {
         #[arg(long)]
         affected: Option<String>,
     },
-    /// Safe deterministic re-probe (Phase 10 Wave C, intrusive
+    /// Safe deterministic re-probe (intrusive
     /// approve-each; promotion only with probe evidence)
     Validate {
         id: String,
@@ -218,7 +218,7 @@ pub enum FindingsAction {
         dry_run: bool,
     },
     /// Retester: replay recorded proof request + deterministic
-    /// diff (Phase 11 Wave C, intrusive approve-each)
+    /// diff (intrusive approve-each)
     Retest {
         id: String,
         /// Proof id (default: latest proxy proof with quote)
@@ -238,7 +238,7 @@ pub enum FindingsAction {
         #[arg(long = "dry-run")]
         dry_run: bool,
     },
-    /// Deterministic engagement prioritization (Wave D; Rust
+    /// Deterministic engagement prioritization (Rust
     /// scoring, not model-ranked; offline)
     Prioritize {
         #[arg(long)]
@@ -246,7 +246,7 @@ pub enum FindingsAction {
         #[arg(long, default_value_t = 10)]
         limit: usize,
     },
-    /// Methodology coverage-gap disclosure (Wave D; offline)
+    /// Methodology coverage-gap disclosure (offline)
     Coverage {
         #[arg(long)]
         project: Option<String>,

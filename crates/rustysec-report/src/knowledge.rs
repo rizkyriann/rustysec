@@ -261,10 +261,10 @@ pub fn map_finding_with_freshness(
         "header-tls" => Some("CWE-693"),
         _ => None,
     };
-    if let Some(cwe) = class_cwe {
-        if cwes.insert(cwe.to_string()) {
-            sources.push("validation-class");
-        }
+    if let Some(cwe) = class_cwe
+        && cwes.insert(cwe.to_string())
+    {
+        sources.push("validation-class");
     }
     // Nuclei tags / template id.
     let tags = darr(&detail, "tags");

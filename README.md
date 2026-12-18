@@ -85,14 +85,14 @@ no daemon) and **Rust stable ≥ 1.89** to build from source (the locked
 git clone https://github.com/rizkyriann/rustysec.git
 cd rustysec
 cargo install --path crates/rustysec-cli --locked --force
-mkdir -p ~/.config/rustysec
-cp -r instructions ~/.config/rustysec/
 rustysec --help
 ```
 
-The `cp` step installs the runtime instruction files; without it, chat
-and the TUI Agent tab fail with `instructions directory not found` (run
-it as the same user, repeat after `git pull` if instructions changed).
+The six runtime instruction files are embedded in the binary and
+auto-installed to `~/.config/rustysec/instructions/` on the first
+chat/TUI/scan/audit run — no manual copy step. Existing files are
+never overwritten, so your edits there always win (delete a file to
+get the current embedded default back on the next run).
 `cargo install` puts the binary in `~/.cargo/bin`; if `rustysec` is not
 found, add `export PATH="$HOME/.cargo/bin:$PATH"` to `~/.bashrc` and open
 a new terminal. Update later with `git pull` + the same install command.
@@ -110,6 +110,7 @@ rustysec tools doctor                  # verify adapters
 
 ```sh
 rustysec tui
+rustysec --lang id tui   # Indonesian TUI (en|id|auto; auto = locale, English fallback)
 ```
 
 The Dashboard guides first run inside its existing panels: the **Provider**
@@ -221,8 +222,18 @@ rustysec scope import scope.md --targets target.csv --out ./scope.toml
 
 `scope import` compiles only explicit in/out-of-scope lines
 (English/Indonesian), `Header: Name: value`, and `User-Agent:` lines;
-other prose is reported as unenforced, and CSV rows outside the
-compiled scope are rejected with reasons. `--dry-run` previews,
+other prose is reported as unenforced, and generic CSV rows outside
+the compiled scope are rejected with reasons. A HackerOne scope CSV
+(`identifier,asset_type,...,eligible_for_submission,...`, quoted
+multiline instruction fields included) is detected automatically:
+eligible `URL`/`WILDCARD` assets become the allowlist, ineligible
+ones become exclusions, and non-network assets (Google Play / App
+Store app IDs, etc.) are reported only, never network-scoped. If the
+program policy prose has a placeholder research header
+(`X-HackerOne-Research: [H1 username]`), the username is never
+guessed: pass `--hackerone-username <your-username>` (interactive
+runs prompt; writing without it fails closed, `--dry-run` previews).
+`--dry-run` previews,
 `--yes --expect-hash <hash>` scripts a previously approved write,
 `--write-project-config` registers `scope_file` in
 `.rustysec/config.toml`. A network task in chat without a scope (or
@@ -292,6 +303,8 @@ Crates: `core` (config/redaction/types) · `token` (budgets/routing/usage) ·
 - [PRD](docs/PRD.md) · [decisions](docs/decisions/) ·
   [benchmarks](docs/benchmark/) · [methodology](docs/methodology.md) ·
   [hunt](docs/hunt.md) · [graph](docs/graph.md) · [proxy/proof](docs/proxy.md)
+- [Release checklist](docs/release.md) · [Security policy](SECURITY.md) ·
+  [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
 - [Deep recon](docs/deep-recon.md) ·
   [active validation](docs/active-validation.md) ·
   [synthesis](docs/synthesis.md) · [reporting](docs/reporting.md) ·
@@ -301,17 +314,23 @@ Crates: `core` (config/redaction/types) · `token` (budgets/routing/usage) ·
 ## Development
 
 ```sh
-cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 cargo audit
+./scripts/release-check.sh   # local release gates (docs/release.md)
 ```
 
-Tests run offline with mock providers and fake tool binaries — no
-network, real API keys, or installed scanners required. Contributions
-should preserve the invariants in [AGENTS.md](AGENTS.md):
-deterministic-first, no raw LLM shell, scope/approval/budget enforcement
-in Rust, compact envelopes only, honest measurement (mock vs live).
+CI (`.github/workflows/ci.yml`) runs the same gates plus an MSRV
+1.89 check and `cargo package` hygiene on every push/PR. Tests run
+offline with mock providers and fake tool binaries — no network,
+real API keys, or installed scanners required. Contributions
+should preserve the invariants in [AGENTS.md](AGENTS.md) and
+[CONTRIBUTING.md](CONTRIBUTING.md): deterministic-first, no raw LLM
+shell, scope/approval/budget enforcement in Rust, compact envelopes
+only, honest measurement (mock vs live). No tagged release or
+prebuilt binary exists yet — see [docs/release.md](docs/release.md)
+for the release checklist and known gaps.
 
 Exit codes: `0` success · `1` general error · `2` usage/config ·
 `3` policy/scope block · `4` budget hard stop · `5` provider error ·

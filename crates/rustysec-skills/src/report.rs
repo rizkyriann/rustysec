@@ -110,13 +110,13 @@ pub fn render_report(index: &SkillIndex, kind: ReportKind) -> String {
                 entry.source.as_str(),
                 entry.trust.as_str()
             ));
-            if let Verdict::Unavailable { missing_tools } = verdict {
-                if !missing_tools.is_empty() {
-                    out.push_str(&format!(
+            if let Verdict::Unavailable { missing_tools } = verdict
+                && !missing_tools.is_empty()
+            {
+                out.push_str(&format!(
                         "    missing: {} — pin with --allow-missing-tools to load as knowledge-only, or wait for the adapter\n",
                         missing_tools.join(", ")
                     ));
-                }
             }
             if let Some(compat) = &entry.compat {
                 if let Some(meta) = &entry.metadata {

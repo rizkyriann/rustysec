@@ -246,7 +246,7 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
         }
     }
     let bytes = s.as_bytes();
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return None;
     }
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
@@ -811,10 +811,10 @@ pub fn redact_message(
             secrets.push(value.clone());
             // Individual cookie pair values too.
             for pair in value.split(';') {
-                if let Some((_, v)) = pair.trim().split_once('=') {
-                    if v.trim().len() >= 4 {
-                        secrets.push(v.trim().to_string());
-                    }
+                if let Some((_, v)) = pair.trim().split_once('=')
+                    && v.trim().len() >= 4
+                {
+                    secrets.push(v.trim().to_string());
                 }
             }
         }

@@ -314,10 +314,10 @@ pub(crate) fn set_0600(path: &Path) {
 impl Store {
     /// Open (creating/migrating lazily) the database at `path`.
     pub fn open(path: &Path) -> Result<Self, StorageError> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                ensure_dir_0700(parent)?;
-            }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            ensure_dir_0700(parent)?;
         }
         let existed_nonempty = std::fs::metadata(path)
             .map(|m| m.len() > 0)

@@ -2057,10 +2057,11 @@ pub fn extract_js(text: &str, base_url: &str) -> JsExtraction {
                 .chars()
                 .take_while(|c| !c.is_whitespace() && *c != '*' && *c != '"')
                 .collect();
-            if !value.is_empty() && !value.starts_with("data:") {
-                if let Some(resolved) = resolve_js_url(&value, base_url) {
-                    extraction.sourcemaps.push(strip_query_values(&resolved));
-                }
+            if !value.is_empty()
+                && !value.starts_with("data:")
+                && let Some(resolved) = resolve_js_url(&value, base_url)
+            {
+                extraction.sourcemaps.push(strip_query_values(&resolved));
             }
             start = idx;
         }

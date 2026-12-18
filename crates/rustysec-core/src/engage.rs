@@ -168,12 +168,12 @@ fn truncate(s: &str, n: usize) -> String {
 /// Generic flag/proof pattern detection in evidence text (AX-17).
 pub fn detect_proof(text: &str) -> Option<String> {
     for pat in ["FLAG{", "flag{", "CTF{"] {
-        if let Some(i) = text.find(pat) {
-            if let Some(j) = text[i..].find('}') {
-                let cand = &text[i..i + j + 1];
-                if cand.len() >= 8 && cand.len() <= 200 && !cand.contains(char::is_whitespace) {
-                    return Some(cand.to_string());
-                }
+        if let Some(i) = text.find(pat)
+            && let Some(j) = text[i..].find('}')
+        {
+            let cand = &text[i..i + j + 1];
+            if cand.len() >= 8 && cand.len() <= 200 && !cand.contains(char::is_whitespace) {
+                return Some(cand.to_string());
             }
         }
     }

@@ -909,28 +909,28 @@ Stay in the configured scope (never say 'authorized'). Rust policy gate decides 
             }
             // Stage 4: working-memory narrative compresses to structured
             // facts only (facts themselves never drop).
-            if est > cap {
-                if let Some(i) = segments.iter().position(|s| s.name == "working-memory") {
-                    let text = format!(
-                        "Task classification: {classification}. Working memory (structured facts only; narrative compressed under budget pressure):\n{}",
-                        structured.render()
-                    );
-                    set_segment_text(&mut segments[i], text);
-                    disposition[i] = (
-                        SegmentDisposition::Compressed,
-                        "working-memory narrative compressed; structured facts kept".to_string(),
-                    );
-                    compressed = true;
-                    messages = build(
-                        &segments,
-                        &dropped,
-                        include_older_history,
-                        include_recent_history,
-                        collapse_older_envelopes,
-                        collapse_all_envelopes,
-                    );
-                    est = estimate(&messages);
-                }
+            if est > cap
+                && let Some(i) = segments.iter().position(|s| s.name == "working-memory")
+            {
+                let text = format!(
+                    "Task classification: {classification}. Working memory (structured facts only; narrative compressed under budget pressure):\n{}",
+                    structured.render()
+                );
+                set_segment_text(&mut segments[i], text);
+                disposition[i] = (
+                    SegmentDisposition::Compressed,
+                    "working-memory narrative compressed; structured facts kept".to_string(),
+                );
+                compressed = true;
+                messages = build(
+                    &segments,
+                    &dropped,
+                    include_older_history,
+                    include_recent_history,
+                    collapse_older_envelopes,
+                    collapse_all_envelopes,
+                );
+                est = estimate(&messages);
             }
             // Stage 5: second-and-later unpinned skill bodies drop.
             if est > cap {

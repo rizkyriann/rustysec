@@ -90,15 +90,14 @@ pub(crate) fn validate_url(u: &str) -> Result<(), ToolError> {
     Ok(())
 }
 pub(crate) fn validate_session(s: &Option<String>) -> Result<(), ToolError> {
-    if let Some(s) = s {
-        if s.is_empty()
+    if let Some(s) = s
+        && (s.is_empty()
             || s.len() > 64
             || !s
                 .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
-            return Err(ToolError::validation("session name: [A-Za-z0-9_-]{1,64}"));
-        }
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+    {
+        return Err(ToolError::validation("session name: [A-Za-z0-9_-]{1,64}"));
     }
     Ok(())
 }
@@ -564,10 +563,7 @@ fn parse_response(raw: Vec<u8>, cap: usize) -> Result<Resp, String> {
 fn decode_chunked(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut rest = data;
-    loop {
-        let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
+    while let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
         let size = usize::from_str_radix(
             String::from_utf8_lossy(&rest[..pos])
                 .trim()
@@ -596,25 +592,27 @@ pub(crate) fn do_http(ctx: &ToolContext, a: &HttpArgs) -> Result<(Resp, String, 
     let mut hops = 0usize;
     loop {
         let resp = single_request(ctx, a, &url)?;
-        if let Some(s) = &a.session {
-            if !resp.set_cookies.is_empty() {
-                let mut c = load_cookies(s);
-                for sc in &resp.set_cookies {
-                    if let Some((k, v)) = sc.split(';').next().and_then(|p| p.split_once('=')) {
-                        c.insert(k.trim().into(), v.trim().into());
-                    }
+        if let Some(s) = &a.session
+            && !resp.set_cookies.is_empty()
+        {
+            let mut c = load_cookies(s);
+            for sc in &resp.set_cookies {
+                if let Some((k, v)) = sc.split(';').next().and_then(|p| p.split_once('=')) {
+                    c.insert(k.trim().into(), v.trim().into());
                 }
-                save_cookies(s, &c);
             }
+            save_cookies(s, &c);
         }
-        if a.follow_redirects && matches!(resp.status, 301 | 302 | 303 | 307 | 308) && hops < 5 {
-            if let Some(loc) = resp.headers.get("location") {
-                let base = parse_url(&url).ok_or("bad url")?;
-                let next = resolve_redirect(&base, loc).ok_or("unsupported redirect")?;
-                url = next;
-                hops += 1;
-                continue;
-            }
+        if a.follow_redirects
+            && matches!(resp.status, 301 | 302 | 303 | 307 | 308)
+            && hops < 5
+            && let Some(loc) = resp.headers.get("location")
+        {
+            let base = parse_url(&url).ok_or("bad url")?;
+            let next = resolve_redirect(&base, loc).ok_or("unsupported redirect")?;
+            url = next;
+            hops += 1;
+            continue;
         }
         return Ok((resp, url, hops));
     }

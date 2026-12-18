@@ -21,7 +21,7 @@ use serde::Serialize;
 use std::path::PathBuf;
 
 pub use discovery::{SkillIndex, SkillRoot, Source, Trust, scan_roots};
-pub use instructions::{InstructionSet, load_instructions};
+pub use instructions::{InstructionSet, ensure_instructions_installed, load_instructions};
 pub use routing::{CandidateReport, RoutingDecision, RoutingInput, route};
 
 /// One context segment with provenance and size accounting (PRD §13.4).

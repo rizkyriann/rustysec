@@ -571,12 +571,12 @@ impl OpenAiCompatibleProvider {
                         finish_reason = Some(fr.to_string());
                     }
                     if let Some(delta) = choice.get("delta") {
-                        if let Some(text) = delta.get("content").and_then(|v| v.as_str()) {
-                            if !text.is_empty() {
-                                *emitted = true;
-                                content.push_str(text);
-                                on_delta(text);
-                            }
+                        if let Some(text) = delta.get("content").and_then(|v| v.as_str())
+                            && !text.is_empty()
+                        {
+                            *emitted = true;
+                            content.push_str(text);
+                            on_delta(text);
                         }
                         if let Some(calls) = delta.get("tool_calls").and_then(|v| v.as_array()) {
                             for call in calls {
@@ -607,12 +607,11 @@ impl OpenAiCompatibleProvider {
         }
         // Flush any trailing event without a final blank line.
         for data in parser.finish() {
-            if data.trim() != "[DONE]" {
-                if let Ok(value) = serde_json::from_str::<Value>(&data) {
-                    if let Some(u) = parse_usage(&value) {
-                        usage = Some(u);
-                    }
-                }
+            if data.trim() != "[DONE]"
+                && let Ok(value) = serde_json::from_str::<Value>(&data)
+                && let Some(u) = parse_usage(&value)
+            {
+                usage = Some(u);
             }
         }
         let mut calls: Vec<ToolCallProposal> = tool_calls.into_values().collect();

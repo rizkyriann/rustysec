@@ -212,7 +212,10 @@ fn snapshots_every_screen_80x24_and_200x60_mono() {
                 "{screen:?} {w}x{h} line widths"
             );
             assert!(text.contains("RustySec"), "{screen:?} header:\n{text}");
-            assert!(text.contains("1 Dashboard"), "{screen:?} tabs:\n{text}");
+            assert!(
+                text.contains(if w >= 110 { "1 Dashboard" } else { "1 Dash" }),
+                "{screen:?} tabs:\n{text}"
+            );
             assert!(
                 text.contains(needle),
                 "{screen:?} missing {needle}:\n{text}"
@@ -257,7 +260,7 @@ fn dashboard_wide_grid_shows_all_segments_once_without_clutter() {
         "status: unverified=2",
         "no engagement yet",
         "sess_1 audit completed",
-        "missing: gitleaks_scan",
+        "optional missing: 1 tool(s)",
         "task    38800 left of 40000",
         "analysis    [",
     ] {
@@ -334,7 +337,7 @@ fn dashboard_small_terminal_stacked_panels_scroll() {
     let text = render_to_string(&app, 60, 15);
     assert!(text.contains("┌ Tools"), "{text}");
     assert!(text.contains(" Budget ─"), "{text}");
-    assert!(text.contains("missing: gitleaks_scan"), "{text}");
+    assert!(text.contains("start now: built-ins"), "{text}");
     assert!(!text.contains("Overview / Usage"), "{text}");
     // Scrolling past the end clamps instead of panicking/blanking.
     for _ in 0..10 {
@@ -646,6 +649,7 @@ fn resize_preserves_state() {
 fn mouse_tab_and_wheel_but_never_approve() {
     let mut app = fixture_app();
     app.mouse_enabled = true;
+    app.size = (160, 40); // wide labels; compact labels tested separately
     // Click "3 Sessions" tab (row 1). Labels: " 1 Dashboard " (13)
     // + " 2 Agent " (9) = x 22 starts Sessions.
     app.update(UiEvent::Mouse(

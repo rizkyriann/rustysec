@@ -5,14 +5,17 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords.workspace = true
 description = "Typed tool registry, policy gate, scope, filesystem tools and shell templates for RustySec"
 
 [dependencies]
-rustysec-core = { path = "../rustysec-core" }
+rustysec-core = { path = "../rustysec-core", version = "0.1.0" }
 # Phase 4: cache keys + estimator for filtering caps (plan §8-§9).
 # Token depends only on core, so no cycle; storage stays out of tools
 # (cache persistence is a trait implemented by the CLI, chunk 3).
-rustysec-token = { path = "../rustysec-token" }
+rustysec-token = { path = "../rustysec-token", version = "0.1.0" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

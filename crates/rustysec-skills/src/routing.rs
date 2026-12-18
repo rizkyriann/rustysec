@@ -650,11 +650,11 @@ pub fn route(index: &SkillIndex, input: &RoutingInput) -> RoutingDecision {
             return;
         }
         visiting.push(name.to_string());
-        if let Some(entry) = index.get(name) {
-            if let Some(meta) = &entry.metadata {
-                for dep in &meta.dependencies {
-                    expand(dep, index, expanded, visiting);
-                }
+        if let Some(entry) = index.get(name)
+            && let Some(meta) = &entry.metadata
+        {
+            for dep in &meta.dependencies {
+                expand(dep, index, expanded, visiting);
             }
         }
         visiting.pop();
@@ -741,13 +741,13 @@ pub fn fallback_prompt(decision: &RoutingDecision, index: &SkillIndex, task: &st
         "Choose the best skill(s) for this task, or none. Reply with ONLY a JSON array of skill names, e.g. [\"hardcoded-secrets\"] or [].\nTask: {task}\nCandidates:"
     )];
     for cand in decision.candidates.iter().filter(|c| c.eligible).take(12) {
-        if let Some(entry) = index.get(&cand.name) {
-            if let Some(meta) = &entry.metadata {
-                lines.push(format!(
-                    "- {} ({}): {}",
-                    meta.name, meta.category, meta.description
-                ));
-            }
+        if let Some(entry) = index.get(&cand.name)
+            && let Some(meta) = &entry.metadata
+        {
+            lines.push(format!(
+                "- {} ({}): {}",
+                meta.name, meta.category, meta.description
+            ));
         }
     }
     lines.join("\n")
@@ -780,11 +780,11 @@ pub fn apply_fallback(
         if out.contains(&name.to_string()) {
             return;
         }
-        if let Some(entry) = index.get(name) {
-            if let Some(meta) = &entry.metadata {
-                for dep in &meta.dependencies {
-                    expand(dep, index, out);
-                }
+        if let Some(entry) = index.get(name)
+            && let Some(meta) = &entry.metadata
+        {
+            for dep in &meta.dependencies {
+                expand(dep, index, out);
             }
         }
         out.push(name.to_string());
@@ -852,10 +852,10 @@ pub fn advertised_allowlist(index: &SkillIndex, selected: &[String]) -> Option<H
     }
     let mut allow = HashSet::new();
     for name in selected {
-        if let Some(entry) = index.get(name) {
-            if let Some(meta) = &entry.metadata {
-                allow.extend(meta.required_tools.iter().cloned());
-            }
+        if let Some(entry) = index.get(name)
+            && let Some(meta) = &entry.metadata
+        {
+            allow.extend(meta.required_tools.iter().cloned());
         }
     }
     Some(allow)

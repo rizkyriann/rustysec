@@ -17,7 +17,7 @@ use std::str::FromStr;
 
 #[derive(Subcommand, Debug)]
 pub enum CandidateAction {
-    /// Create a candidate in `hypothesis` (BM-14)
+    /// Create a candidate in `hypothesis`
     New {
         #[arg(long)]
         title: String,
@@ -77,7 +77,7 @@ pub enum CandidateAction {
 
 #[derive(Subcommand, Debug)]
 pub enum DisciplineAction {
-    /// Generate a BM-10 marker (optionally baseline-checked + OOB sub-tagged)
+    /// Generate a marker (optionally baseline-checked + OOB sub-tagged)
     Marker {
         /// No-marker baseline body file to search first
         #[arg(long = "baseline-file")]
@@ -89,7 +89,7 @@ pub enum DisciplineAction {
         #[arg(long)]
         check: Option<String>,
     },
-    /// Normalized body differential vs baseline (BM-11)
+    /// Normalized body differential vs baseline
     BodyDiff {
         #[arg(long = "baseline-file")]
         baseline_file: PathBuf,
@@ -101,7 +101,7 @@ pub enum DisciplineAction {
         #[arg(long)]
         finding: Option<String>,
     },
-    /// Statistical timing analysis (BM-12): interleaved samples in execution order
+    /// Statistical timing analysis: interleaved samples in execution order
     Timing {
         /// Comma list in execution order, e.g. control:101,suspect:305,...
         #[arg(long)]

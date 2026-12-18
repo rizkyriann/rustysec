@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: fmt + clippy + test (stable)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # Tests are offline by design: mock providers and fake tool
+      # binaries, no API keys or installed scanners required.
+      - run: cargo test --workspace --locked
+
+  msrv:
+    # Matches the workspace rust-version. The locked rusqlite 0.43
+    # dependency sets this floor at 1.89; do not lower it without
+    # re-verifying the locked dependency tree on the older toolchain.
+    name: MSRV check (1.89)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --workspace --all-targets --locked
+
+  package:
+    # Packaging hygiene: every crate must list cleanly (metadata,
+    # license/readme, embedded assets), and the one crate with no
+    # internal dependencies must verify-build from its .crate file.
+    # Dependent crates cannot verify until/unless the internal
+    # crates are published in dependency order; see docs/release.md.
+    name: cargo package list + core verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Package lists for all crates
+        run: |
+          for crate in core token providers storage tools context agent skills report tui cli; do
+            echo "== rustysec-$crate"
+            cargo package --list -p "rustysec-$crate" --locked > /dev/null
+          done
+      - name: Verify-build rustysec-core from its package
+        run: cargo package -p rustysec-core --locked
+
+  audit:
+    # Separate job so a new advisory is visible without masking
+    # test results. A red audit job is a signal to update the
+    # dependency, not necessarily a broken build.
+    name: cargo audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@cargo-audit
+      - run: cargo audit

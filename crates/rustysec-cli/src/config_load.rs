@@ -12,6 +12,8 @@ pub struct Overrides {
     pub tier: Option<String>,
     pub mode: Option<String>,
     pub autonomy: Option<String>,
+    /// `--lang en|id|auto` (UI language; presentation only).
+    pub lang: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -228,12 +230,11 @@ fn scan_secret_keys(value: &toml::Value, prefix: &str, out: &mut Vec<String>) {
                 || lower.ends_with("_token"))
                 && lower != "api_key_env"
                 && !lower.ends_with("_tokens");
-            if secret_like {
-                if let toml::Value::String(s) = v {
-                    if !s.trim().is_empty() {
-                        out.push(path.clone());
-                    }
-                }
+            if secret_like
+                && let toml::Value::String(s) = v
+                && !s.trim().is_empty()
+            {
+                out.push(path.clone());
             }
             scan_secret_keys(v, &path, out);
         }
@@ -348,6 +349,9 @@ pub fn load_with_env(
     if let Some(v) = env("RUSTYSEC_LOG") {
         set_leaf(&mut merged, "logging.level", v.into(), "env", &mut sources);
     }
+    if let Some(v) = env("RUSTYSEC_LANG") {
+        set_leaf(&mut merged, "ui.language", v.into(), "env", &mut sources);
+    }
     if let Some(v) = env("RUSTYSEC_DATA_DIR") {
         set_leaf(
             &mut merged,
@@ -384,6 +388,15 @@ pub fn load_with_env(
             &mut merged,
             "agent.mode",
             mode.clone().into(),
+            "flag",
+            &mut sources,
+        );
+    }
+    if let Some(lang) = &overrides.lang {
+        set_leaf(
+            &mut merged,
+            "ui.language",
+            lang.clone().into(),
             "flag",
             &mut sources,
         );
@@ -484,6 +497,49 @@ mod tests {
         assert_eq!(loaded.config.models.standard, "flag-model");
         assert_eq!(loaded.sources["models.standard"], "flag");
         assert_eq!(loaded.sources["provider.kind"], "default");
+    }
+
+    #[test]
+    fn lang_precedence_flag_over_env_over_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.toml");
+        std::fs::write(&cfg, "[ui]\nlanguage = \"en\"\n").unwrap();
+        let env = |name: &str| match name {
+            "RUSTYSEC_LANG" => Some("id".to_string()),
+            _ => None,
+        };
+        // Env beats file.
+        let overrides = Overrides {
+            config_path: Some(cfg.clone()),
+            ..Default::default()
+        };
+        let loaded = load_with_env(&overrides, &env).unwrap();
+        assert_eq!(loaded.config.ui.language, "id");
+        assert_eq!(loaded.sources["ui.language"], "env");
+        assert!(loaded.unknown_keys.is_empty(), "{:?}", loaded.unknown_keys);
+        // Flag beats env.
+        let overrides = Overrides {
+            config_path: Some(cfg),
+            lang: Some("en".into()),
+            ..Default::default()
+        };
+        let loaded = load_with_env(&overrides, &env).unwrap();
+        assert_eq!(loaded.config.ui.language, "en");
+        assert_eq!(loaded.sources["ui.language"], "flag");
+        // tui.language alias is a known key too.
+        let dir2 = tempfile::tempdir().unwrap();
+        let cfg2 = dir2.path().join("config.toml");
+        std::fs::write(&cfg2, "[tui]\nlanguage = \"id\"\n").unwrap();
+        let overrides = Overrides {
+            config_path: Some(cfg2),
+            ..Default::default()
+        };
+        let loaded = load_with_env(&overrides, &no_env).unwrap();
+        assert!(loaded.unknown_keys.is_empty(), "{:?}", loaded.unknown_keys);
+        assert_eq!(
+            loaded.config.ui_language(Some("en_US.UTF-8")),
+            rustysec_core::UiLanguage::Id
+        );
     }
 
     #[test]

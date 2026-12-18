@@ -40,7 +40,7 @@ pub struct ReportArgs {
     #[arg(long)]
     pub finding: Option<String>,
     /// Bind report to an engagement: findings filtered to it and
-    /// Wave F synthesis (coverage/proof/chains/intents) included
+    /// synthesis (coverage/proof/chains/intents) included
     #[arg(long)]
     pub engagement: Option<String>,
     /// md|json|html|csv|sarif
@@ -395,22 +395,22 @@ fn gather(
     // Wave C proof citations per finding (plan §6.2).
     let mut proof_by_finding: BTreeMap<String, Vec<ProofMeta>> = BTreeMap::new();
     for f in &findings {
-        if let Ok(proofs) = store.list_proof(&f.id) {
-            if !proofs.is_empty() {
-                proof_by_finding.insert(
-                    f.id.clone(),
-                    proofs
-                        .into_iter()
-                        .map(|p| ProofMeta {
-                            id: p.id,
-                            source: p.source,
-                            capture_id: p.capture_id,
-                            verbatim_quote: p.verbatim_quote,
-                            captured_at: p.captured_at,
-                        })
-                        .collect(),
-                );
-            }
+        if let Ok(proofs) = store.list_proof(&f.id)
+            && !proofs.is_empty()
+        {
+            proof_by_finding.insert(
+                f.id.clone(),
+                proofs
+                    .into_iter()
+                    .map(|p| ProofMeta {
+                        id: p.id,
+                        source: p.source,
+                        capture_id: p.capture_id,
+                        verbatim_quote: p.verbatim_quote,
+                        captured_at: p.captured_at,
+                    })
+                    .collect(),
+            );
         }
     }
     let report = assemble(

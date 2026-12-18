@@ -6,8 +6,18 @@
 //! lines in English/Indonesian, `Header: Name: value`,
 //! `User-Agent: ...`, rate/risk/platform/type lines); every other
 //! prose line is reported as unenforced, never guessed into the
-//! allowlist. CSV rows are validated against the compiled scope —
-//! out-of-scope rows are rejected with reasons and never widen it.
+//! allowlist. A generic CSV is validated against the compiled
+//! scope — out-of-scope rows are rejected with reasons and never
+//! widen it. A HackerOne scope CSV (detected by its
+//! `identifier`/`asset_type`/`eligible_for_submission` header) is
+//! itself the asset list: eligible URL/WILDCARD assets compile to
+//! the allowlist, ineligible ones to exclusions, and non-network
+//! assets (app IDs etc.) are reported, never network-scoped.
+//! CSV parsing is proper quoted/multiline (RFC 4180 style), so
+//! instruction fields containing commas/newlines stay one record.
+//! A research-header placeholder in prose (e.g.
+//! `X-HackerOne-Research: [H1 username]`) is never guessed: it
+//! becomes an explicit username input the operator must supply.
 //! Credential-looking CSV columns fail the whole import (SC-10).
 
 use crate::scope::{NetworkScope, ScopeVerdict, parse_entry};
@@ -28,6 +38,27 @@ pub struct CsvAsset {
     pub priority: Option<String>,
     pub notes: Option<String>,
     pub auth_label: Option<String>,
+}
+
+/// HackerOne asset that is not a network target (app ID, source
+/// code, hardware, ...): reported for the operator, never added
+/// to the allowlist/exclusions (an app ID like
+/// `com.example.app` would otherwise parse as a domain).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NonNetworkAsset {
+    pub line: usize,
+    pub identifier: String,
+    pub asset_type: String,
+    pub eligible_for_submission: bool,
+}
+
+/// Research header whose value is a placeholder in the source
+/// prose; the operator must supply the real value explicitly.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeaderPlaceholder {
+    pub line: usize,
+    pub name: String,
+    pub placeholder: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -52,12 +83,62 @@ pub struct ScopeImport {
     pub csv_accepted: Vec<CsvAsset>,
     pub csv_rejected: Vec<CsvRejection>,
     pub csv_duplicates: Vec<String>,
+    /// HackerOne CSV: ineligible URL/WILDCARD assets compiled to
+    /// exclusions (not "rejected" — they actively block).
+    pub csv_excluded: Vec<CsvAsset>,
+    pub non_network_assets: Vec<NonNetworkAsset>,
+    pub header_placeholders: Vec<HeaderPlaceholder>,
+    /// True when target.csv was a HackerOne scope export.
+    pub hackerone_csv: bool,
     /// SC-9 provenance: SHA-256 of the exact source bytes.
     pub scope_md_sha256: String,
     pub targets_csv_sha256: Option<String>,
 }
 
 impl ScopeImport {
+    /// Supply the real value for a placeholder research header
+    /// (explicit operator input, e.g. their HackerOne username).
+    /// Validates the value is not itself a placeholder; the value
+    /// is stored as the required header and never rendered in
+    /// reports. Returns Err with a reason on invalid input.
+    pub fn resolve_header_placeholder(&mut self, name: &str, value: &str) -> Result<(), String> {
+        let value = value.trim();
+        if value.is_empty()
+            || is_placeholder_value(value)
+            || value.chars().any(|c| c.is_whitespace() || c.is_control())
+            || value.len() > 128
+        {
+            return Err(format!(
+                "invalid value for {name}: enter the real username/value explicitly (no spaces, not a placeholder like [H1 username])"
+            ));
+        }
+        if name.eq_ignore_ascii_case("x-hackerone-research")
+            && !value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Err("invalid HackerOne username: expected letters/digits/-/_/. only".into());
+        }
+        let program = program_mut(&mut self.draft);
+        if let Some(existing) = program
+            .required_headers
+            .iter_mut()
+            .find(|h| h.name.eq_ignore_ascii_case(name))
+        {
+            existing.value = value.to_string();
+        } else {
+            program.required_headers.push(RequiredHeader {
+                name: name.to_string(),
+                value: value.to_string(),
+            });
+        }
+        self.header_placeholders
+            .retain(|p| !p.name.eq_ignore_ascii_case(name));
+        self.confirmation_items
+            .retain(|item| !(item.contains(name) && item.contains("placeholder")));
+        Ok(())
+    }
+
     /// Operator report. Header values never appear (names only);
     /// unenforced prose and rejected targets are redacted.
     pub fn render_report(&self) -> String {
@@ -99,16 +180,43 @@ impl ScopeImport {
         for item in &self.confirmation_items {
             lines.push(format!("needs confirmation (not enforced): {item}"));
         }
+        if self.hackerone_csv {
+            lines.push(format!(
+                "target.csv (HackerOne): {} eligible network asset(s) -> allowlist, {} ineligible -> exclusions, {} non-network asset(s) reported only, {} rejected, {} duplicate(s)",
+                self.csv_accepted.len(),
+                self.csv_excluded.len(),
+                self.non_network_assets.len(),
+                self.csv_rejected.len(),
+                self.csv_duplicates.len()
+            ));
+            for asset in &self.csv_excluded {
+                lines.push(format!(
+                    "  - excluded line {}: {}",
+                    asset.line, asset.target
+                ));
+            }
+            for asset in &self.non_network_assets {
+                lines.push(format!(
+                    "  · non-network line {}: {} ({}, eligible_for_submission={}) — not added to network scope",
+                    asset.line,
+                    rustysec_core::redact::redact(&asset.identifier),
+                    asset.asset_type,
+                    asset.eligible_for_submission
+                ));
+            }
+        }
         if !self.csv_accepted.is_empty()
             || !self.csv_rejected.is_empty()
             || !self.csv_duplicates.is_empty()
         {
-            lines.push(format!(
-                "target.csv: {} in-scope asset(s), {} rejected, {} duplicate(s)",
-                self.csv_accepted.len(),
-                self.csv_rejected.len(),
-                self.csv_duplicates.len()
-            ));
+            if !self.hackerone_csv {
+                lines.push(format!(
+                    "target.csv: {} in-scope asset(s), {} rejected, {} duplicate(s)",
+                    self.csv_accepted.len(),
+                    self.csv_rejected.len(),
+                    self.csv_duplicates.len()
+                ));
+            }
             for asset in &self.csv_accepted {
                 lines.push(format!("  + line {}: {}", asset.line, asset.target));
             }
@@ -164,20 +272,44 @@ pub fn import_scope(scope_md: &str, targets_csv: Option<&str>) -> Result<ScopeIm
     import.scope_md_sha256 = sha256_hex(scope_md.as_bytes());
     if let Some(csv) = targets_csv {
         import.targets_csv_sha256 = Some(sha256_hex(csv.as_bytes()));
-        // CSV rows validate against the compiled scope; if the
-        // draft itself is invalid the caller fails closed on
-        // `errors`/validation before any write.
-        if import.errors.is_empty() {
-            match import.draft.to_network_scope() {
-                Ok(scope) => {
-                    let (accepted, rejected, duplicates) = parse_targets_csv(csv, &scope)?;
-                    import.csv_accepted = accepted;
-                    import.csv_rejected = rejected;
-                    import.csv_duplicates = duplicates;
+        match hackerone_csv_header(csv)? {
+            HackerOneCsv::Yes => {
+                // The HackerOne export is the asset list itself:
+                // it compiles into allowlist/exclusions even when
+                // scope.md prose names no explicit entries.
+                import.hackerone_csv = true;
+                let program = program_mut(&mut import.draft);
+                if program.platform.is_none() {
+                    program.platform = Some("hackerone".to_string());
                 }
-                Err(e) => import
-                    .errors
-                    .push(format!("compiled scope is invalid, CSV not validated: {e}")),
+                if import.draft.engagement_type.is_none() {
+                    import.draft.engagement_type = Some("bug-bounty".to_string());
+                }
+                apply_hackerone_csv(&mut import, csv)?;
+                resolve_conflicts(&mut import);
+            }
+            HackerOneCsv::Partial(missing) => {
+                return Err(format!(
+                    "target.csv looks like a HackerOne scope export (identifier/asset_type columns) but is missing {missing}; import refused rather than guessing eligibility"
+                ));
+            }
+            HackerOneCsv::No => {
+                // Generic CSV rows validate against the compiled
+                // scope; if the draft itself is invalid the caller
+                // fails closed on `errors`/validation before write.
+                if import.errors.is_empty() {
+                    match import.draft.to_network_scope() {
+                        Ok(scope) => {
+                            let (accepted, rejected, duplicates) = parse_targets_csv(csv, &scope)?;
+                            import.csv_accepted = accepted;
+                            import.csv_rejected = rejected;
+                            import.csv_duplicates = duplicates;
+                        }
+                        Err(e) => import
+                            .errors
+                            .push(format!("compiled scope is invalid, CSV not validated: {e}")),
+                    }
+                }
             }
         }
     }
@@ -334,7 +466,20 @@ fn entry_candidate(text: &str) -> Option<String> {
     if candidate.is_empty() {
         return None;
     }
-    if matches!(candidate, "*" | "0.0.0.0/0" | "::/0") || parse_entry(candidate).is_ok() {
+    // A bare word is prose, not a target: "Network DoS attacks"
+    // in an out-of-scope list must not compile to an exclusion
+    // named `Network`. Inferred section entries must look like
+    // entries (dotted host/IP/CIDR/URL/wildcard, or localhost);
+    // a single-label intranet host can still be given explicitly
+    // via `Allow: db01`.
+    let entry_like = candidate.contains('.')
+        || candidate.contains("://")
+        || candidate == "localhost"
+        || candidate.starts_with("localhost:")
+        || candidate.parse::<std::net::IpAddr>().is_ok();
+    if matches!(candidate, "*" | "0.0.0.0/0" | "::/0")
+        || (entry_like && parse_entry(candidate).is_ok())
+    {
         Some(candidate.to_string())
     } else {
         None
@@ -409,6 +554,11 @@ pub fn parse_scope_markdown(text: &str) -> ScopeImport {
             continue;
         }
 
+        if let Some((name, placeholder)) = detect_header_placeholder(content) {
+            record_header_placeholder(&mut import, line_no, &name, &placeholder);
+            import.unenforced.push(line.to_string());
+            continue;
+        }
         if parse_explicit_line(&mut import, content, line_no) {
             continue;
         }
@@ -456,24 +606,138 @@ pub fn parse_scope_markdown(text: &str) -> ScopeImport {
         }
     }
 
-    // SC-4: exact in+out conflict — exclusion wins, disclosed.
+    resolve_conflicts(&mut import);
+    import
+}
+
+/// SC-4: exact in+out conflict — exclusion wins, disclosed.
+/// Case-insensitive for host entries (DNS is case-insensitive).
+fn resolve_conflicts(import: &mut ScopeImport) {
     let conflicts: Vec<String> = import
         .draft
         .allowlist
         .iter()
-        .filter(|e| import.draft.exclusions.contains(e))
+        .filter(|e| {
+            import
+                .draft
+                .exclusions
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(e))
+        })
         .cloned()
         .collect();
     for entry in &conflicts {
-        import.conflicts.push(format!(
-            "'{entry}' is in both in-scope and out-of-scope; exclusion wins"
-        ));
+        let message = format!("'{entry}' is in both in-scope and out-of-scope; exclusion wins");
+        if !import.conflicts.contains(&message) {
+            import.conflicts.push(message);
+        }
     }
-    import
-        .draft
-        .allowlist
-        .retain(|e| !import.draft.exclusions.contains(e));
-    import
+    import.draft.allowlist.retain(|e| {
+        !import
+            .draft
+            .exclusions
+            .iter()
+            .any(|x| x.eq_ignore_ascii_case(e))
+    });
+}
+
+/// Placeholder header value: `[H1 username]`, `<username>`,
+/// `{username}`, `your-username`, `h1username`, ...
+fn is_placeholder_value(value: &str) -> bool {
+    let v = value.trim().trim_matches('`').trim();
+    let lower = v.to_ascii_lowercase();
+    (v.starts_with('[') && v.ends_with(']'))
+        || (v.starts_with('<') && v.ends_with('>'))
+        || (v.starts_with('{') && v.ends_with('}'))
+        || matches!(
+            lower.as_str(),
+            "h1username"
+                | "h1-username"
+                | "your-username"
+                | "your_username"
+                | "username"
+                | "your-h1-username"
+                | "[h1 username]"
+        )
+        || lower.contains("your username")
+        || lower.contains("your h1")
+}
+
+/// Detect `X-HackerOne-Research: [H1 username]`-style prose
+/// (also X-Bug-Bounty / X-Research placeholders). Returns
+/// (canonical header name, placeholder text).
+fn detect_header_placeholder(content: &str) -> Option<(String, String)> {
+    let lower = content.to_ascii_lowercase();
+    for (needle, canonical) in [
+        ("x-hackerone-research", "X-HackerOne-Research"),
+        ("x-bug-bounty", "X-Bug-Bounty"),
+        ("x-research", "X-Research"),
+    ] {
+        let Some(pos) = lower.find(needle) else {
+            continue;
+        };
+        let rest = &content[pos + needle.len()..];
+        let Some(colon) = rest.find(':') else {
+            continue;
+        };
+        // Only `Name: value` (allow backticks/spaces before colon).
+        if !rest[..colon].chars().all(|c| c.is_whitespace() || c == '`') {
+            continue;
+        }
+        let after = rest[colon + 1..].trim_start();
+        // Bracketed placeholder may contain spaces: take to the
+        // closing bracket; otherwise first token.
+        let value = if after.starts_with(['[', '<', '{']) {
+            let close = match after.chars().next().unwrap() {
+                '[' => ']',
+                '<' => '>',
+                _ => '}',
+            };
+            match after.find(close) {
+                Some(end) => &after[..=end],
+                None => after.split_whitespace().next().unwrap_or(""),
+            }
+        } else {
+            after
+                .split(|c: char| c.is_whitespace() || c == '`' || c == ';' || c == ',')
+                .next()
+                .unwrap_or("")
+        };
+        let value = value.trim_matches('`').trim_end_matches(['.', ';', ',']);
+        if is_placeholder_value(value) {
+            return Some((canonical.to_string(), value.to_string()));
+        }
+    }
+    None
+}
+
+fn record_header_placeholder(
+    import: &mut ScopeImport,
+    line_no: usize,
+    name: &str,
+    placeholder: &str,
+) {
+    if import
+        .header_placeholders
+        .iter()
+        .any(|p| p.name.eq_ignore_ascii_case(name))
+    {
+        return;
+    }
+    import.header_placeholders.push(HeaderPlaceholder {
+        line: line_no,
+        name: name.to_string(),
+        placeholder: placeholder.to_string(),
+    });
+    import.confirmation_items.push(format!(
+        "line {line_no}: {name} value is the placeholder '{placeholder}' in prose; enter your HackerOne username explicitly (--hackerone-username <username> or the interactive prompt) — it is never guessed, and testing without this header may forfeit bounty"
+    ));
+    if name.eq_ignore_ascii_case("x-hackerone-research") {
+        let program = program_mut(&mut import.draft);
+        if program.platform.is_none() {
+            program.platform = Some("hackerone".to_string());
+        }
+    }
 }
 
 /// Explicit `Key: value` lines (English + Indonesian). Returns
@@ -545,6 +809,11 @@ fn parse_explicit_line(import: &mut ScopeImport, content: &str, line_no: usize) 
             // `Header: Name: value` — value may contain colons.
             match value.split_once(':') {
                 Some((name, header_value))
+                    if !name.trim().is_empty() && is_placeholder_value(header_value.trim()) =>
+                {
+                    record_header_placeholder(import, line_no, name.trim(), header_value.trim());
+                }
+                Some((name, header_value))
                     if !name.trim().is_empty() && !header_value.trim().is_empty() =>
                 {
                     let header = RequiredHeader {
@@ -600,35 +869,309 @@ const SECRET_COLUMNS: &[&str] = &[
     "private_key",
 ];
 
-fn split_csv_row(line: &str, delimiter: char) -> Vec<String> {
-    let mut cells = Vec::new();
+/// Proper quoted/multiline CSV records: returns
+/// (starting physical line, cells). Quoted fields may contain
+/// the delimiter, doubled quotes (`""`), and newlines; CRLF and
+/// a UTF-8 BOM are handled. Unterminated quotes fail explicitly
+/// with the record's starting line — never silently truncated.
+fn parse_csv_records(text: &str, delimiter: char) -> Result<Vec<(usize, Vec<String>)>, String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut records = Vec::new();
+    let mut cells: Vec<String> = Vec::new();
     let mut current = String::new();
-    let mut chars = line.chars().peekable();
+    let mut chars = text.chars().peekable();
+    let mut line = 1usize;
+    let mut record_start = 1usize;
     let mut in_quotes = false;
+    let mut field_touched = false;
+    let mut record_touched = false;
+
+    let finish_field = |cells: &mut Vec<String>, current: &mut String| {
+        cells.push(current.trim().to_string());
+        current.clear();
+    };
+
     while let Some(c) = chars.next() {
         if in_quotes {
-            if c == '"' {
-                if chars.peek() == Some(&'"') {
-                    current.push('"');
-                    chars.next();
-                } else {
-                    in_quotes = false;
+            match c {
+                '"' => {
+                    if chars.peek() == Some(&'"') {
+                        current.push('"');
+                        chars.next();
+                    } else {
+                        in_quotes = false;
+                    }
                 }
-            } else {
-                current.push(c);
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    current.push('\n');
+                    line += 1;
+                }
+                '\n' => {
+                    current.push('\n');
+                    line += 1;
+                }
+                _ => current.push(c),
             }
-        } else if c == '"' && current.trim().is_empty() {
-            in_quotes = true;
-            current.clear();
-        } else if c == delimiter {
-            cells.push(current.trim().to_string());
-            current = String::new();
-        } else {
-            current.push(c);
+            continue;
+        }
+        match c {
+            '"' if !field_touched || current.trim().is_empty() => {
+                in_quotes = true;
+                field_touched = true;
+                record_touched = true;
+                current.clear();
+            }
+            c if c == delimiter => {
+                finish_field(&mut cells, &mut current);
+                field_touched = false;
+                record_touched = true;
+            }
+            '\r' | '\n' => {
+                if c == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                line += 1;
+                if record_touched || field_touched || !cells.is_empty() {
+                    finish_field(&mut cells, &mut current);
+                    records.push((record_start, std::mem::take(&mut cells)));
+                }
+                field_touched = false;
+                record_touched = false;
+                record_start = line;
+            }
+            _ => {
+                current.push(c);
+                if !c.is_whitespace() {
+                    field_touched = true;
+                }
+                record_touched = true;
+            }
         }
     }
-    cells.push(current.trim().to_string());
+    if in_quotes {
+        return Err(format!(
+            "target.csv record starting at line {record_start} has an unterminated quoted field; import refused"
+        ));
+    }
+    if record_touched || field_touched || !cells.is_empty() {
+        finish_field(&mut cells, &mut current);
+        records.push((record_start, cells));
+    }
+    // Drop blank records (single empty cell).
+    records.retain(|(_, cells)| !(cells.len() == 1 && cells[0].trim().is_empty()));
+    Ok(records)
+}
+
+fn csv_delimiter(text: &str) -> char {
+    // Header line decides; quoted delimiters in a header are not
+    // a real shape for scope/target CSVs.
+    let first = text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(text)
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("");
+    if first.matches(';').count() > first.matches(',').count() {
+        ';'
+    } else {
+        ','
+    }
+}
+
+fn normalize_csv_header(cells: &[String]) -> Vec<String> {
     cells
+        .iter()
+        .map(|c| {
+            c.trim()
+                .trim_start_matches('\u{feff}')
+                .to_ascii_lowercase()
+                .replace([' ', '-'], "_")
+        })
+        .collect()
+}
+
+enum HackerOneCsv {
+    Yes,
+    Partial(&'static str),
+    No,
+}
+
+/// Header detection for a HackerOne scope export. The full
+/// identifier+asset_type+eligible_for_submission header is the
+/// signal; identifier+asset_type without eligibility is a
+/// partial export we refuse to guess at.
+fn hackerone_csv_header(text: &str) -> Result<HackerOneCsv, String> {
+    let records = parse_csv_records(text, csv_delimiter(text))?;
+    let Some((_, first)) = records.first() else {
+        return Ok(HackerOneCsv::No);
+    };
+    let header = normalize_csv_header(first);
+    let has = |name: &str| header.iter().any(|c| c == name);
+    if has("identifier") && has("asset_type") {
+        if has("eligible_for_submission") {
+            Ok(HackerOneCsv::Yes)
+        } else {
+            Ok(HackerOneCsv::Partial("eligible_for_submission"))
+        }
+    } else {
+        Ok(HackerOneCsv::No)
+    }
+}
+
+fn parse_eligible(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "1" => Some(true),
+        "false" | "no" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// Normalize a HackerOne URL/WILDCARD identifier into a scope
+/// entry. Exclusion URLs that are just scheme+host widen to the
+/// bare host (safe direction: exclusions only block more);
+/// allowlist URLs keep their scheme/path prefix exactly.
+fn hackerone_entry(identifier: &str, asset_type: &str, eligible: bool) -> Result<String, String> {
+    let identifier = identifier.trim().trim_matches('`').trim();
+    if identifier.is_empty() {
+        return Err("empty identifier".into());
+    }
+    let entry = if asset_type == "WILDCARD" && !identifier.starts_with("*.") {
+        // asset_type carries the wildcard semantics even when the
+        // identifier omits the `*.` prefix.
+        format!("*.{}", identifier.trim_start_matches('.'))
+    } else if !eligible {
+        match identifier.split_once("://") {
+            Some((_, rest)) if rest.trim_end_matches('/').find('/').is_none() => {
+                rest.trim_end_matches('/').to_string()
+            }
+            _ => identifier.to_string(),
+        }
+    } else {
+        identifier.to_string()
+    };
+    if matches!(entry.as_str(), "*" | "0.0.0.0/0" | "::/0") {
+        return Ok(entry);
+    }
+    parse_entry(&entry)
+        .map_err(|e| format!("invalid {asset_type} identifier '{identifier}': {e}"))?;
+    Ok(entry)
+}
+
+/// Compile a HackerOne scope CSV into the draft: eligible
+/// URL/WILDCARD -> allowlist, ineligible -> exclusions, every
+/// other asset type -> non-network report only. Invalid network
+/// identifiers are import errors (fail closed): silently
+/// dropping an exclusion under a wildcard would widen scope.
+fn apply_hackerone_csv(import: &mut ScopeImport, text: &str) -> Result<(), String> {
+    let records = parse_csv_records(text, csv_delimiter(text))?;
+    let Some((_, header_cells)) = records.first() else {
+        return Err("target.csv is empty".into());
+    };
+    let header = normalize_csv_header(header_cells);
+    if header.iter().any(|c| SECRET_COLUMNS.contains(&c.as_str())) {
+        return Err(
+            "target.csv contains a credential column (password/token/cookie/secret/...); import refused — authentication goes through the auth vault"
+                .into(),
+        );
+    }
+    let col = |name: &str| header.iter().position(|c| c == name);
+    let (id_col, type_col, elig_col) = (
+        col("identifier").unwrap(),
+        col("asset_type").unwrap(),
+        col("eligible_for_submission").unwrap(),
+    );
+    let instruction_col = col("instruction");
+    let mut data_rows = 0usize;
+    for (line_no, cells) in records.iter().skip(1) {
+        data_rows += 1;
+        if data_rows > MAX_TARGETS_CSV_ROWS {
+            return Err(format!(
+                "target.csv exceeds {MAX_TARGETS_CSV_ROWS} data rows"
+            ));
+        }
+        if cells.len() != header.len() {
+            import.csv_rejected.push(CsvRejection {
+                line: *line_no,
+                target: cells.first().cloned().unwrap_or_default(),
+                reason: format!(
+                    "malformed HackerOne row: {} cells for {} header columns",
+                    cells.len(),
+                    header.len()
+                ),
+            });
+            continue;
+        }
+        // Credential-looking values fail the import, except in
+        // the free-text instruction column (program prose may
+        // legitimately mention tokens/cookies).
+        if cells
+            .iter()
+            .enumerate()
+            .any(|(i, c)| Some(i) != instruction_col && looks_like_secret_value(c))
+        {
+            return Err(format!(
+                "target.csv line {line_no} contains a credential-looking value; import refused (SC-10)"
+            ));
+        }
+        let identifier = cells[id_col].trim().to_string();
+        let asset_type = cells[type_col].trim().to_ascii_uppercase();
+        let Some(eligible) = parse_eligible(&cells[elig_col]) else {
+            import.errors.push(format!(
+                "target.csv line {line_no}: eligible_for_submission '{}' is not true/false for '{identifier}'; refusing to guess",
+                cells[elig_col]
+            ));
+            continue;
+        };
+        if !matches!(asset_type.as_str(), "URL" | "WILDCARD") {
+            if import
+                .non_network_assets
+                .iter()
+                .any(|a| a.identifier == identifier && a.asset_type == asset_type)
+            {
+                import
+                    .csv_duplicates
+                    .push(format!("line {line_no}: {identifier} ({asset_type})"));
+            } else {
+                import.non_network_assets.push(NonNetworkAsset {
+                    line: *line_no,
+                    identifier,
+                    asset_type,
+                    eligible_for_submission: eligible,
+                });
+            }
+            continue;
+        }
+        let entry = match hackerone_entry(&identifier, &asset_type, eligible) {
+            Ok(entry) => entry,
+            Err(e) => {
+                import
+                    .errors
+                    .push(format!("target.csv line {line_no}: {e}"));
+                continue;
+            }
+        };
+        let (list, sink) = if eligible {
+            (&mut import.draft.allowlist, &mut import.csv_accepted)
+        } else {
+            (&mut import.draft.exclusions, &mut import.csv_excluded)
+        };
+        if list.iter().any(|e| e.eq_ignore_ascii_case(&entry)) {
+            import
+                .csv_duplicates
+                .push(format!("line {line_no}: {entry}"));
+            continue;
+        }
+        list.push(entry.clone());
+        sink.push(CsvAsset {
+            line: *line_no,
+            target: entry,
+            ..Default::default()
+        });
+    }
+    Ok(())
 }
 
 fn looks_like_secret_value(cell: &str) -> bool {
@@ -660,17 +1203,7 @@ pub fn parse_targets_csv(text: &str, scope: &NetworkScope) -> Result<CsvParseRes
             text.len()
         ));
     }
-    let lines: Vec<&str> = text.lines().collect();
-    let first = lines
-        .iter()
-        .find(|l| !l.trim().is_empty())
-        .copied()
-        .unwrap_or("");
-    let delimiter = if first.matches(';').count() > first.matches(',').count() {
-        ';'
-    } else {
-        ','
-    };
+    let records = parse_csv_records(text, csv_delimiter(text))?;
 
     let mut columns: Option<Vec<String>> = None;
     let mut accepted: Vec<CsvAsset> = Vec::new();
@@ -679,17 +1212,10 @@ pub fn parse_targets_csv(text: &str, scope: &NetworkScope) -> Result<CsvParseRes
     let mut seen: Vec<String> = Vec::new();
     let mut data_rows = 0usize;
 
-    for (idx, raw) in lines.iter().enumerate() {
-        let line_no = idx + 1;
-        if raw.trim().is_empty() {
-            continue;
-        }
-        let cells = split_csv_row(raw, delimiter);
+    for (line_no, cells) in &records {
+        let line_no = *line_no;
         if columns.is_none() && data_rows == 0 {
-            let normalized: Vec<String> = cells
-                .iter()
-                .map(|c| c.trim().to_ascii_lowercase().replace(' ', "_"))
-                .collect();
+            let normalized = normalize_csv_header(cells);
             if normalized
                 .iter()
                 .any(|c| SECRET_COLUMNS.contains(&c.as_str()))
@@ -702,7 +1228,7 @@ pub fn parse_targets_csv(text: &str, scope: &NetworkScope) -> Result<CsvParseRes
             if normalized.iter().any(|c| {
                 matches!(
                     c.as_str(),
-                    "target" | "host" | "url" | "domain" | "asset" | "aset"
+                    "target" | "host" | "url" | "domain" | "asset" | "aset" | "identifier"
                 )
             }) {
                 columns = Some(normalized);
@@ -730,7 +1256,15 @@ pub fn parse_targets_csv(text: &str, scope: &NetworkScope) -> Result<CsvParseRes
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
         };
-        let Some(target) = get(&["target", "host", "url", "domain", "asset", "aset"]) else {
+        let Some(target) = get(&[
+            "target",
+            "host",
+            "url",
+            "domain",
+            "asset",
+            "aset",
+            "identifier",
+        ]) else {
             rejected.push(CsvRejection {
                 line: line_no,
                 target: cells.first().cloned().unwrap_or_default(),
@@ -792,7 +1326,25 @@ pub fn parse_targets_csv(text: &str, scope: &NetworkScope) -> Result<CsvParseRes
         } else {
             target.clone()
         };
-        match scope.verdict(&check) {
+        // A row naming a scope entry verbatim (e.g. the
+        // `*.example.com` wildcard itself) matches that entry;
+        // the host matcher alone cannot parse a wildcard target.
+        let verdict = if scope
+            .exclusions_raw()
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(&target))
+        {
+            ScopeVerdict::Excluded
+        } else if scope
+            .allowlist_raw()
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(&target))
+        {
+            ScopeVerdict::InScope
+        } else {
+            scope.verdict(&check)
+        };
+        match verdict {
             ScopeVerdict::InScope => {
                 let key = check.to_ascii_lowercase();
                 if seen.contains(&key) {
@@ -1031,5 +1583,158 @@ bad.example.com;99999;;;
                 .unwrap_err()
                 .contains("10000")
         );
+    }
+    /// Synthetic/masked equivalent of a real HackerOne program
+    /// export + policy prose: no explicit in-scope lines in the
+    /// Markdown, placeholder research header, quoted multiline
+    /// instruction fields, app-ID assets, wildcard + exclusions.
+    #[test]
+    fn hackerone_csv_and_placeholder_prose() {
+        let md = "\
+# Example — HackerOne Program Policy
+
+# Program Rules
+* Use only your own accounts.
+
+# Testing Plan
+* Add the following headers to requests: `X-HackerOne-Research: [H1 username]`. Reports resulting in testing without headers can result in the forfeiture of the eligible bounty.
+
+# Out of scope
+* Social engineering, DoS.
+";
+        let csv = "identifier,asset_type,instruction,eligible_for_bounty,eligible_for_submission,max_severity,created_at,updated_at\r\n\
+api.example.com,URL,\"Keywords: auth, JWT\nUsed by: regular users, employees.\nSays \"\"hello, world\"\" here.\",true,true,critical,2026-01-01,2026-01-02\r\n\
+example.com,URL,\"Main site, everybody.\",true,true,critical,2026-01-01,2026-01-02\r\n\
+*.example.com,WILDCARD,\"Anything else under .example.com, with exceptions.\",true,true,critical,2026-01-01,2026-01-02\r\n\
+press.example.com,URL,\"Third-party SaaS, not authorized.\",false,false,none,2026-01-01,2026-01-02\r\n\
+*.partner.example.net,WILDCARD,\"Partner forms are out.\",false,false,critical,2026-01-01,2026-01-02\r\n\
+https://example.com/contact-sales,URL,\"Do not POST here, third party.\",false,false,none,2026-01-01,2026-01-02\r\n\
+https://forms.example.net,URL,\"Forms are out.\",false,false,none,2026-01-01,2026-01-02\r\n\
+com.example.android,GOOGLE_PLAY_APP_ID,\"Customer app: https://play.example.com/app?id=com.example.android\",true,true,critical,2026-01-01,2026-01-02\r\n\
+123456789,APPLE_STORE_APP_ID,\"iOS app, notable use-cases: login.\",true,true,critical,2026-01-01,2026-01-02\r\n\
+api.example.com,URL,\"duplicate row\",true,true,critical,2026-01-01,2026-01-02\r\n";
+        let mut import = import_scope(md, Some(csv)).unwrap();
+        assert!(import.errors.is_empty(), "{:?}", import.errors);
+        assert!(import.hackerone_csv);
+        assert_eq!(
+            import.draft.allowlist,
+            vec!["api.example.com", "example.com", "*.example.com"]
+        );
+        assert_eq!(
+            import.draft.exclusions,
+            vec![
+                "press.example.com",
+                "*.partner.example.net",
+                "https://example.com/contact-sales",
+                // scheme+host-only exclusion widens to bare host
+                "forms.example.net",
+            ]
+        );
+        assert_eq!(import.csv_accepted.len(), 3);
+        assert_eq!(import.csv_excluded.len(), 4);
+        assert_eq!(import.csv_duplicates.len(), 1);
+        assert!(import.csv_rejected.is_empty(), "{:?}", import.csv_rejected);
+        // App IDs reported, never network-scoped.
+        assert_eq!(import.non_network_assets.len(), 2);
+        assert!(
+            !import
+                .draft
+                .allowlist
+                .contains(&"com.example.android".to_string())
+        );
+        let program = import.draft.program.as_ref().unwrap();
+        assert_eq!(program.platform.as_deref(), Some("hackerone"));
+        assert_eq!(import.draft.engagement_type.as_deref(), Some("bug-bounty"));
+        // Placeholder: not guessed, explicit input required.
+        assert!(program.required_headers.is_empty());
+        assert_eq!(import.header_placeholders.len(), 1);
+        assert_eq!(import.header_placeholders[0].name, "X-HackerOne-Research");
+        assert_eq!(import.header_placeholders[0].placeholder, "[H1 username]");
+        assert!(
+            import
+                .confirmation_items
+                .iter()
+                .any(|i| i.contains("--hackerone-username")),
+            "{:?}",
+            import.confirmation_items
+        );
+        let report = import.render_report();
+        assert!(
+            report.contains("target.csv (HackerOne): 3 eligible"),
+            "{report}"
+        );
+        assert!(report.contains("non-network"), "{report}");
+        assert!(report.contains("com.example.android"), "{report}");
+
+        // Matcher semantics: wildcard covers subdomains (not via
+        // the apex entry's absence), exclusions win under it.
+        let scope = import.draft.to_network_scope().unwrap();
+        assert_eq!(scope.verdict("api.example.com"), ScopeVerdict::InScope);
+        assert_eq!(scope.verdict("deep.sub.example.com"), ScopeVerdict::InScope);
+        assert_eq!(scope.verdict("example.com"), ScopeVerdict::InScope);
+        assert_eq!(scope.verdict("press.example.com"), ScopeVerdict::Excluded);
+        assert_eq!(
+            scope.verdict("https://example.com/contact-sales"),
+            ScopeVerdict::Excluded
+        );
+        assert_eq!(
+            scope.verdict("x.partner.example.net"),
+            ScopeVerdict::Excluded
+        );
+        assert_eq!(scope.verdict("forms.example.net"), ScopeVerdict::Excluded);
+        assert_eq!(
+            scope.verdict("com.example.android"),
+            ScopeVerdict::OutOfScope
+        );
+
+        // Explicit username resolves the placeholder; a
+        // placeholder/space value is refused.
+        assert!(
+            import
+                .resolve_header_placeholder("X-HackerOne-Research", "[H1 username]")
+                .is_err()
+        );
+        assert!(
+            import
+                .resolve_header_placeholder("X-HackerOne-Research", "two words")
+                .is_err()
+        );
+        import
+            .resolve_header_placeholder("X-HackerOne-Research", "researcher-97")
+            .unwrap();
+        assert!(import.header_placeholders.is_empty());
+        assert_eq!(
+            import.draft.program.as_ref().unwrap().required_headers[0].value,
+            "researcher-97"
+        );
+        assert!(!import.render_report().contains("researcher-97"));
+    }
+
+    #[test]
+    fn hackerone_partial_header_and_bad_eligibility_fail_closed() {
+        let partial = "identifier,asset_type,instruction\nexample.com,URL,x\n";
+        let err = import_scope("# p\n", Some(partial)).unwrap_err();
+        assert!(err.contains("eligible_for_submission"), "{err}");
+
+        let bad = "identifier,asset_type,eligible_for_submission\nexample.com,URL,maybe\nbad_host!.example,URL,false\n";
+        let import = import_scope("# p\n", Some(bad)).unwrap();
+        assert_eq!(import.errors.len(), 2, "{:?}", import.errors);
+        assert!(import.draft.allowlist.is_empty());
+        assert!(import.draft.exclusions.is_empty());
+    }
+
+    #[test]
+    fn csv_multiline_quotes_and_wildcard_row() {
+        // Generic CSV: quoted notes with comma+newline stay one
+        // record; a row naming the wildcard entry itself matches.
+        let csv = "target,notes\n*.example.com,\"wildcard, itself\nsecond line\"\napi.example.com,\"say \"\"hi, there\"\"\"\n";
+        let import = import_scope(MD, Some(csv)).unwrap();
+        assert_eq!(import.csv_accepted.len(), 2, "{:?}", import.csv_rejected);
+        assert_eq!(import.csv_accepted[0].target, "*.example.com");
+        assert_eq!(import.csv_accepted[0].line, 2);
+        assert_eq!(import.csv_accepted[1].line, 4);
+        // Unterminated quote fails explicitly.
+        let err = import_scope(MD, Some("target,notes\napi.example.com,\"oops\n")).unwrap_err();
+        assert!(err.contains("unterminated"), "{err}");
     }
 }

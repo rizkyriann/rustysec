@@ -13,6 +13,7 @@ fn run(home: &std::path::Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
         .env_remove("RUSTYSEC_API_KEY")
         .env_remove("RUSTYSEC_BASE_URL")
         .env_remove("RUSTYSEC_MODEL")
+        .env_remove("RUSTYSEC_LANG")
         // Hermetic PATH: Phase 5 adapters must appear missing in
         // tests regardless of operator-installed scanners (and
         // version probes of real tools are slow).
@@ -67,6 +68,91 @@ fn help_documents_exit_codes_and_stubs() {
     assert!(text.contains("--budget-tokens"), "{text}");
     assert!(text.contains("--no-budget"), "{text}");
     assert!(text.contains("--no-cache"), "{text}");
+    // Grouped commands, in order, with no phase/wave history.
+    let headings: Vec<usize> = ["\nStart:", "\nRecon:", "\nReport:", "\nAdvanced:"]
+        .iter()
+        .map(|h| {
+            text.find(h)
+                .unwrap_or_else(|| panic!("heading {h} missing: {text}"))
+        })
+        .collect();
+    assert!(headings.windows(2).all(|w| w[0] < w[1]), "{text}");
+    for cmd in [
+        "tui",
+        "chat",
+        "config",
+        "provider",
+        "scope",
+        "tools",
+        "skills",
+        "scan",
+        "audit",
+        "hunt",
+        "engage",
+        "workflow",
+        "auth",
+        "engagement",
+        "findings",
+        "report",
+        "candidate",
+        "discipline",
+        "triage",
+        "graph",
+        "intent",
+        "proof",
+        "session",
+        "memory",
+        "data",
+        "usage",
+        "proxy",
+    ] {
+        assert!(text.contains(&format!("\n  {cmd} ")), "cmd {cmd}: {text}");
+    }
+    for history in ["Phase ", "Wave ", "bb-methodology", "BM-", "AX-"] {
+        assert!(!text.contains(history), "history {history} in help: {text}");
+    }
+    // Short help is grouped too and stays short.
+    let out = run(dir.path(), &["-h"], &[]);
+    let text = stdout(&out);
+    assert!(
+        text.contains("\nStart:") && text.contains("\nAdvanced:"),
+        "{text}"
+    );
+    assert!(!text.contains("Exit codes"), "{text}");
+}
+
+#[test]
+fn lang_flag_env_and_config() {
+    let dir = tempfile::tempdir().unwrap();
+    // Help documents the flag.
+    let out = run(dir.path(), &["--help"], &[]);
+    assert!(stdout(&out).contains("--lang"), "{}", stdout(&out));
+    // Invalid value is a usage error (exit 2), never a fallback.
+    let out = run(dir.path(), &["--lang", "fr", "config", "show"], &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    // Flag wins and shows in effective config with its source.
+    let out = run(dir.path(), &["--lang", "id", "config", "show"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("ui.language"), "{text}");
+    assert!(text.contains("\"id\""), "{text}");
+    // Env beats the auto default; flag beats env.
+    let out = run(dir.path(), &["config", "show"], &[("RUSTYSEC_LANG", "id")]);
+    assert!(stdout(&out).contains("\"id\""), "{}", stdout(&out));
+    let out = run(
+        dir.path(),
+        &["--lang", "en", "config", "show"],
+        &[("RUSTYSEC_LANG", "id")],
+    );
+    let text = stdout(&out);
+    assert!(text.contains("ui.language = \"en\""), "{text}");
+    // Invalid env/config values fail validation, not silently.
+    let out = run(
+        dir.path(),
+        &["config", "validate"],
+        &[("RUSTYSEC_LANG", "fr")],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
 }
 
 #[test]
@@ -1177,6 +1263,65 @@ fn instructions_relative_to_config_file_from_foreign_cwd() {
         "{}",
         stderr(&out)
     );
+}
+
+#[test]
+fn instructions_auto_install_on_first_run_never_overwrites() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_dir = dir.path().join("cfg");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let cfg = cfg_dir.join("config.toml");
+    // Configured dir does not exist yet: first agent run must
+    // install the embedded instructions instead of failing with
+    // "instructions directory not found" (no manual cp step).
+    std::fs::write(&cfg, "[paths]\ninstructions_dir = \"instructions\"\n").unwrap();
+    let target = dir.path().join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    let args = [
+        "--config",
+        cfg.to_str().unwrap(),
+        "audit",
+        target.to_str().unwrap(),
+    ];
+    let out = run(dir.path(), &args, &[]);
+    // Only the missing API key may fail the run now.
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("RUSTYSEC_API_KEY"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(
+        stderr(&out).contains("installed 6 instruction file(s)"),
+        "{}",
+        stderr(&out)
+    );
+    let inst = cfg_dir.join("instructions");
+    for stem in [
+        "system",
+        "security-policy",
+        "scope-policy",
+        "token-policy",
+        "tool-policy",
+        "reporting-policy",
+    ] {
+        assert!(inst.join(format!("{stem}.md")).is_file(), "{stem}");
+    }
+    // User edit wins; a deleted file is refilled, edit untouched.
+    std::fs::write(inst.join("system.md"), "# my edit\nCustom.\n").unwrap();
+    std::fs::remove_file(inst.join("token-policy.md")).unwrap();
+    let out = run(dir.path(), &args, &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("installed 1 instruction file(s)"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(
+        std::fs::read_to_string(inst.join("system.md")).unwrap(),
+        "# my edit\nCustom.\n"
+    );
+    assert!(inst.join("token-policy.md").is_file());
 }
 
 #[cfg(unix)]

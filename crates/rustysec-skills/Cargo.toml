@@ -5,11 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords.workspace = true
 description = "Markdown instruction loading and skills engine (discovery, validation, routing) for RustySec"
 
 [dependencies]
-rustysec-core = { path = "../rustysec-core" }
-rustysec-token = { path = "../rustysec-token" }
+rustysec-core = { path = "../rustysec-core", version = "0.1.0" }
+rustysec-token = { path = "../rustysec-token", version = "0.1.0" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
