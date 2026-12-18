@@ -21,7 +21,8 @@ pub mod theme;
 
 pub use app::{
     ActionRequest, Activity, ActivityPhase, App, ApprovalPrompt, ConfirmPrompt, Effect, Form,
-    FormKind, Header, ProviderForm, ScopeForm, ScopeSetupDraft, Screen, UiEvent, update,
+    FormKind, Header, OnboardingStep, ProviderForm, ScopeForm, ScopeSetupDraft, Screen, UiEvent,
+    update,
 };
 pub use bridge::{
     ActionOutcome, AgentUiEvent, ApprovalBridge, Backend, BridgeControl, EventBridge, NoBackend,

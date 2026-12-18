@@ -207,7 +207,7 @@ fn agent_events_fold_into_scrollback_and_gauges() {
     assert!(rendered.contains("task    ["), "{rendered}");
     assert!(rendered.contains("last in 100"), "{rendered}");
     assert!(
-        rendered.contains("Press i or Enter to type a message"),
+        rendered.contains("[NAVIGATION] Message — press i or Enter to type"),
         "{rendered}"
     );
     assert!(!rendered.contains("[classification"), "{rendered}");
@@ -404,7 +404,7 @@ fn guided_scan_and_audit_forms_emit_submit_requests() {
     let mut app = app();
     ch(&mut app, '2');
     key(&mut app, KeyCode::Esc); // navigation
-    ch(&mut app, 's'); // scan form
+    ch(&mut app, 'w'); // web scan form (s is Scope Setup everywhere)
     type_text(&mut app, "127.0.0.1");
     // Tab to tool toggles, enable httpx only, Tab to auth label.
     key(&mut app, KeyCode::Tab);
@@ -503,7 +503,7 @@ fn session_and_finding_action_keys_and_confirm_modal() {
     action_done(&mut app);
     // Findings status form: Tab cycles, evidence text for validated.
     ch(&mut app, '4');
-    ch(&mut app, 's');
+    ch(&mut app, 't'); // status (s is Scope Setup)
     key(&mut app, KeyCode::Tab); // unverified -> validated
     type_text(&mut app, "ev_1");
     assert_eq!(
@@ -806,10 +806,13 @@ fn agent_narrow_layout_keeps_stats_strip_and_visible_input() {
     type_text(&mut app, "bisa ngerjain project bug bounty?");
     let rendered = render_to_string(&app, 80, 24);
     assert!(rendered.contains("Conversation"), "{rendered}");
-    assert!(rendered.contains("No messages yet."), "{rendered}");
+    assert!(
+        rendered.contains("No messages yet — start here:"),
+        "{rendered}"
+    );
     assert!(rendered.contains("Stats"), "{rendered}");
     assert!(
-        rendered.contains("Message (typing — Enter send"),
+        rendered.contains("[TYPING] Message — Enter send"),
         "{rendered}"
     );
     assert!(

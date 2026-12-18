@@ -25,15 +25,15 @@ cargo build --release --no-default-features    # TUI-free minimal build
 
 | # | Screen | CLI equivalent | Actions |
 |---|--------|----------------|---------|
-| 1 | Dashboard / Usage | `usage` / `findings coverage` / `findings prioritize` | Latest session/task vs caps, all-time separate, phase gauges, cache, recent sessions, findings counts, deterministic coverage gaps + top prioritized next steps |
-| 2 | Agent | `chat` / `scan --tool` / `audit --tool` | Live chat prompt; guided scan/audit launch forms; conversation pane (user/assistant + envelope cards only), separate stats pane, Ctrl-O task details, cancellation |
+| 1 | Dashboard / Usage | `usage` / `findings coverage` / `findings prioritize` | Guided first run (1 Provider → 2 Scope → 3 First target; Enter opens the next step), latest session/task vs caps, all-time separate, phase gauges, cache, recent sessions, findings counts, deterministic coverage gaps + top prioritized next steps |
+| 2 | Agent | `chat` / `scan --tool` / `audit --tool` | Persistent safety banner (program/mode/scope/research headers/network state); live chat prompt with [TYPING]/[NAVIGATION] focus; web scan/local audit forms; conversation pane (user/assistant + envelope cards only), separate stats pane, Ctrl-O task details, cancellation |
 | 3 | Sessions | `session list/show/resume/rename/archive/delete/export` | `R` resume into Agent, `e` rename, `A` archive/unarchive, `D` delete (confirm modal), `x` export bundle (0600) |
-| 4 | Findings | `findings list/show/status/validate/prioritize/coverage/export` | Knowledge CWE/CVE mapping + priority score/next step in detail; `s` status change (Tab cycles), `v` validate (intrusive confirm modal = approve-each), `x` export JSON (0600) |
+| 4 | Findings | `findings list/show/status/validate/prioritize/coverage/export` | Knowledge CWE/CVE mapping + priority score/next step in detail; `t` status change (Tab cycles), `v` validate (intrusive confirm modal = approve-each), `x` export JSON (0600) |
 | 5 | Tools | `tools doctor` | 37 adapters (detection + version probes, lazy on first entry) + built-in fs/git tools; `r` re-probes |
 | 8 | Auth | `auth list/show/forget` | Profiles label/kind/expiry/hosts only (values never rendered); `D` forget (destructive confirm); add via CLI `auth add` (material never typed into the TUI) |
-| 6 | Scope | scope matcher via `scan` validation | Read-only viewer + test-target input using the gate's matcher; editing stays in your editor |
+| 6 | Scope | scope matcher via `scan` validation | Read-only viewer + test-target input using the gate's matcher; `s` opens Scope Setup (staged form, preview + diff, backup before save) |
 | 7 | Report | `report` | Deterministic preview via rustysec-report; `t` type, `f` format, `x` export (Phase 8 path: atomic 0600, audit event, redaction gate blocks) |
-| 9 | Engage | `graph chains\|prioritize`, `intent approve\|skip`, `engagement pushback\|deep-coverage` | Coverage matrix summary, budget gauge, proof/chain counts, prioritized intent queue with transparent scores; bb-methodology header (engagement_type, define/select/route, phase + asset phases, effort guidance, interest pause, rotation prompts, negatives), Wave F pushback/deep-coverage state, triage gate verdicts, honest manual/gap coverage line; `Enter` proof viewer, `A` approve / `S` skip intent, `c`/`s`/`l` interest-pause decision, `p` pushback plan, `D` deep-coverage offer/accept, `X` decline (all confirm modal; intrusive still approve-each), `[`/`]` switch engagement |
+| 9 | Engage | `graph chains\|prioritize`, `intent approve\|skip`, `engagement pushback\|deep-coverage` | Coverage matrix summary, budget gauge, proof/chain counts, prioritized intent queue with transparent scores; bb-methodology header (engagement_type, define/select/route, phase + asset phases, effort guidance, interest pause, rotation prompts, negatives), Wave F pushback/deep-coverage state, triage gate verdicts, honest manual/gap coverage line; `Enter` proof viewer, `A` approve / `S` skip intent, `c`/`x`/`l` interest-pause decision, `p` pushback plan, `D` deep-coverage offer/accept, `X` decline (all confirm modal; intrusive still approve-each), `[`/`]` switch engagement |
 
 Data loads on entry and on `r` refresh only. There is no polling
 timer; an idle TUI consumes ~0 CPU and stays quiet over SSH.
@@ -42,6 +42,17 @@ stays available); destructive confirms reuse the approval-modal
 discipline (default keep/deny, 300 ms arming, Enter/Space/paste/
 mouse can never confirm).
 
+### First run
+
+The Dashboard is a three-step guide: **1 Provider** (connect the AI
+model), **2 Scope** (declare authorized targets and research headers),
+**3 First target**. `Enter` opens the next incomplete step; completing
+provider setup chains to scope setup for a new user, and completing
+scope setup opens Agent with an editable example prompt derived from
+the scope allowlist. Nothing is sent automatically. Existing users
+with sessions are not redirected when they later edit provider/scope.
+Empty screens name the next step instead of only saying “none”.
+
 ### Agent screen
 
 - `Enter` sends the prompt through the same budgeted agent loop as
@@ -49,7 +60,7 @@ mouse can never confirm).
   test asserts identical recorded usage vs the CLI for the same
   scripted task). Submitting without an API key is a clean error
   in the conversation and spends zero tokens.
-- From navigation mode (`Esc` first): `s` opens the guided scan
+- From navigation mode (`Esc` first): `w` opens the web scan
   form (in-scope target; Tab cycles tool toggles for
   subfinder/httpx/nuclei/nmap/katana/ffuf/whatweb/dalfox — none
   selected = default pipeline — then an optional auth-profile
@@ -60,6 +71,9 @@ mouse can never confirm).
   `audit --tool` (decision 0007): tools execute in Rust through the
   policy gate, then one synthesis call. Scope is enforcement, not
   legal permission — only scan targets you are authorized to test.
+- A persistent two-line safety banner sits above the conversation:
+  program, mode/autonomy, scope allow/exclusion counts, research
+  headers ON/OFF (names only), and network in-scope-only vs BLOCKED.
 - Layout is two windows plus a chat input: the conversation pane
   shows only user/assistant messages and compact tool-result
   envelope cards (tool, target, status, summary/counts, evidence
@@ -98,33 +112,36 @@ mouse can never confirm).
 | `d`/`u`, `PgUp`/`PgDn` | Page down/up |
 | `g`/`G`, `Home`/`End` | Top/bottom |
 | `/` | Filter current list (Sessions/Findings/Tools) |
-| `Enter` | Open detail / focus input / send prompt (Agent) / apply form |
+| `Enter` | Dashboard: open next first-run step · detail / focus input / send prompt (Agent) / apply form |
 | `Esc` | Back one level; cancel running task (again to exit); deny modal |
 | `r` | Refresh current screen |
 | `t` / `f` / `x` | Report type / format / export (Report screen) |
 | `R` / `e` / `A` / `D` / `x` | Sessions: resume / rename / archive / delete / export |
-| `s` / `v` / `x` | Findings: status / validate (confirm) / export · Agent (nav): scan form / — / — |
+| `s` | Scope Setup (Dashboard/Scope/Agent navigation); approval modal only: session approval |
+| `w` / `a` | Agent (nav): web scan form / local audit form |
+| `t` / `v` / `x` | Findings: status / validate (confirm) / export |
 | `D` | Auth: forget profile (confirm) |
 | `A` / `S` / `[` `]` | Engage: approve intent / skip intent (confirm) / switch engagement; `Enter` proof viewer |
-| `c` / `s` / `l`, `p`, `D` / `X` | Engage: interest-pause continue/skip/later, pushback plan (BM-22), deep-coverage offer/accept / decline (BM-23) — confirm modal |
-| `a` | Agent (nav): guided audit form |
+| `c` / `x` / `l`, `p`, `D` / `X` | Engage: interest-pause continue/skip/later, pushback plan (BM-22), deep-coverage offer/accept / decline (BM-23) — confirm modal |
 | `Ctrl-O` | Agent: toggle stats pane / task details |
 | `?` | Help overlay |
 | `q` | Quit (idle, navigation mode) |
 | `Ctrl-C` | Quit when idle; cancel running task (again to exit); deny in modal |
 
-On the Agent screen the prompt has focus first (typing goes to the
-prompt, including `q`); `Esc` returns to navigation, `Enter`/`i`
-refocuses. The same applies to the scope test input and forms
+On the Agent screen the input title and footer always say
+**[TYPING]** or **[NAVIGATION]**. In typing mode letters go to the
+prompt (including `q`); `Esc` returns to navigation, where letters are
+shortcuts, and `Enter`/`i` refocuses. The same applies to the scope test input and forms
 (`Esc` cancels a form; Tab cycles status or moves to tool toggles,
 `j`/`k` + `Space` toggles).
 
 ### Approval modal (fixed keys)
 
 Approvals are the safety-critical surface (SEC-5, NFR-USE-1). The
-modal shows tool, risk class with plain-language meaning, target,
-exact redacted parameters, scope verdict, cache status, and
-session/budget figures. Interaction rules are not configurable:
+modal starts with a one-line plain decision summary (tool, risk,
+target, impact) and “if unsure, press n”, then shows tool, risk class
+with plain-language meaning, target, exact redacted parameters, scope
+verdict with meaning, cache status, and session/budget figures. Interaction rules are not configurable:
 
 - Focus starts on **Deny**; there is no default-approve path.
 - Decision keys arm **300 ms** after the modal opens; earlier
@@ -168,7 +185,8 @@ bottom = "G"
 Navigation keys may be rebound; approval keys (`y`/`s`/`n`/`a`,
 `Esc`) cannot — config validation rejects approval actions and
 approval/digit key values. Screen action keys (`R`/`e`/`A`/`D`/
-`x`/`s`/`a`/`t`/`f`/`v`) are fixed screen-local keys. Unknown
+`x`/`s`/`w`/`a`/`t`/`f`/`v`) are fixed screen-local keys; outside the
+approval modal, `s` consistently means Scope Setup. Unknown
 `[tui]` keys warn like other config sections. `NO_COLOR` (any
 value) and `TERM=dumb` force the mono theme; severity/status are
 always text labels, never color alone.
@@ -198,7 +216,7 @@ always text labels, never color alone.
 
 ## Not in the TUI (CLI-only, by design)
 
-Scope/config editing, skill/memory authoring, `data` destructive
+Config editing beyond Provider/Scope Setup, skill/memory authoring, `data` destructive
 ops (wipe/prune-apply/restore), report narrative generation
 (spends tokens; needs its own confirmation UX), findings
 merge/delete/cvss/cite, session import, and any shell. If a

@@ -145,7 +145,7 @@ fn footer_text(app: &App) -> String {
     if app.input_active() {
         return match app.screen {
             Screen::Agent => {
-                " Enter send · Esc navigation (s scan, a audit) · Ctrl-O details · Tab switch · Ctrl-C quit"
+                " TYPING: Enter send · Esc navigation (w web scan · a local audit · s scope setup) · Ctrl-O details · Ctrl-C quit"
                     .to_string()
             }
             Screen::Scope => " Enter test target · Esc back · Ctrl-C quit".to_string(),
@@ -165,16 +165,18 @@ fn footer_text(app: &App) -> String {
         format!(" · filter: {}", sanitize_line(&app.filter))
     };
     let actions = match app.screen {
-        Screen::Dashboard => " · p provider setup · s scope setup",
+        Screen::Dashboard => " · Enter next step · p provider · s scope",
         Screen::Scope => " · s scope setup · Enter/i test target",
         Screen::Sessions => " · R resume e rename A archive D delete x export",
-        Screen::Findings => " · s status v validate x export",
+        Screen::Findings => " · t status v validate x export",
         Screen::Auth => " · D forget (add via CLI auth add)",
         Screen::Report => " · t type f format x export",
         Screen::Engagement => {
-            " · Enter proof/chains A approve intent S skip c/s/l interest pause [ ] engagement"
+            " · Enter proof/chains A approve intent S skip c/x/l interest pause [ ] engagement"
         }
-        Screen::Agent => " · i/Enter type message · s scan a audit Ctrl-O details",
+        Screen::Agent => {
+            " · NAVIGATION: i/Enter type · w web scan · a local audit · s scope · Ctrl-O details"
+        }
         _ => "",
     };
     format!(
@@ -722,7 +724,7 @@ fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<L
                 }
             } else {
                 lines.push(line(
-                    "no database yet — run `rustysec chat` first".to_string(),
+                    "no sessions yet — finish Steps 1-3 above; Enter opens Agent".to_string(),
                 ));
                 lines.push(line(
                     "browsing is offline and spends zero tokens".to_string(),
@@ -806,7 +808,9 @@ fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<L
                 )),
             ];
             if app.header.budget_phases.is_empty() {
-                lines.push(line("no per-phase caps configured".to_string()));
+                lines.push(line(
+                    "no per-phase caps — task/session caps still apply".to_string(),
+                ));
             } else {
                 let mut phases: Vec<(String, u64, u64)> = app
                     .header
@@ -859,7 +863,13 @@ fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<L
                 crate::data::FINDING_CAP
             );
             if app.findings.is_empty() {
-                return (title, vec![line("none loaded yet".to_string())]);
+                return (
+                    title,
+                    vec![
+                        line("none yet — findings appear only with evidence".to_string()),
+                        line("next: Agent (2), w web scan, or a local audit".to_string()),
+                    ],
+                );
             }
             let mut by_sev: BTreeMap<String, u64> = BTreeMap::new();
             let mut by_status: BTreeMap<String, u64> = BTreeMap::new();
@@ -983,7 +993,12 @@ fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<L
                     }
                 }
                 None => {
-                    lines.push(line("no engagement yet (Engage tab)".to_string()));
+                    lines.push(line(
+                        "no engagement yet — optional structured hunt".to_string(),
+                    ));
+                    lines.push(line(
+                        "next: finish Steps 1-3, or open Engage (9) for CLI steps".to_string(),
+                    ));
                     if app.coverage.phases.is_empty() {
                         lines.push(line("coverage: no phase data yet".to_string()));
                     } else {
@@ -1031,7 +1046,10 @@ fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<L
             if d.recent_sessions.is_empty() {
                 return (
                     "Recent Sessions".to_string(),
-                    vec![line("none yet".to_string())],
+                    vec![
+                        line("none yet — your first Agent task creates one".to_string()),
+                        line("next: Dashboard Enter, then edit example".to_string()),
+                    ],
                 );
             }
             let truncated = d.recent_sessions.len() > inner_h && inner_h > 1;
@@ -1133,30 +1151,30 @@ fn draw_provider_panel(frame: &mut Frame, app: &App, area: Rect) {
     let line = |text: String| Line::from(fit(&text, inner_w));
     let key_line = if p.key_set() {
         format!(
-            "api key: •••••••• set (source: {}) · credential file {} (0600)",
-            p.key_source, p.credential_path
+            "api key: •••••••• set (source: {}) · stored separately (0600)",
+            p.key_source
         )
     } else {
         format!(
-            "api key: not set — press p to enter endpoint + key, then pick a model ({} env also works)",
+            "api key: not set — press p; endpoint + key + model ({} env works)",
             p.api_key_env
         )
     };
     let mut lines = vec![
-        line(format!(
-            "endpoint: {} · models cheap={} standard={} strong={}",
-            sanitize_line(&p.base_url),
-            sanitize_line(&p.cheap),
-            sanitize_line(&p.standard),
-            sanitize_line(&p.strong)
-        )),
+        line(if p.needs_setup() {
+            "Connect the AI model first. No config editing.".to_string()
+        } else {
+            format!(
+                "ready · model {} · endpoint {}",
+                sanitize_line(&p.model_label()),
+                sanitize_line(&p.base_url)
+            )
+        }),
         line(key_line),
         line(if p.needs_setup() {
-            "ACTION NEEDED: press p (or Enter) for Provider Setup — no manual config editing; key stored separately (0600), never in config.toml"
-                .to_string()
+            "ACTION NEEDED: Enter/p · key stored separately (0600)".to_string()
         } else {
-            "press p to change endpoint/key/model · models are fetched from the provider"
-                .to_string()
+            "done · press p only to change endpoint/key/model".to_string()
         }),
     ];
     if let Some(err) = &p.credential_error {
@@ -1166,9 +1184,9 @@ fn draw_provider_panel(frame: &mut Frame, app: &App, area: Rect) {
         )));
     }
     let title = if p.needs_setup() {
-        "Provider Setup — ACTION NEEDED (p)"
+        "Step 1/3 Provider Setup — ACTION NEEDED (p)"
     } else {
-        "Provider Setup (p)"
+        "Step 1/3 Provider Setup — ready (p)"
     };
     draw_lines(frame, app, area, title, lines, 0);
 }
@@ -1179,7 +1197,7 @@ fn draw_scope_panel(frame: &mut Frame, app: &App, area: Rect) {
     let needed = app.scope_setup_needed();
     let (title, lines) = match &app.scope {
         Some(s) => (
-            "Scope Setup (s)".to_string(),
+            "Step 2/3 Scope Setup — ready (s)".to_string(),
             vec![
                 line(format!(
                     "{} · hash {}",
@@ -1187,24 +1205,25 @@ fn draw_scope_panel(frame: &mut Frame, app: &App, area: Rect) {
                     &s.hash[..12.min(s.hash.len())]
                 )),
                 line(format!(
-                    "allow {} · excl {} · rate {} · {}",
+                    "allow {} · excl {} · rate {} · headers {}",
                     s.allowlist.len(),
                     s.exclusions.len(),
                     s.rate_limit_per_target_per_minute
                         .map(|r| format!("{r}/min"))
                         .unwrap_or_else(|| "default".to_string()),
-                    sanitize_line(s.source.as_deref().unwrap_or(&app.scope_path))
+                    if s.required_headers.is_empty() {
+                        "off".to_string()
+                    } else {
+                        format!("ON ({})", s.required_headers.len())
+                    }
                 )),
-                line("press s to edit (preview + diff before save)".to_string()),
+                line("done · s edits with preview + diff before save".to_string()),
             ],
         ),
         None if needed => (
-            "Scope Setup — ACTION NEEDED (s)".to_string(),
+            "Step 2/3 Scope Setup — ACTION NEEDED (s)".to_string(),
             vec![
-                line(format!(
-                    "no scope loaded · mode {} · network blocked",
-                    sanitize_line(&app.header.mode)
-                )),
+                line("Declare authorized targets · network blocked".to_string()),
                 line(format!(
                     "press s to create {} — no TOML by hand",
                     app.scope_path
@@ -1213,7 +1232,7 @@ fn draw_scope_panel(frame: &mut Frame, app: &App, area: Rect) {
             ],
         ),
         None => (
-            "Scope Setup (s)".to_string(),
+            "Step 2/3 Scope Setup — optional here (s)".to_string(),
             vec![
                 line("no scope loaded · network work blocked".to_string()),
                 line(format!("press s to create {}", app.scope_path)),
@@ -1224,27 +1243,106 @@ fn draw_scope_panel(frame: &mut Frame, app: &App, area: Rect) {
     draw_lines(frame, app, area, &title, lines, 0);
 }
 
+fn draw_first_target_panel(frame: &mut Frame, app: &App, area: Rect) {
+    use crate::app::OnboardingStep;
+    let inner_w = area.width.saturating_sub(2) as usize;
+    let line = |text: String| Line::from(fit(&text, inner_w));
+    let (title, lines) = match app.onboarding_step() {
+        OnboardingStep::Provider | OnboardingStep::Scope => (
+            "Step 3/3 First target — locked",
+            vec![
+                line("Finish Steps 1-2 first.".to_string()),
+                line("Then Enter opens Agent with an editable example.".to_string()),
+                line("Nothing is sent automatically.".to_string()),
+            ],
+        ),
+        OnboardingStep::FirstTarget => (
+            "Step 3/3 First target — ready (Enter)",
+            vec![
+                line("Press Enter to open Agent.".to_string()),
+                line(format!("Example: {}", app.example_prompt())),
+                line("Edit first; Enter sends · w web scan · a local audit".to_string()),
+            ],
+        ),
+        OnboardingStep::Done => (
+            "Step 3/3 First target — done",
+            vec![
+                line("Press 2 for Agent.".to_string()),
+                line("w = web scan · a = local audit · s = Scope Setup".to_string()),
+                line("Approvals still ask before risky actions.".to_string()),
+            ],
+        ),
+    };
+    draw_lines(frame, app, area, title, lines, 0);
+}
+
 fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
+    use crate::app::OnboardingStep;
     use DashPanel::*;
-    // Provider + Scope Setup strips are always first/prominent,
-    // side by side so the segment grid keeps its space.
-    let strip_h = if app.dashboard.provider.credential_error.is_some() {
+    let mark = |done: bool, current: bool| {
+        if done {
+            "✓"
+        } else if current {
+            "→"
+        } else {
+            "·"
+        }
+    };
+    let step = app.onboarding_step();
+    let guide = format!(
+        " Start here: {} 1 Provider → {} 2 Scope → {} 3 First target · Enter opens next step · s always = Scope Setup",
+        mark(app.provider_ready(), step == OnboardingStep::Provider),
+        mark(app.scope_ready(), step == OnboardingStep::Scope),
+        mark(
+            app.provider_ready() && app.scope_ready() && app.first_target_done(),
+            step == OnboardingStep::FirstTarget,
+        ),
+    );
+    // Provider/Scope/First-target strips are always first and
+    // prominent; the segment grid keeps the remaining space.
+    let strip_h = if area.height < 16 {
+        3
+    } else if app.dashboard.provider.credential_error.is_some() {
         6
     } else {
         5
     }
-    .min(area.height.saturating_sub(6).max(3));
+    .min(area.height.saturating_sub(7).max(3));
     let split = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(strip_h), Constraint::Min(3)])
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(strip_h),
+            Constraint::Min(3),
+        ])
         .split(area);
-    let strips = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(56), Constraint::Percentage(44)])
-        .split(split[0]);
-    draw_provider_panel(frame, app, strips[0]);
-    draw_scope_panel(frame, app, strips[1]);
-    let area = split[1];
+    frame.render_widget(
+        Paragraph::new(fit(&guide, split[0].width as usize)).style(app.theme.title),
+        split[0],
+    );
+    if split[1].width >= 90 {
+        let strips = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Percentage(34),
+                Constraint::Percentage(33),
+                Constraint::Percentage(33),
+            ])
+            .split(split[1]);
+        draw_provider_panel(frame, app, strips[0]);
+        draw_scope_panel(frame, app, strips[1]);
+        draw_first_target_panel(frame, app, strips[2]);
+    } else {
+        // Narrow terminals keep the two setup panels readable; the
+        // guide line above still shows Step 3 and Enter advances.
+        let strips = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
+            .split(split[1]);
+        draw_provider_panel(frame, app, strips[0]);
+        draw_scope_panel(frame, app, strips[1]);
+    }
+    let area = split[2];
     if area.width >= 110 && area.height >= 14 {
         // Wide: 3x2 grid. Overview/Engagement get the wider column
         // (gauges, coverage names); the rest share the remainder.
@@ -1266,9 +1364,8 @@ fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
                 draw_dash_panel(frame, app, *col, panel, "");
             }
         }
-    } else if area.width >= 80 && area.height >= 14 {
-        // Medium (incl. 80x24): 2x3 grid, taller first row so the
-        // usage gauges and phase caps fit without truncation.
+    } else if area.width >= 80 && area.height >= 12 {
+        // Medium (incl. 80x24): 2x3 grid.
         let rows = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -1321,11 +1418,16 @@ fn draw_auth(frame: &mut Frame, app: &App, area: Rect) {
         Line::from(
             "Add with CLI: rustysec --scope scope.toml auth add <label> (material via stdin/--from-file only).",
         ),
-        Line::from("Use in guided scan form (Tab to auth label) or CLI scan/chat --auth <label>."),
+        Line::from(
+            "Use in the web scan form (w on Agent, Tab to auth label) or CLI scan/chat --auth <label>.",
+        ),
         Line::from(""),
     ];
     if app.auth_profiles.is_empty() {
-        lines.push(Line::from("no auth profiles recorded"));
+        lines.push(Line::from("No auth profiles yet — this is optional."));
+        lines.push(Line::from(
+            "Next only if a target needs login: add one with the CLI command above; never paste cookies here.",
+        ));
     }
     for (i, row) in app.auth_profiles.iter().enumerate() {
         lines.push(Line::from(format!(
@@ -1409,7 +1511,7 @@ fn draw_agent_stats(frame: &mut Frame, app: &App, area: Rect, compact: bool) {
         let mut lines: Vec<Line> = Vec::new();
         if app.agent_details.is_empty() {
             lines.push(Line::from(Span::styled(
-                "no task details yet",
+                "no task details yet — send a message or run w/a; details appear here",
                 app.theme.dim,
             )));
         }
@@ -1486,6 +1588,22 @@ fn draw_agent_stats(frame: &mut Frame, app: &App, area: Rect, compact: bool) {
                 sanitize_line(&app.header.autonomy)
             )),
             Line::from(format!("scope: {}", sanitize_line(&app.header.scope_label))),
+            Line::from(format!(
+                "research headers: {}",
+                match &app.scope {
+                    Some(scope) if !scope.required_headers.is_empty() => format!(
+                        "ON ({})",
+                        scope
+                            .required_headers
+                            .iter()
+                            .map(|(name, _)| sanitize_line(name))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    Some(_) => "off (none in scope)".to_string(),
+                    None => "off (no scope)".to_string(),
+                }
+            )),
             Line::from(""),
             Line::from(Span::styled("tokens", app.theme.title)),
             Line::from(format!(
@@ -1548,20 +1666,115 @@ fn draw_agent_stats(frame: &mut Frame, app: &App, area: Rect, compact: bool) {
     draw_lines(frame, app, area, "Stats", lines, 0);
 }
 
+fn draw_agent_safety_banner(frame: &mut Frame, app: &App, area: Rect) {
+    let width = area.width as usize;
+    let (line1, line2, style) = match &app.scope {
+        Some(scope) => {
+            let program = scope
+                .name
+                .as_deref()
+                .or(scope.platform.as_deref())
+                .unwrap_or("(unnamed program)");
+            let headers = if scope.required_headers.is_empty() {
+                "research headers: OFF".to_string()
+            } else {
+                format!(
+                    "research headers: ON ({})",
+                    scope
+                        .required_headers
+                        .iter()
+                        .map(|(name, _)| sanitize_line(name))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
+            if width < 100 {
+                (
+                    format!(
+                        "SAFETY {} · {} · scope {}/{} · headers {} · network in-scope only",
+                        fit(&sanitize_line(program), 18),
+                        sanitize_line(&app.header.mode),
+                        scope.allowlist.len(),
+                        scope.exclusions.len(),
+                        if scope.required_headers.is_empty() {
+                            "OFF"
+                        } else {
+                            "ON"
+                        }
+                    ),
+                    "Authorized targets only · exclusions win · risky actions ask approval"
+                        .to_string(),
+                    app.theme.ok,
+                )
+            } else {
+                (
+                    format!(
+                        " SAFETY · program: {} · mode: {}/{} · scope: {} allow / {} excl · {} · network: in-scope only",
+                        sanitize_line(program),
+                        sanitize_line(&app.header.mode),
+                        sanitize_line(&app.header.autonomy),
+                        scope.allowlist.len(),
+                        scope.exclusions.len(),
+                        headers
+                    ),
+                    " Only test targets you are authorized to test. Exclusions win; risky actions ask approval; header values stay hidden."
+                        .to_string(),
+                    app.theme.ok,
+                )
+            }
+        }
+        None => {
+            if width < 100 {
+                (
+                    format!(
+                        "SAFETY not set · {} · scope NONE · headers OFF · network BLOCKED",
+                        sanitize_line(&app.header.mode)
+                    ),
+                    "Press s for Scope Setup · local audit (a) sends no target traffic".to_string(),
+                    app.theme.warn,
+                )
+            } else {
+                (
+                    format!(
+                        " SAFETY · program: not set · mode: {}/{} · scope: NONE · research headers: OFF · network: BLOCKED",
+                        sanitize_line(&app.header.mode),
+                        sanitize_line(&app.header.autonomy)
+                    ),
+                    " Press s for Scope Setup before network work. Local audit (a) does not send target traffic."
+                        .to_string(),
+                    app.theme.warn,
+                )
+            }
+        }
+    };
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled(fit(&line1, width), style)),
+            Line::from(Span::styled(fit(&line2, width), app.theme.dim)),
+        ]),
+        area,
+    );
+}
+
 fn draw_agent(frame: &mut Frame, app: &App, area: Rect) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(3), Constraint::Length(3)])
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(3),
+            Constraint::Length(3),
+        ])
         .split(area);
+    draw_agent_safety_banner(frame, app, rows[0]);
 
     // Two windows: conversation gets the space; token/session stats
     // live beside it on wide terminals and as a compact strip above
     // the input on narrow ones.
-    let (conversation_area, stats_area, compact_stats) = if rows[0].width >= 100 {
+    let (conversation_area, stats_area, compact_stats) = if rows[1].width >= 100 {
         let cols = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Min(40), Constraint::Length(34)])
-            .split(rows[0]);
+            .split(rows[1]);
         (cols[0], cols[1], false)
     } else {
         let split = Layout::default()
@@ -1570,16 +1783,38 @@ fn draw_agent(frame: &mut Frame, app: &App, area: Rect) {
                 Constraint::Min(3),
                 Constraint::Length(if app.show_agent_details { 7 } else { 5 }),
             ])
-            .split(rows[0]);
+            .split(rows[1]);
         (split[0], split[1], true)
     };
 
     let inner_w = conversation_area.width.saturating_sub(2) as usize;
     let mut lines: Vec<Line> = Vec::new();
     if app.scrollback.is_empty() {
-        lines.push(Line::from(Span::styled("No messages yet.", app.theme.dim)));
+        use crate::app::OnboardingStep;
         lines.push(Line::from(Span::styled(
-            "Press i or Enter to type a message. 1-9 switch tab · s scan · a audit · Ctrl-O details",
+            "No messages yet — start here:",
+            app.theme.title,
+        )));
+        match app.onboarding_step() {
+            OnboardingStep::Provider => lines.push(Line::from(Span::styled(
+                "Step 1/3: press 1, then p to connect the AI model.",
+                app.theme.warn,
+            ))),
+            OnboardingStep::Scope => lines.push(Line::from(Span::styled(
+                "Step 2/3: press s to declare authorized targets before network work.",
+                app.theme.warn,
+            ))),
+            OnboardingStep::FirstTarget | OnboardingStep::Done => {
+                for wrapped in wrap_conversation_line(
+                    &format!("Example (editable, not sent): {}", app.example_prompt()),
+                    inner_w,
+                ) {
+                    lines.push(Line::from(Span::styled(wrapped, app.theme.dim)));
+                }
+            }
+        }
+        lines.push(Line::from(Span::styled(
+            "i/Enter type · w web scan · a local audit · s Scope Setup · Ctrl-O details",
             app.theme.dim,
         )));
     }
@@ -1619,11 +1854,11 @@ fn draw_agent(frame: &mut Frame, app: &App, area: Rect) {
     // text scrolls horizontally so the cursor stays in view.
     let prompt_focused = app.agent_prompt_focused();
     let prompt_title = if prompt_focused {
-        "Message (typing — Enter send · Esc navigation · Ctrl-O details)"
+        "[TYPING] Message — Enter send · Esc navigation"
     } else {
-        "Message (navigation — press i or Enter to type)"
+        "[NAVIGATION] Message — press i or Enter to type"
     };
-    let input_area = rows[1];
+    let input_area = rows[2];
     let text_width = (input_area.width.saturating_sub(4) as usize).max(1);
     let chars: Vec<char> = app.agent_prompt.chars().collect();
     let cursor = app.agent_cursor.min(chars.len());
@@ -1634,9 +1869,9 @@ fn draw_agent(frame: &mut Frame, app: &App, area: Rect) {
             Span::styled("> ", app.theme.title),
             Span::styled(
                 if prompt_focused {
-                    "Type a message…"
+                    "Type here. Example: Recon the in-scope target and ask before active testing…"
                 } else {
-                    "Press i or Enter to type a message…"
+                    "Keys are shortcuts now. Press i or Enter, then type your message…"
                 },
                 app.theme.dim,
             ),
@@ -1697,7 +1932,18 @@ fn draw_sessions(frame: &mut Frame, app: &App, area: Rect) {
                 app,
                 list_area,
                 &title,
-                vec![Line::from("no sessions")],
+                if app.sessions.is_empty() {
+                    vec![
+                        Line::from("No sessions yet."),
+                        Line::from(
+                            "Next: Dashboard (1), finish Steps 1-3, then send the first Agent message.",
+                        ),
+                    ]
+                } else {
+                    vec![Line::from(
+                        "No sessions match this filter — press Esc to clear it.",
+                    )]
+                },
                 0,
             );
         } else {
@@ -1811,7 +2057,18 @@ fn draw_findings(frame: &mut Frame, app: &App, area: Rect) {
                 app,
                 list_area,
                 &title,
-                vec![Line::from("no findings")],
+                if app.findings.is_empty() {
+                    vec![
+                        Line::from(
+                            "No findings yet — RustySec records findings only with evidence.",
+                        ),
+                        Line::from("Next: Agent (2), w for a web scan, or a for a local audit."),
+                    ]
+                } else {
+                    vec![Line::from(
+                        "No findings match this filter — press Esc to clear it.",
+                    )]
+                },
                 0,
             );
         } else {
@@ -1934,7 +2191,7 @@ fn draw_findings(frame: &mut Frame, app: &App, area: Rect) {
         }
         lines.push(Line::from(""));
         lines.push(Line::from(
-            "s status · v validate (confirm, intrusive) · x export json; CLI: findings status/validate/prioritize/coverage",
+            "t status · v validate (confirm, intrusive) · x export json; CLI: findings status/validate/prioritize/coverage",
         ));
         draw_lines(frame, app, detail, "Finding detail — Esc back", lines, 0);
     }
@@ -1968,14 +2225,30 @@ fn draw_tools(frame: &mut Frame, app: &App, area: Rect) {
                         ))
                     })
                     .collect();
-                draw_list(
-                    frame,
-                    app,
-                    list_area,
-                    "Tools doctor (r re-probe, Enter detail)",
-                    rows,
-                    app.selected[Screen::Tools.index()],
-                );
+                if rows.is_empty() {
+                    draw_lines(
+                        frame,
+                        app,
+                        list_area,
+                        "Tools doctor (r re-probe, Enter detail)",
+                        vec![
+                            Line::from("No tools match this filter — press Esc to clear it."),
+                            Line::from(
+                                "Missing optional tools are okay; RustySec never auto-installs them.",
+                            ),
+                        ],
+                        0,
+                    );
+                } else {
+                    draw_list(
+                        frame,
+                        app,
+                        list_area,
+                        "Tools doctor (r re-probe, Enter detail)",
+                        rows,
+                        app.selected[Screen::Tools.index()],
+                    );
+                }
             }
             if let Some(detail) = detail_area
                 && app.detail_open
@@ -2149,6 +2422,11 @@ fn draw_report(frame: &mut Frame, app: &App, area: Rect) {
             app.theme.warn,
         )));
     }
+    if r.findings_total == 0 {
+        lines.push(Line::from(
+            "No findings to report yet — run Agent (2), w web scan, or a local audit first; then press r here.",
+        ));
+    }
     lines.push(Line::from(
         "preview (x export via Phase 8 path: atomic 0600 + audit + redaction gate; CLI: report):",
     ));
@@ -2187,9 +2465,15 @@ fn centered(area: Rect, pct_x: u16, pct_y: u16) -> Rect {
 }
 
 fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
-    let rect = centered(area, 80, 80);
+    let rect = centered(area, 86, 92);
     let q = app.keymap.key_for(crate::keys::Action::Quit).unwrap_or('q');
     let lines = vec![
+        Line::from("START HERE: Dashboard Enter follows 1 Provider → 2 Scope → 3 First target."),
+        Line::from("s always means Scope Setup, except inside the approval modal (s = session)."),
+        Line::from(
+            "Agent input: [TYPING] letters go to the message; [NAVIGATION] letters are shortcuts.",
+        ),
+        Line::from(""),
         Line::from("1-9 / Tab / Shift-Tab   switch screen (incl. Auth, Engage)"),
         Line::from("j/k, arrows             move / scroll"),
         Line::from("d/u, PgUp/PgDn          page down/up"),
@@ -2200,23 +2484,27 @@ fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
         Line::from("r                       refresh (no polling); spinner = task/action running"),
         Line::from("t / f / x               report type / format / export (Report)"),
         Line::from(
-            "Agent: i/Enter focus chat box · Enter send · Esc navigation (1-9 tabs) · s guided scan · a guided audit · Ctrl-O details/stats",
+            "Agent: i/Enter type · Enter send · Esc navigation · w web scan · a local audit · s Scope Setup · Ctrl-O details/stats",
         ),
         Line::from("Sessions: R resume e rename A archive D delete x export"),
-        Line::from("Findings: s status (Tab cycle) v validate (confirm) x export json"),
+        Line::from("Findings: t status (Tab cycle) v validate (confirm) x export json"),
         Line::from("Auth: labels/expiry only; D forget (confirm); add via CLI `auth add`"),
         Line::from("Engage: coverage/budget/intent queue/chains; Enter proof viewer;"),
         Line::from(
             "        A approve intent S skip (confirm; intrusive still approve-each); [ ] switch engagement",
         ),
         Line::from(
-            "        c/s/l interest pause; p pushback plan; D deep-coverage offer/accept; X decline (confirm)",
+            "        c/x/l interest pause continue/skip/later; p pushback; D deep-coverage; X decline (confirm)",
         ),
-        Line::from("Guided scan form: Tab tools -> auth label; dalfox intrusive approve-each"),
         Line::from(
-            "Dashboard: p Provider Setup (endpoint+key masked, fetch/pick model, Enter save)",
+            "Web scan form (w): no tools selected = default pipeline; Tab tools -> auth label",
         ),
-        Line::from("Dashboard/Scope: s Scope Setup (5 steps, preview+diff, Enter save, Esc back)"),
+        Line::from(
+            "Dashboard: Enter next step · p Provider Setup (endpoint+key masked, fetch/pick model)",
+        ),
+        Line::from(
+            "Dashboard/Scope/Agent: s Scope Setup (5 steps, preview+diff, Enter save, Esc back)",
+        ),
         Line::from("Esc/Ctrl-C              cancel running task; again to exit"),
         Line::from(format!("{q}                       quit (idle)")),
         Line::from("Ctrl-C                  quit (idle); cancel task; deny in modal"),
@@ -2231,12 +2519,14 @@ fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
             "CLI parity: usage / chat / session / findings / tools doctor / report / graph chains|prioritize / intent.",
         ),
         Line::from(""),
-        Line::from("Esc or ? closes help."),
+        Line::from("j/k or ↑↓ scroll help · Esc or ? closes help."),
     ];
+    let inner_h = rect.height.saturating_sub(2) as usize;
+    let visible = window(&lines, app.help_scroll, inner_h);
     frame.render_widget(Clear, rect);
     frame.render_widget(
-        Paragraph::new(lines)
-            .block(block(app, "Help"))
+        Paragraph::new(visible)
+            .block(block(app, "Help — j/k scroll"))
             .wrap(Wrap { trim: false }),
         rect,
     );
@@ -2254,6 +2544,28 @@ fn risk_meaning(risk: &str) -> &'static str {
     }
 }
 
+fn risk_impact(risk: &str) -> &'static str {
+    match risk {
+        "read-only" => "no network traffic and no intended change",
+        "network-passive" => "third parties are queried; no direct target traffic",
+        "network-active" => "target gets traffic; may log/rate-limit it",
+        "intrusive" => "may trigger defenses or change test state",
+        "filesystem-write" => "local files may be created or changed",
+        "shell-template" => "allowlisted local command runs",
+        _ => "review the exact arguments before deciding",
+    }
+}
+
+fn scope_meaning(verdict: &str) -> &'static str {
+    match verdict {
+        "in-scope" => "target is inside the declared allowlist",
+        "out-of-scope" => "target is outside the declared allowlist",
+        "excluded" => "target is explicitly excluded; exclusions win",
+        "no-scope-required" => "this local action does not need a network scope",
+        _ => "review scope before deciding",
+    }
+}
+
 fn draw_approval(frame: &mut Frame, app: &App, area: Rect) {
     let Some(prompt) = app.current_approval() else {
         return;
@@ -2264,22 +2576,36 @@ fn draw_approval(frame: &mut Frame, app: &App, area: Rect) {
         .unwrap_or_else(|_| req.args_redacted.to_string());
     let args = sanitize_text(&rustysec_core::redact::redact(&args));
     let arg_lines: Vec<&str> = args.lines().collect();
+    let target = sanitize_line(req.target.as_deref().unwrap_or("(local)"));
+    let summary = format!(
+        "Decision: allow {} ({}) on {}? Impact: {}.",
+        sanitize_line(&req.tool),
+        req.risk_class.as_str(),
+        target,
+        risk_impact(req.risk_class.as_str())
+    );
     let mut lines: Vec<Line> = vec![
         Line::from(Span::styled(
             "Approval required — default is DENY",
             app.theme.warn,
         )),
+        Line::from(Span::styled(
+            fit(&summary, rect.width.saturating_sub(2) as usize),
+            app.theme.title,
+        )),
+        Line::from("If unsure, press n. Approving once does not widen scope."),
         Line::from(format!("tool: {}", sanitize_line(&req.tool))),
         Line::from(format!(
             "risk: {} ({})",
             req.risk_class.as_str(),
             risk_meaning(req.risk_class.as_str())
         )),
+        Line::from(format!("target: {target}")),
         Line::from(format!(
-            "target: {}",
-            sanitize_line(req.target.as_deref().unwrap_or("(local)"))
+            "scope verdict: {} ({})",
+            req.scope_verdict.as_str(),
+            scope_meaning(req.scope_verdict.as_str())
         )),
-        Line::from(format!("scope verdict: {}", req.scope_verdict.as_str())),
         Line::from(format!(
             "cache: {}",
             if req.cached {
@@ -2300,7 +2626,7 @@ fn draw_approval(frame: &mut Frame, app: &App, area: Rect) {
     ];
     // Show as many arg lines as fit; truncation is disclosed, never
     // silent. `v` opens the full scrollable view (§7.2).
-    let budget = (rect.height as usize).saturating_sub(16).max(1);
+    let budget = (rect.height as usize).saturating_sub(18).max(1);
     if prompt.args_full_view {
         let start = prompt.args_scroll.min(arg_lines.len().saturating_sub(1));
         for line in arg_lines.iter().skip(start).take(budget) {

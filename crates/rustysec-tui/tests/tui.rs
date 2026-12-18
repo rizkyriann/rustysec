@@ -380,7 +380,7 @@ fn dashboard_without_database_is_compact() {
     app.dashboard.latest_session_id = None;
     app.dashboard.latest_task_id = None;
     let text = render_to_string(&app, 80, 24);
-    assert!(text.contains("no database yet"), "{text}");
+    assert!(text.contains("no sessions yet"), "{text}");
     assert!(text.contains("spends zero tokens"), "{text}");
     assert!(!text.contains("all-time"), "{text}");
 }
@@ -473,13 +473,10 @@ fn agent_focus_is_explicit_and_draft_survives_tab_switches() {
     assert!(!app.agent_prompt_focused());
     let rendered = render_to_string(&app, 120, 30);
     assert!(
-        rendered.contains("navigation — press i or Enter to type"),
+        rendered.contains("[NAVIGATION] Message — press i or Enter to type"),
         "{rendered}"
     );
-    assert!(
-        rendered.contains("Press i or Enter to type a message"),
-        "{rendered}"
-    );
+    assert!(rendered.contains("Keys are shortcuts now"), "{rendered}");
     // Enter focuses; digits now type instead of switching.
     key(&mut app, KeyCode::Enter);
     assert!(app.agent_prompt_focused());
@@ -489,7 +486,10 @@ fn agent_focus_is_explicit_and_draft_survives_tab_switches() {
     assert_eq!(app.agent_prompt, "halo 123");
     assert_eq!(app.screen, Screen::Agent);
     let rendered = render_to_string(&app, 120, 30);
-    assert!(rendered.contains("typing — Enter send"), "{rendered}");
+    assert!(
+        rendered.contains("[TYPING] Message — Enter send"),
+        "{rendered}"
+    );
     // Tab away and back: draft preserved, still unfocused.
     key(&mut app, KeyCode::Tab);
     assert_ne!(app.screen, Screen::Agent);
@@ -1167,7 +1167,7 @@ fn provider_setup_two_step_fetch_pick_and_save() {
     let text = render_to_string(&app, 160, 40);
     assert!(text.contains("Provider Setup — ACTION NEEDED"), "{text}");
     assert!(text.contains("api key: not set"), "{text}");
-    assert!(text.contains("cheap="), "{text}");
+    assert!(text.contains("Connect the AI model first"), "{text}");
     // Step 1: endpoint + API key only.
     ch(&mut app, 'p');
     let form = app.provider_form.as_ref().unwrap();
@@ -1556,7 +1556,7 @@ fn scope_setup_action_needed_staged_form_preview_and_save() {
     assert_eq!(app.header.scope_label, "example-program");
     assert_eq!(app.scope.as_ref().unwrap().hash, hash);
     let text = render_to_string(&app, 160, 40);
-    assert!(text.contains("Scope Setup (s)"), "{text}");
+    assert!(text.contains("Step 2/3 Scope Setup — ready (s)"), "{text}");
     assert!(text.contains(&hash[..12]), "{text}");
     app.screen = Screen::Scope;
     let text = render_to_string(&app, 160, 40);
@@ -1611,4 +1611,169 @@ fn scope_setup_validation_allow_all_and_empty() {
     assert!(errors.iter().any(|e| e.contains("allow-all")), "{errors:?}");
     app.scope_form.as_mut().unwrap().engagement_type = "lab".to_string();
     assert!(app.scope_form.as_ref().unwrap().step_errors(2).is_empty());
+}
+
+#[test]
+fn first_run_sequence_provider_scope_first_target() {
+    use rustysec_tui::app::OnboardingStep;
+    use rustysec_tui::data::ProviderSetupData;
+    let mut app = App::new(
+        Header {
+            mode: "bug-bounty".to_string(),
+            autonomy: "assisted".to_string(),
+            scope_label: "none".to_string(),
+            session_label: "latest".to_string(),
+            model_label: "standard-model-name (standard)".to_string(),
+            budget_task: 40_000,
+            budget_session: 200_000,
+            budget_phases: vec![],
+        },
+        Theme::new(ThemeKind::Mono),
+        Keymap::default(),
+        false,
+        0,
+        2000,
+        "findings".to_string(),
+        "md".to_string(),
+        Snapshot::default(),
+    );
+    assert_eq!(app.onboarding_step(), OnboardingStep::Provider);
+    let text = render_to_string(&app, 160, 40);
+    for needle in [
+        "Start here:",
+        "Step 1/3 Provider Setup — ACTION NEEDED",
+        "Step 2/3 Scope Setup — ACTION NEEDED",
+        "Step 3/3 First target — locked",
+        "Nothing is sent automatically",
+    ] {
+        assert!(text.contains(needle), "missing {needle}:\n{text}");
+    }
+    // Dashboard Enter opens the current step, not always Provider.
+    key(&mut app, KeyCode::Enter);
+    assert!(app.provider_form.is_some());
+    app.update(UiEvent::ActionDone {
+        notice: "provider saved".to_string(),
+        refresh: None,
+        session_id: None,
+        provider: Some(ProviderSetupData {
+            base_url: "https://provider.example/v1".to_string(),
+            cheap: "model-a".to_string(),
+            standard: "model-a".to_string(),
+            strong: "model-a".to_string(),
+            key_source: "file".to_string(),
+            ..Default::default()
+        }),
+        provider_models: None,
+        scope_preview: None,
+        scope: None,
+        is_error: false,
+    });
+    assert!(app.provider_form.is_none());
+    assert!(app.scope_form.is_some(), "provider save chains to scope");
+    assert_eq!(app.onboarding_step(), OnboardingStep::Scope);
+
+    let saved_scope = NetworkScope::parse(
+        "name = \"example-program\"\nallowlist = [\"*.example.com\"]\n\
+         exclusions = [\"admin.example.com\"]\nengagement_type = \"bug-bounty\"\n\
+         [program]\nplatform = \"hackerone\"\n\
+         [[program.required_headers]]\nname = \"X-HackerOne-Research\"\nvalue = \"researcher-97\"\n",
+    )
+    .unwrap();
+    app.update(UiEvent::ActionDone {
+        notice: "scope saved".to_string(),
+        refresh: None,
+        session_id: None,
+        provider: None,
+        provider_models: None,
+        scope_preview: None,
+        scope: Some(Box::new(ScopeData::from_scope(
+            &saved_scope,
+            Some("./scope.toml".to_string()),
+        ))),
+        is_error: false,
+    });
+    assert_eq!(app.onboarding_step(), OnboardingStep::FirstTarget);
+    assert_eq!(app.screen, Screen::Agent);
+    assert!(app.agent_prompt_focused());
+    assert!(
+        app.agent_prompt.contains("api.example.com"),
+        "{}",
+        app.agent_prompt
+    );
+    assert!(app.agent_prompt.contains("ask before active testing"));
+    let text = render_to_string(&app, 160, 40);
+    for needle in [
+        "SAFETY",
+        "program: example-program",
+        "mode: bug-bounty/assisted",
+        "research headers: ON (X-HackerOne-Research)",
+        "network: in-scope only",
+        "[TYPING] Message",
+    ] {
+        assert!(text.contains(needle), "missing {needle}:\n{text}");
+    }
+    assert!(
+        !text.contains("researcher-97"),
+        "header value hidden:\n{text}"
+    );
+}
+
+#[test]
+fn s_means_scope_setup_outside_approval_modal() {
+    let mut app = fixture_app();
+    ch(&mut app, '2');
+    ch(&mut app, 's');
+    assert!(app.scope_form.is_some(), "Agent s opens Scope Setup");
+    assert!(app.form.is_none(), "Agent s no longer opens scan");
+    key(&mut app, KeyCode::Esc);
+    ch(&mut app, 'w');
+    assert!(app.form.is_some(), "Agent w opens web scan");
+    key(&mut app, KeyCode::Esc);
+    ch(&mut app, '4');
+    ch(&mut app, 't');
+    assert!(app.form.is_some(), "Findings t opens status");
+    key(&mut app, KeyCode::Esc);
+    ch(&mut app, '?');
+    let text = render_to_string(&app, 160, 50);
+    assert!(text.contains("s always means Scope Setup"), "{text}");
+    assert!(text.contains("w web scan"), "{text}");
+    assert!(text.contains("Findings: t status"), "{text}");
+}
+
+#[test]
+fn approval_modal_starts_with_plain_decision_summary() {
+    let app = approval_app(true, RiskClass::NetworkActive);
+    let text = render_to_string(&app, 120, 40);
+    assert!(
+        text.contains("Decision: allow httpx_probe (network-active) on example.com?"),
+        "{text}"
+    );
+    assert!(text.contains("Impact: target gets traffic"), "{text}");
+    assert!(text.contains("If unsure, press n"), "{text}");
+    assert!(
+        text.contains("target is inside the declared allowlist"),
+        "{text}"
+    );
+}
+
+#[test]
+fn empty_states_name_the_next_step() {
+    let mut app = fixture_app();
+    app.sessions.clear();
+    app.findings.clear();
+    app.auth_profiles.clear();
+    app.report.findings_total = 0;
+    for (screen, needle) in [
+        (Screen::Sessions, "finish Steps 1-3"),
+        (Screen::Findings, "records findings only with evidence"),
+        (Screen::Auth, "No auth profiles yet — this is optional"),
+        (Screen::Report, "No findings to report yet"),
+    ] {
+        app.screen = screen;
+        let text = render_to_string(&app, 120, 30);
+        assert!(
+            text.contains(needle),
+            "{screen:?} missing {needle}:\n{text}"
+        );
+    }
 }

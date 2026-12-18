@@ -177,6 +177,17 @@ pub struct Header {
     pub budget_phases: Vec<(String, u64)>,
 }
 
+/// Guided first-run sequence: connect a model, declare the
+/// authorized scope, then start the first task. This is UX state
+/// only; the policy gate remains the enforcement boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnboardingStep {
+    Provider,
+    Scope,
+    FirstTarget,
+    Done,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalChoice {
     Once,
@@ -926,6 +937,7 @@ pub struct App {
     pub size: (u16, u16),
     pub should_quit: bool,
     pub help_open: bool,
+    pub help_scroll: usize,
     pub status_msg: Option<String>,
 
     pub dashboard: DashboardData,
@@ -1031,6 +1043,7 @@ impl App {
             size: (80, 24),
             should_quit: false,
             help_open: false,
+            help_scroll: 0,
             status_msg: None,
             dashboard: snapshot.dashboard,
             sessions: snapshot.sessions,
@@ -1103,6 +1116,95 @@ impl App {
     /// until a scope exists).
     pub fn scope_setup_needed(&self) -> bool {
         self.scope.is_none() && matches!(self.header.mode.as_str(), "bug-bounty" | "lab")
+    }
+
+    pub fn provider_ready(&self) -> bool {
+        !self.dashboard.provider.needs_setup()
+    }
+
+    /// Scope is mandatory before network work in bug-bounty/lab.
+    /// In audit/learn it is optional, so the guided sequence does
+    /// not block a first local task on creating one.
+    pub fn scope_ready(&self) -> bool {
+        !self.scope_setup_needed()
+    }
+
+    pub fn first_target_done(&self) -> bool {
+        !self.sessions.is_empty()
+            || !self.dashboard.recent_sessions.is_empty()
+            || !self.scrollback.is_empty()
+            || self.current_session.is_some()
+    }
+
+    /// The one next step shown to a new user. Existing users with
+    /// sessions are not forced through onboarding again.
+    pub fn onboarding_step(&self) -> OnboardingStep {
+        if !self.provider_ready() {
+            OnboardingStep::Provider
+        } else if !self.scope_ready() {
+            OnboardingStep::Scope
+        } else if !self.first_target_done() {
+            OnboardingStep::FirstTarget
+        } else {
+            OnboardingStep::Done
+        }
+    }
+
+    /// Editable first prompt, derived only from the operator's
+    /// own scope allowlist. It is never sent automatically.
+    pub fn example_target(&self) -> String {
+        self.scope
+            .as_ref()
+            .and_then(|scope| scope.allowlist.first())
+            .map(|entry| {
+                let entry = entry.trim();
+                let entry = entry
+                    .strip_prefix("https://")
+                    .or_else(|| entry.strip_prefix("http://"))
+                    .unwrap_or(entry);
+                let entry = entry.split('/').next().unwrap_or(entry);
+                if let Some(domain) = entry.strip_prefix("*.") {
+                    format!("api.{domain}")
+                } else if entry == "*" {
+                    "127.0.0.1".to_string()
+                } else {
+                    entry.to_string()
+                }
+            })
+            .filter(|target| !target.is_empty())
+            .unwrap_or_else(|| "example.com".to_string())
+    }
+
+    pub fn example_prompt(&self) -> String {
+        let target = self.example_target();
+        if self.scope.is_some() {
+            format!(
+                "Recon {target} within scope. Surface only suspicious endpoints or odd parameters, explain why, and ask before active testing."
+            )
+        } else {
+            "Explain what you can do safely in this mode, then ask me for a local path or target I am authorized to test."
+                .to_string()
+        }
+    }
+
+    fn go_to_first_target(&mut self) {
+        self.screen = Screen::Agent;
+        self.detail_open = false;
+        self.input_mode = InputMode::AgentPrompt;
+        if self.agent_prompt.is_empty() && !self.first_target_done() {
+            self.agent_prompt = self.example_prompt();
+            self.agent_cursor = self.agent_prompt.chars().count();
+        }
+    }
+
+    /// Dashboard Enter follows the visible 1-2-3 sequence instead
+    /// of always opening Provider Setup.
+    fn advance_onboarding(&mut self) {
+        match self.onboarding_step() {
+            OnboardingStep::Provider => self.open_provider_form(),
+            OnboardingStep::Scope => self.open_scope_form(),
+            OnboardingStep::FirstTarget | OnboardingStep::Done => self.go_to_first_target(),
+        }
     }
 
     /// True only while the Agent chat box has keyboard focus
@@ -1368,6 +1470,9 @@ impl App {
                 scope,
                 is_error,
             } => {
+                let provider_saved =
+                    provider.is_some() && self.provider_form.is_some() && !is_error;
+                let scope_saved = scope.is_some() && !is_error;
                 if self.activity.as_ref().is_some_and(|a| a.is_action) {
                     self.stop_activity();
                 }
@@ -1430,6 +1535,17 @@ impl App {
                     self.screen = Screen::Agent;
                     self.input_mode = InputMode::Normal;
                     self.detail_open = false;
+                }
+                // Guided first run: completing one setup step opens
+                // the next. Users with an existing session are not
+                // redirected when they later edit provider/scope.
+                if (provider_saved || scope_saved) && !self.first_target_done() {
+                    match self.onboarding_step() {
+                        OnboardingStep::Provider => self.open_provider_form(),
+                        OnboardingStep::Scope => self.open_scope_form(),
+                        OnboardingStep::FirstTarget => self.go_to_first_target(),
+                        OnboardingStep::Done => {}
+                    }
                 }
                 self.status_msg = Some(if is_error {
                     format!("action failed: {}", sanitize_line(&notice))
@@ -1866,6 +1982,18 @@ impl App {
                 KeyCode::Char(c) if self.keymap.action_for(c) == Some(Action::Help) => {
                     self.help_open = false;
                 }
+                KeyCode::Char('j') | KeyCode::Down => {
+                    self.help_scroll = self.help_scroll.saturating_add(1);
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    self.help_scroll = self.help_scroll.saturating_sub(1);
+                }
+                KeyCode::PageDown => {
+                    self.help_scroll = self.help_scroll.saturating_add(10);
+                }
+                KeyCode::PageUp => {
+                    self.help_scroll = self.help_scroll.saturating_sub(10);
+                }
                 _ => {}
             }
             return Vec::new();
@@ -2221,7 +2349,7 @@ impl App {
                     Vec::new()
                 }
                 Screen::Dashboard => {
-                    self.open_provider_form();
+                    self.advance_onboarding();
                     Vec::new()
                 }
                 _ => Vec::new(),
@@ -2244,7 +2372,7 @@ impl App {
                     (Screen::Dashboard, 'p') => {
                         self.open_provider_form();
                     }
-                    (Screen::Dashboard, 's') | (Screen::Scope, 's') => {
+                    (Screen::Dashboard, 's') | (Screen::Scope, 's') | (Screen::Agent, 's') => {
                         self.open_scope_form();
                     }
                     (Screen::Report, 'f') => {
@@ -2278,12 +2406,16 @@ impl App {
                     (Screen::Agent, 'i') => {
                         self.input_mode = InputMode::AgentPrompt;
                     }
-                    (Screen::Agent, 's') => {
+                    (Screen::Agent, 'w') => {
                         self.open_form(Form {
                             kind: FormKind::GuidedScan,
-                            label: "guided scan target (in-scope; scope is enforcement, not legal permission)".into(),
-                            hint: "Tab: tools (j/k + Space; none = default pipeline) → auth label → target · Enter launch · Esc cancel · dalfox_xss is intrusive approve-each".into(),
-                            input: String::new(),
+                            label: "Web scan — enter one authorized in-scope target. Scope is enforcement, not legal permission.".into(),
+                            hint: "Start with no tools selected for the default pipeline. Tab: tools (j/k + Space) → optional auth label → target · Enter launch · Esc cancel · intrusive tools ask approval each run".into(),
+                            input: if self.scope.is_some() {
+                                self.example_target()
+                            } else {
+                                String::new()
+                            },
                             tools: vec![
                                 ("subfinder_enum".into(), false),
                                 ("httpx_probe".into(), false),
@@ -2316,8 +2448,8 @@ impl App {
                     (Screen::Agent, 'a') => {
                         self.open_form(Form {
                             kind: FormKind::GuidedAudit,
-                            label: "guided audit path (local, read-only)".into(),
-                            hint: "Tab tool toggles (j/k + Space) · Enter launch · Esc cancel"
+                            label: "Local audit — enter a folder/file path on this machine (read-only; no target traffic).".into(),
+                            hint: "Example: . or ./repo · Tab tool toggles (j/k + Space) · Enter launch · Esc cancel"
                                 .into(),
                             input: String::new(),
                             tools: vec![
@@ -2433,7 +2565,7 @@ impl App {
                             });
                         }
                     }
-                    (Screen::Findings, 's') => {
+                    (Screen::Findings, 't') => {
                         if let Some(finding) = self.selected_finding() {
                             let (id, status) = (finding.id.clone(), finding.status.clone());
                             let status_idx = FINDING_STATUSES
@@ -2527,7 +2659,7 @@ impl App {
                         }
                     }
                     (Screen::Engagement, 'c')
-                    | (Screen::Engagement, 's')
+                    | (Screen::Engagement, 'x')
                     | (Screen::Engagement, 'l') => {
                         // Interest-pause decision keys (BM-8): only
                         // live while a pause is pending.
@@ -2537,7 +2669,7 @@ impl App {
                         ) {
                             let decision = match c {
                                 'c' => "continue",
-                                's' => "skip",
+                                'x' => "skip",
                                 _ => "later",
                             };
                             return self.open_confirm(
@@ -3548,6 +3680,7 @@ impl App {
             }
             Action::Help => {
                 self.help_open = true;
+                self.help_scroll = 0;
                 Vec::new()
             }
             Action::Refresh => vec![Effect::Refresh(self.screen)],

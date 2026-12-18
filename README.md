@@ -110,7 +110,9 @@ rustysec tools doctor                  # verify adapters
 rustysec tui
 ```
 
-Press **p** on the Dashboard (Provider Setup). Step 1 asks only for your
+The Dashboard guides first run in order: **1 Provider → 2 Scope → 3 First
+target**. Press **Enter** to open the next step (or **p** for Provider
+Setup, **s** for Scope Setup). Provider Setup asks only for your
 provider **endpoint** and **API key** (masked; paste supported). Enter
 fetches the provider's model list; step 2 lets you filter and pick **one
 model**, saved for all tiers (cheap = standard = strong). If the provider
@@ -128,8 +130,16 @@ rustysec tools doctor             # external adapters (offline)
 rustysec chat "explain SSRF briefly"
 ```
 
-To change model or provider later, press **p** again — endpoint is
-prefilled and an empty key field keeps the saved key.
+After provider and scope are ready, RustySec opens Agent with an editable
+example prompt derived from your scope; nothing is sent until you press
+Enter. The Agent safety banner always shows program, mode, scope counts,
+research-header state, and whether network work is blocked. Input is
+labeled **[TYPING]** or **[NAVIGATION]** so shortcuts never swallow text.
+In navigation, **w** opens the web scan form, **a** the local audit form,
+and **s** always means Scope Setup (except inside the approval modal,
+where fixed **s** means session approval). To change model or provider
+later, press **p** again — endpoint is prefilled and an empty key field
+keeps the saved key.
 
 ## Usage
 
