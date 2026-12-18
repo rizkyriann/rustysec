@@ -477,7 +477,10 @@ fn refresh_patch(loader: &Loader, app: &App, screen: Screen) -> DataPatch {
             Ok(f) => DataPatch::Findings(f),
             Err(e) => DataPatch::Error(e),
         },
-        Screen::Tools => DataPatch::Tools(loader.load_tools()),
+        Screen::Tools => {
+            let (rows, wordlist) = loader.load_tools();
+            DataPatch::Tools(rows, wordlist)
+        }
         Screen::Engagement => match loader.load_engagement(app.engagement.selected.as_deref()) {
             Ok(data) => DataPatch::Engagement(Box::new(data)),
             Err(e) => DataPatch::Error(e),

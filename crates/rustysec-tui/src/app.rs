@@ -1039,6 +1039,7 @@ pub struct App {
     pub findings: Vec<FindingRow>,
     pub candidates: Vec<CandidateView>,
     pub tools: Option<Vec<ToolRow>>,
+    pub tools_wordlist: Option<String>,
     pub prioritized: Vec<PrioritizedFinding>,
     pub coverage: CoverageReport,
     pub proof: BTreeMap<String, Vec<ProofView>>,
@@ -1157,6 +1158,7 @@ impl App {
             engagement: snapshot.engagement,
             auth_profiles: snapshot.auth_profiles,
             tools: snapshot.tools,
+            tools_wordlist: snapshot.tools_wordlist,
             scope: snapshot.scope,
             inactive_scope_path: snapshot.inactive_scope_path,
             report: snapshot.report,
@@ -1970,7 +1972,10 @@ impl App {
                 self.scroll[Screen::Engagement.index()] = 0;
             }
             DataPatch::Auth(rows) => self.auth_profiles = rows,
-            DataPatch::Tools(t) => self.tools = Some(t),
+            DataPatch::Tools(t, wordlist) => {
+                self.tools = Some(t);
+                self.tools_wordlist = wordlist;
+            }
             DataPatch::Report(r) => {
                 self.report = r;
                 self.scroll[Screen::Report.index()] = 0;

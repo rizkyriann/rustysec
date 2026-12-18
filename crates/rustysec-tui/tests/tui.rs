@@ -961,7 +961,15 @@ fn loader_reads_usage_sessions_findings_report_tools() {
         snapshot.report.text
     );
     assert!(snapshot.report.redaction_gate.is_none());
-    let tools = loader.load_tools();
+    let (tools, wordlist) = loader.load_tools();
+    assert!(
+        wordlist.as_deref().is_some_and(|line| {
+            line.contains("Fuzzing wordlist:")
+                && line.contains("SecLists")
+                && (line.contains("READY") || line.contains("sudo apt install seclists ffuf"))
+        }),
+        "{wordlist:?}"
+    );
     assert_eq!(tools.len(), 37 + 7, "37 adapters + built-ins: {tools:?}");
     assert!(tools.iter().any(|t| t.tool == "fs_read" && t.available));
     assert!(

@@ -322,6 +322,8 @@ pub struct Snapshot {
     pub sessions: Vec<SessionRow>,
     pub findings: Vec<FindingRow>,
     pub tools: Option<Vec<ToolRow>>,
+    /// Fuzzing wordlist readiness line (source + SecLists guidance).
+    pub tools_wordlist: Option<String>,
     pub prioritized: Vec<PrioritizedFinding>,
     pub coverage: CoverageReport,
     pub proof: BTreeMap<String, Vec<ProofView>>,
@@ -344,7 +346,7 @@ pub enum DataPatch {
     Findings(FindingsBundle),
     Engagement(Box<EngagementData>),
     Auth(Vec<AuthRow>),
-    Tools(Vec<ToolRow>),
+    Tools(Vec<ToolRow>, Option<String>),
     Report(ReportPreview),
     SessionDetail(SessionDetail),
     /// Reload failed; message shown in the footer, old data kept.
@@ -661,7 +663,7 @@ impl Loader {
 
     /// Tools doctor: five external adapters (detection + version
     /// probes, same as `tools doctor`) plus built-in fs/git tools.
-    pub fn load_tools(&self) -> Vec<ToolRow> {
+    pub fn load_tools(&self) -> (Vec<ToolRow>, Option<String>) {
         let mut rows: Vec<ToolRow> = descriptors(&self.external)
             .into_iter()
             .map(|d| ToolRow {
@@ -688,7 +690,23 @@ impl Loader {
                 });
             }
         }
-        rows
+        let status = rustysec_tools::wave_b::ffuf_wordlist_status(&self.external);
+        let wordlist_line = if status["ok"].as_bool() == Some(true) {
+            format!(
+                "Fuzzing wordlist: READY — {} ({} entries, source: {}). ffuf + SecLists/custom wordlist are required for fuzzing.",
+                status["wordlist"]["name"].as_str().unwrap_or("?"),
+                status["wordlist"]["entries"].as_u64().unwrap_or(0),
+                status["source_label"].as_str().unwrap_or("unknown")
+            )
+        } else if status["configured"].as_bool() == Some(true) {
+            format!(
+                "Fuzzing wordlist: NOT READY — {} invalid. Install SecLists + ffuf: sudo apt install seclists ffuf, or fix tools.ffuf_wordlist to a custom local wordlist.",
+                status["source_label"].as_str().unwrap_or("configured")
+            )
+        } else {
+            "Fuzzing wordlist: NOT READY — SecLists is required for fuzzing (no bundled fallback). Install now: sudo apt install seclists ffuf, or set tools.ffuf_wordlist to a custom local wordlist.".to_string()
+        };
+        (rows, Some(wordlist_line))
     }
 
     /// Report preview via rustysec-report assembly + renderer
@@ -985,6 +1003,7 @@ impl Loader {
             engagement: self.load_engagement(None).unwrap_or_default(),
             auth_profiles: self.load_auth_profiles(),
             tools: None,
+            tools_wordlist: None,
             scope: self.scope_data(),
             inactive_scope_path: self.inactive_scope_path.clone(),
             candidates: bundle.candidates,

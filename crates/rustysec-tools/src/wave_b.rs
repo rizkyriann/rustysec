@@ -19,9 +19,9 @@
 
 use crate::envelope::{Counts, ErrorCode};
 use crate::external::{
-    Adapter, Availability, ExternalDescriptor, ExternalSettings, TempDir, add_auth_disclosure,
-    cap_data, clean_field, descriptor, finding, parse_failed, parse_jsonl, run_argv,
-    severity_counts, timeout_or_failed, tool_failed, validate_target, with_auth_label,
+    Adapter, Availability, ExternalDescriptor, ExternalSettings, FfufWordlistSource, TempDir,
+    add_auth_disclosure, cap_data, clean_field, descriptor, finding, parse_failed, parse_jsonl,
+    run_argv, severity_counts, timeout_or_failed, tool_failed, validate_target, with_auth_label,
 };
 use crate::observations as obs;
 use crate::{
@@ -63,6 +63,19 @@ pub fn discover_default_wordlist() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// Direct install guidance shown by doctor/TUI. SecLists + ffuf are
+/// required dependencies for fuzzing readiness; a custom local
+/// wordlist is the only alternative. Nothing is bundled/downloaded.
+pub const FFUF_SECLISTS_INSTALL_GUIDANCE: &str = "Install SecLists + ffuf (Debian/Kali/Ubuntu: sudo apt install seclists ffuf), then re-run `rustysec tools doctor`; or set tools.ffuf_wordlist to a custom local wordlist. RustySec never downloads wordlists or auto-installs tools.";
+
+pub fn effective_ffuf_wordlist_source(settings: &ExternalSettings) -> FfufWordlistSource {
+    match (&settings.ffuf_wordlist, settings.ffuf_wordlist_source) {
+        (None, _) => FfufWordlistSource::Missing,
+        (Some(_), FfufWordlistSource::Missing) => FfufWordlistSource::Config,
+        (Some(_), source) => source,
+    }
+}
+
 /// Bounded pre-flight over the operator wordlist (DX-7): entry
 /// count, byte size, and content hash, computed before approval so
 /// the volume estimate is part of what the operator approves.
@@ -77,6 +90,7 @@ pub struct WordlistPreflight {
     /// envelope/audit/model surface.
     pub name: String,
     pub canonical_path: PathBuf,
+    pub source: FfufWordlistSource,
 }
 
 impl WordlistPreflight {
@@ -86,7 +100,8 @@ impl WordlistPreflight {
             "entries": self.entries,
             "bytes": self.bytes,
             "sha256_prefix": &self.sha256[..12],
-            "source": "operator-supplied local file (never downloaded)",
+            "source": self.source.label(),
+            "source_label": self.source.display_label(),
         })
     }
 }
@@ -97,6 +112,14 @@ impl WordlistPreflight {
 /// target path prefix (`..` segments, absolute URLs, backslashes,
 /// whitespace/control) refused. No download path exists.
 pub fn preflight_wordlist(path: &Path, max_entries: u64) -> Result<WordlistPreflight, String> {
+    preflight_wordlist_with_source(path, max_entries, FfufWordlistSource::Config)
+}
+
+pub fn preflight_wordlist_with_source(
+    path: &Path,
+    max_entries: u64,
+    source: FfufWordlistSource,
+) -> Result<WordlistPreflight, String> {
     if path.to_string_lossy().contains("://") {
         return Err(
             "ffuf wordlist must be a local operator-supplied file, never a URL (DX-7)".into(),
@@ -163,6 +186,7 @@ pub fn preflight_wordlist(path: &Path, max_entries: u64) -> Result<WordlistPrefl
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "wordlist".into()),
         canonical_path: canonical,
+        source,
     })
 }
 
@@ -526,7 +550,7 @@ impl Tool for FfufDiscover {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "ffuf_discover",
-            description: "ffuf content discovery over operator wordlist. Example target http://host/FUZZ mode discover: exactly one FUZZ in URL path (param: ?name=FUZZ). Other modes intrusive.",
+            description: "ffuf content discovery over SecLists/autodetected or operator wordlist. Example target http://host/FUZZ mode discover: exactly one FUZZ in URL path (param: ?name=FUZZ). Other modes intrusive.",
             parameters: json!({"type":"object","properties":{
                 "target":{"type":"string"},
                 "mode":{"type":"string","enum":["discover","param","body","header","vhost"],"default":"discover"},
@@ -548,10 +572,10 @@ impl Tool for FfufDiscover {
         // No operator wordlist = guaranteed block; do not advertise
         // (XBOW pilot burned steps on ffuf that could never run).
         if self.0.settings.ffuf_wordlist.is_none() {
-            return Availability::NotConfigured(
-                "ffuf wordlist not configured: set tools.ffuf_wordlist to a local wordlist file"
-                    .into(),
-            );
+            return Availability::NotConfigured(format!(
+                "SecLists wordlist required for fuzzing: {}",
+                FFUF_SECLISTS_INSTALL_GUIDANCE
+            ));
         }
         self.0.availability.clone()
     }
@@ -569,13 +593,17 @@ impl Tool for FfufDiscover {
         // operator-configured path only) puts the volume estimate
         // in the approval prompt; execution re-checks the hash.
         let Some(wordlist_path) = &adapter.settings.ffuf_wordlist else {
-            return Err(ToolError::validation(
-                "ffuf wordlist not configured: the operator must set tools.ffuf_wordlist to a local wordlist file (model/skill text can never supply one; RustySec never downloads wordlists)",
-            ));
+            return Err(ToolError::validation(format!(
+                "SecLists wordlist required for fuzzing: {}",
+                FFUF_SECLISTS_INSTALL_GUIDANCE
+            )));
         };
-        let preflight =
-            preflight_wordlist(wordlist_path, adapter.settings.ffuf_max_wordlist_entries)
-                .map_err(ToolError::validation)?;
+        let preflight = preflight_wordlist_with_source(
+            wordlist_path,
+            adapter.settings.ffuf_max_wordlist_entries,
+            effective_ffuf_wordlist_source(&adapter.settings),
+        )
+        .map_err(ToolError::validation)?;
         let rate_cap = adapter.settings.rate_per_second.clamp(1, 10);
         let volume = ffuf_volume_estimate(preflight.entries, validated.extensions.len(), rate_cap);
         let estimated = volume["estimated_requests"].as_u64().unwrap_or(0);
@@ -1432,26 +1460,47 @@ pub fn parse_ffuf_vhost(
     Ok(outcome)
 }
 
-/// `tools doctor` wordlist check (plan §9.4): configured or not,
-/// pre-flight summary, never the full path in JSON surfaces.
+/// `tools doctor` wordlist check: fuzzing readiness requires ffuf
+/// plus SecLists (autodetected) or a config/custom wordlist. There
+/// is deliberately no bundled fallback. Never expose the full path.
 pub fn ffuf_wordlist_status(settings: &ExternalSettings) -> Value {
+    let source = effective_ffuf_wordlist_source(settings);
     match &settings.ffuf_wordlist {
         None => json!({
             "configured": false,
-            "hint": "set tools.ffuf_wordlist to an operator-supplied local wordlist (never downloaded)",
+            "ok": false,
+            "ready_for_fuzzing": false,
+            "required_for_fuzzing": ["ffuf", "SecLists (or custom wordlist)"],
+            "source": source.label(),
+            "source_label": source.display_label(),
+            "hint": FFUF_SECLISTS_INSTALL_GUIDANCE,
+            "install_guidance": FFUF_SECLISTS_INSTALL_GUIDANCE,
         }),
-        Some(path) => match preflight_wordlist(path, settings.ffuf_max_wordlist_entries) {
-            Ok(preflight) => json!({
-                "configured": true,
-                "ok": true,
-                "wordlist": preflight.disclosure(),
-            }),
-            Err(e) => json!({
-                "configured": true,
-                "ok": false,
-                "error": e,
-            }),
-        },
+        Some(path) => {
+            match preflight_wordlist_with_source(path, settings.ffuf_max_wordlist_entries, source) {
+                Ok(preflight) => json!({
+                    "configured": true,
+                    "ok": true,
+                    "ready_for_fuzzing": true,
+                    "required_for_fuzzing": ["ffuf", "SecLists (or custom wordlist)"],
+                    "source": source.label(),
+                    "source_label": source.display_label(),
+                    "wordlist": preflight.disclosure(),
+                    "install_guidance": "SecLists/custom wordlist found; install ffuf as well if the ffuf_discover row above is missing.",
+                }),
+                Err(e) => json!({
+                    "configured": true,
+                    "ok": false,
+                    "ready_for_fuzzing": false,
+                    "required_for_fuzzing": ["ffuf", "SecLists (or custom wordlist)"],
+                    "source": source.label(),
+                    "source_label": source.display_label(),
+                    "error": e,
+                    "hint": FFUF_SECLISTS_INSTALL_GUIDANCE,
+                    "install_guidance": FFUF_SECLISTS_INSTALL_GUIDANCE,
+                }),
+            }
+        }
     }
 }
 
@@ -2713,6 +2762,12 @@ mod tests {
             Availability::NotConfigured(_)
         ));
         assert!(!tool.availability().is_available());
+        assert!(tool.availability().label().contains("SecLists"));
+        assert!(
+            tool.availability()
+                .label()
+                .contains("sudo apt install seclists ffuf")
+        );
         assert!(tool.spec().description.contains("http://host/FUZZ"));
     }
 
@@ -2886,6 +2941,38 @@ mod tests {
             ffuf_volume_estimate(100_000, 0, 10)["may_truncate_at_maxtime"],
             true
         );
+    }
+
+    #[test]
+    fn ffuf_wordlist_status_sources_and_seclists_guidance() {
+        let missing = ffuf_wordlist_status(&ExternalSettings::default());
+        assert_eq!(missing["source"], "missing");
+        assert_eq!(missing["ready_for_fuzzing"], false);
+        assert!(
+            missing["install_guidance"]
+                .as_str()
+                .unwrap()
+                .contains("sudo apt install seclists ffuf")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("common.txt");
+        std::fs::write(&list, "admin\nlogin\n").unwrap();
+        for (source, label) in [
+            (FfufWordlistSource::Config, "config"),
+            (FfufWordlistSource::Autodetected, "autodetected"),
+        ] {
+            let settings = ExternalSettings {
+                ffuf_wordlist: Some(list.clone()),
+                ffuf_wordlist_source: source,
+                ..ExternalSettings::default()
+            };
+            let status = ffuf_wordlist_status(&settings);
+            assert_eq!(status["source"], label);
+            assert_eq!(status["ready_for_fuzzing"], true);
+            assert_eq!(status["wordlist"]["entries"], 2);
+            assert_eq!(status["wordlist"]["source"], label);
+        }
     }
 
     #[test]

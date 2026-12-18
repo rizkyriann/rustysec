@@ -2419,7 +2419,7 @@ fn draw_tools(frame: &mut Frame, app: &App, area: Rect) {
                 let (summary_area, tools_area) = if list_area.height >= 12 {
                     let chunks = Layout::default()
                         .direction(Direction::Vertical)
-                        .constraints([Constraint::Length(5), Constraint::Min(3)])
+                        .constraints([Constraint::Length(7), Constraint::Min(3)])
                         .split(list_area);
                     (Some(chunks[0]), chunks[1])
                 } else {
@@ -2441,6 +2441,14 @@ fn draw_tools(frame: &mut Frame, app: &App, area: Rect) {
                             ),
                             Line::from(
                                 "Missing optional tools are okay and never auto-installed; built-ins keep working.",
+                            ),
+                            Line::from(sanitize_line(
+                                app.tools_wordlist.as_deref().unwrap_or(
+                                    "Fuzzing requires ffuf + SecLists (sudo apt install seclists ffuf) or a custom wordlist.",
+                                ),
+                            )),
+                            Line::from(
+                                "New users: install SecLists before fuzzing; RustySec has no bundled wordlist and never downloads one.",
                             ),
                         ],
                         0,

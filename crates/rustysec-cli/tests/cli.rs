@@ -177,12 +177,20 @@ fn phase10_wave_b_doctor_and_guided_pins() {
     let out = run(dir.path(), &["tools", "doctor"], &[]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let text = stdout(&out);
-    assert!(text.contains("ffuf wordlist: not configured"), "{text}");
+    assert!(text.contains("ffuf fuzzing wordlist:"), "{text}");
+    assert!(text.contains("SecLists"), "{text}");
+    assert!(
+        text.contains("sudo apt install seclists ffuf")
+            || text.contains("source: autodetected SecLists/dirb"),
+        "{text}"
+    );
     assert!(text.contains("trivy DB: not provisioned"), "{text}");
     let out = run(dir.path(), &["--json", "tools", "list"], &[]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let text = stdout(&out);
     assert!(text.contains("\"ffuf_wordlist\""), "{text}");
+    assert!(text.contains("\"ready_for_fuzzing\""), "{text}");
+    assert!(text.contains("SecLists"), "{text}");
     assert!(text.contains("\"trivy_db\""), "{text}");
     // Pinned missing Wave B scanners: exit 6 with hint. Point the
     // tool paths at nonexistent files explicitly: hermetic PATH

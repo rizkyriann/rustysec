@@ -259,3 +259,6 @@ ops (wipe/prune-apply/restore), report narrative generation
 merge/delete/cvss/cite, session import, and any shell. If a
 feature cannot be expressed as a CLI/core call, it does not ship
 in the TUI either.
+
+
+Tools screen fuzzing readiness: ffuf + SecLists are required for fuzzing. If no autodetected SecLists/dirb or config/custom wordlist is found, the Tools summary says NOT READY and instructs `sudo apt install seclists ffuf` (Debian/Kali/Ubuntu) or setting `tools.ffuf_wordlist`. RustySec bundles no fallback wordlist and never downloads one.

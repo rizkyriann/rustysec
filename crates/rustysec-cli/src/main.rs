@@ -42,7 +42,7 @@ use rustysec_token::{
 };
 use rustysec_tools::cache::{CacheSettings, CacheStoreEntry, CachedEnvelope, ToolCache};
 use rustysec_tools::evidence::{EvidenceBlob, EvidenceProvider};
-use rustysec_tools::external::ExternalSettings;
+use rustysec_tools::external::{ExternalSettings, FfufWordlistSource};
 use rustysec_tools::output_export::{OutputExportConfig, OutputExporter};
 use rustysec_tools::policy::{
     ApprovalDecision, ApprovalHandler, ApprovalRecord, ApprovalRequest, AuditRecord, AuditSink,
@@ -1576,14 +1576,20 @@ pub(crate) fn external_settings_from_config(cfg: &rustysec_core::Config) -> Exte
         .chrome_path
         .as_ref()
         .map(|p| config_load::expand_home(p));
-    settings.ffuf_wordlist = cfg
-        .tools
-        .ffuf_wordlist
-        .as_ref()
-        .map(|p| config_load::expand_home(p))
-        // Operator-installed default locations (dirb/SecLists);
-        // explicit config wins, nothing is ever downloaded.
-        .or_else(rustysec_tools::wave_b::discover_default_wordlist);
+    // Fuzzing readiness: explicit config/custom wordlist wins,
+    // then autodetected SecLists/dirb. No bundled fallback and
+    // nothing is ever downloaded; doctor/TUI instruct the user to
+    // install SecLists when neither exists.
+    if let Some(path) = cfg.tools.ffuf_wordlist.as_ref() {
+        settings.ffuf_wordlist = Some(config_load::expand_home(path));
+        settings.ffuf_wordlist_source = FfufWordlistSource::Config;
+    } else if let Some(path) = rustysec_tools::wave_b::discover_default_wordlist() {
+        settings.ffuf_wordlist = Some(path);
+        settings.ffuf_wordlist_source = FfufWordlistSource::Autodetected;
+    } else {
+        settings.ffuf_wordlist = None;
+        settings.ffuf_wordlist_source = FfufWordlistSource::Missing;
+    }
     settings.ffuf_max_wordlist_entries = cfg.tools.ffuf_max_wordlist_entries;
     settings.trivy_cache_dir = cfg
         .tools
@@ -1668,10 +1674,10 @@ fn beginner_recommendation(available: &std::collections::HashSet<&str>) -> Strin
         .filter(|t| !available.contains(t))
         .collect();
     if missing.is_empty() {
-        "Beginner recommendation: core recon/scan tools are ready (subfinder_enum + httpx_probe + nuclei_scan). Start with a scope file, then a guided scan; built-in http_request/param_discover need no install. Other adapters are optional depth.".to_string()
+        "Beginner recommendation: core recon/scan tools are ready (subfinder_enum + httpx_probe + nuclei_scan). Start with a scope file, then a guided scan; built-in http_request/param_discover need no install. Other adapters are optional depth. For fuzzing, ffuf + SecLists are required (sudo apt install seclists ffuf), or configure a custom wordlist.".to_string()
     } else {
         format!(
-            "Beginner recommendation: you can start now with built-in tools (http_request, http_probe_set, param_discover — no install). For the guided recon/scan pipeline, install next: {} (see hints below / scripts/install-tools.sh --core). Everything else is optional; RustySec never auto-installs.",
+            "Beginner recommendation: you can start now with built-in tools (http_request, http_probe_set, param_discover — no install). For the guided recon/scan pipeline, install next: {} (see hints below / scripts/install-tools.sh --core). Everything else is optional except fuzzing, which requires ffuf + SecLists (sudo apt install seclists ffuf) or a custom wordlist; RustySec never auto-installs.",
             missing.join(", ")
         )
     }
@@ -1808,22 +1814,33 @@ fn tools_command(cli: &Cli, action: &ToolsAction) -> CliResult<u8> {
             }
         }
         let wordlist = rustysec_tools::wave_b::ffuf_wordlist_status(&settings);
-        if wordlist["configured"].as_bool() == Some(true) {
-            if wordlist["ok"].as_bool() == Some(true) {
-                println!(
-                    "ffuf wordlist: {} ({} entries, operator-supplied)",
-                    wordlist["wordlist"]["name"].as_str().unwrap_or("?"),
-                    wordlist["wordlist"]["entries"].as_u64().unwrap_or(0)
-                );
-            } else {
-                println!(
-                    "ffuf wordlist: configured but invalid: {}",
-                    wordlist["error"].as_str().unwrap_or("unknown error")
-                );
-            }
+        if wordlist["ok"].as_bool() == Some(true) {
+            println!(
+                "ffuf fuzzing wordlist: READY — {} ({} entries, source: {})",
+                wordlist["wordlist"]["name"].as_str().unwrap_or("?"),
+                wordlist["wordlist"]["entries"].as_u64().unwrap_or(0),
+                wordlist["source_label"].as_str().unwrap_or("unknown")
+            );
+            println!(
+                "  ffuf + SecLists/custom wordlist are required for fuzzing; check the ffuf_discover row above for the ffuf binary."
+            );
+        } else if wordlist["configured"].as_bool() == Some(true) {
+            println!(
+                "ffuf fuzzing wordlist: NOT READY — {} wordlist invalid: {}",
+                wordlist["source_label"].as_str().unwrap_or("configured"),
+                wordlist["error"].as_str().unwrap_or("unknown error")
+            );
+            println!(
+                "  Required for fuzzing: {}",
+                wordlist["install_guidance"].as_str().unwrap_or("")
+            );
         } else {
             println!(
-                "ffuf wordlist: not configured (set tools.ffuf_wordlist to an operator-supplied local wordlist; never downloaded)"
+                "ffuf fuzzing wordlist: NOT READY — SecLists is required for fuzzing (no bundled fallback)"
+            );
+            println!(
+                "  Install it now: {}",
+                wordlist["install_guidance"].as_str().unwrap_or("")
             );
         }
         let trivy_db = rustysec_tools::wave_b::trivy_db_status(&settings);
@@ -2043,7 +2060,7 @@ pub(crate) fn guided_scan_plan_auth(
         if status["configured"].as_bool() != Some(true) {
             return Err(CliError::new(
                 2,
-                "ffuf_discover requires tools.ffuf_wordlist set to an operator-supplied local wordlist (never downloaded); run `rustysec tools doctor`",
+                "ffuf_discover is not ready: ffuf + SecLists are required for fuzzing. Install SecLists + ffuf (Debian/Kali/Ubuntu: sudo apt install seclists ffuf), or set tools.ffuf_wordlist to a custom local wordlist; then run `rustysec tools doctor`",
             ));
         }
         if status["ok"].as_bool() != Some(true) {

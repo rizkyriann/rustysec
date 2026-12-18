@@ -37,6 +37,33 @@ pub const NUCLEI_HUNT_TAGS: &str = "exposure,misconfig";
 
 // ------------------------------------------------------------- settings
 
+/// Where the effective ffuf wordlist came from. Fuzzing readiness
+/// requires ffuf plus SecLists (autodetected) or an explicit
+/// operator/custom wordlist; there is no bundled fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FfufWordlistSource {
+    Config,
+    Autodetected,
+    #[default]
+    Missing,
+}
+impl FfufWordlistSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Config => "config",
+            Self::Autodetected => "autodetected",
+            Self::Missing => "missing",
+        }
+    }
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Config => "config/custom wordlist",
+            Self::Autodetected => "autodetected SecLists/dirb",
+            Self::Missing => "missing (SecLists required)",
+        }
+    }
+}
+
 /// Operator configuration for adapters (from `[tools]` config).
 /// Paths here are operator-supplied; the model can never set them.
 #[derive(Debug, Clone)]
@@ -59,6 +86,8 @@ pub struct ExternalSettings {
     /// Operator-supplied local ffuf wordlist (DX-7); never
     /// model-settable, never downloaded.
     pub ffuf_wordlist: Option<PathBuf>,
+    /// Provenance of `ffuf_wordlist` for doctor/TUI readiness.
+    pub ffuf_wordlist_source: FfufWordlistSource,
     /// ffuf wordlist entry cap (<= 100_000, DX-7).
     pub ffuf_max_wordlist_entries: u64,
     /// Operator-provisioned trivy cache dir (offline DB, DX-10);
@@ -119,6 +148,7 @@ impl Default for ExternalSettings {
             auth: None,
             chrome_path: None,
             ffuf_wordlist: None,
+            ffuf_wordlist_source: FfufWordlistSource::Missing,
             ffuf_max_wordlist_entries: 100_000,
             trivy_cache_dir: None,
             assume_privileged: false,
@@ -263,7 +293,7 @@ const DEFS: &[AdapterDef] = &[
         min_version: (2, 0, 0),
         risk_class: RiskClass::NetworkActive,
         cache_class: "active-network",
-        install_hint: "install ffuf yourself and ensure it is on PATH or set tools.ffuf_path; set tools.ffuf_wordlist to an operator-supplied local wordlist (never downloaded)",
+        install_hint: "required for fuzzing: install ffuf + SecLists yourself (Debian/Kali/Ubuntu: sudo apt install ffuf seclists), or set tools.ffuf_path and tools.ffuf_wordlist to a custom local wordlist; RustySec never downloads or auto-installs either",
     },
     AdapterDef {
         tool: "whatweb_fingerprint",
