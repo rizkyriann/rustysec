@@ -29,12 +29,14 @@ pub mod discipline;
 pub mod engage_ledger;
 pub mod graph;
 pub mod phase6;
+pub mod recon_candidates;
 pub mod triage;
 pub mod wave_f;
 pub use capture::*;
 pub use discipline::*;
 pub use graph::*;
 pub use phase6::*;
+pub use recon_candidates::{ReconCandidate, extract_recon_candidates};
 pub use triage::*;
 pub use wave_f::*;
 

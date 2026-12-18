@@ -696,6 +696,28 @@ pub(crate) fn tui_scope_path(cli: &Cli) -> Result<PathBuf, String> {
         .unwrap_or_else(|| PathBuf::from("./scope.toml")))
 }
 
+/// Read + parse a scope file (the same validation the gate uses).
+/// Error text never includes file contents (required-header values
+/// stay out of messages).
+pub(crate) fn load_scope_file(path: &Path) -> Result<NetworkScope, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read scope file {}: {e}", path.display()))?;
+    NetworkScope::parse(&text).map_err(|e| format!("invalid scope file {}: {e}", path.display()))
+}
+
+/// Junior first-run: when no scope is active, detect a valid
+/// `./scope.toml` in the working directory and offer it as
+/// *inactive* (detected, not yet registered — activation is the
+/// operator's explicit TUI action, never silent). An invalid file
+/// is not offered; Scope Setup remains the fix path.
+pub(crate) fn detect_inactive_scope(has_active_scope: bool, cwd: &Path) -> Option<PathBuf> {
+    if has_active_scope {
+        return None;
+    }
+    let path = cwd.join("scope.toml");
+    load_scope_file(&path).ok().map(|_| path)
+}
+
 /// Merge a TUI form draft onto the existing file's draft:
 /// program fields the form does not expose (ineligible classes,
 /// prohibited techniques, RoE/window notes) are preserved, never
@@ -1216,6 +1238,24 @@ mod tests {
         assert!(out2.contains("scope_file = \"./other.toml\""));
         assert!(!out2.contains("./scope.toml\""));
         assert!(splice_scope_file("not [valid", "./scope.toml").is_err());
+    }
+
+    #[test]
+    fn detect_inactive_scope_only_valid_and_only_without_active() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(detect_inactive_scope(false, dir.path()).is_none());
+        std::fs::write(
+            dir.path().join("scope.toml"),
+            "name=\"lab\"\nallowlist=[\"example.com\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_inactive_scope(false, dir.path()),
+            Some(dir.path().join("scope.toml"))
+        );
+        assert!(detect_inactive_scope(true, dir.path()).is_none());
+        std::fs::write(dir.path().join("scope.toml"), "bogus_key = 1\n").unwrap();
+        assert!(detect_inactive_scope(false, dir.path()).is_none());
     }
 
     #[test]

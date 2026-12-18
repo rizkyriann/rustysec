@@ -21,15 +21,16 @@ pub mod theme;
 
 pub use app::{
     ActionRequest, Activity, ActivityPhase, App, ApprovalPrompt, ConfirmPrompt, Effect, Form,
-    FormKind, Header, OnboardingStep, ProviderForm, ScopeForm, ScopeSetupDraft, Screen, UiEvent,
-    update,
+    FormKind, Header, OnboardingStep, PROVIDER_PRESETS, ProviderForm, ProviderPreset, ScopeForm,
+    ScopeSetupDraft, Screen, UiEvent, update,
 };
 pub use bridge::{
     ActionOutcome, AgentUiEvent, ApprovalBridge, Backend, BridgeControl, EventBridge, NoBackend,
     SubmitRequest, TuiApprovalHandler, coalesce,
 };
 pub use data::{
-    DataPatch, Loader, ProviderModelList, ProviderSetupData, ScopeData, ScopePreviewData, Snapshot,
+    CandidateView, DataPatch, Loader, ProviderModelList, ProviderSetupData, ScopeData,
+    ScopePreviewData, Snapshot,
 };
 pub use keys::Keymap;
 pub use theme::{Theme, ThemeKind};
@@ -62,6 +63,11 @@ pub struct TuiOptions {
     pub external: ExternalSettings,
     pub scope: Option<NetworkScope>,
     pub scope_source: Option<String>,
+    /// Found-but-inactive scope file: shown on Dashboard, never
+    /// enforced until explicitly activated (Enter/e).
+    pub inactive_scope_path: Option<String>,
+    /// False = all cost surfaces render `cost n/a`.
+    pub pricing_configured: bool,
     pub header: Header,
     pub report_type: String,
     pub report_format: String,
@@ -165,6 +171,8 @@ pub fn run(options: TuiOptions) -> Result<u8, String> {
         external: options.external.clone(),
         scope: options.scope.clone(),
         scope_source: options.scope_source.clone(),
+        inactive_scope_path: options.inactive_scope_path.clone(),
+        pricing_configured: options.pricing_configured,
         mode: options.header.mode.clone(),
     };
     let snapshot = loader.load_initial(&options.report_type, &options.report_format);

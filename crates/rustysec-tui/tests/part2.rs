@@ -162,6 +162,7 @@ fn agent_events_fold_into_scrollback_and_gauges() {
         cached_tokens: 0,
         estimated: false,
         cost_usd: 0.0001,
+        pricing_configured: false,
         task_used: 120,
         session_used: 1120,
     }));
@@ -206,6 +207,8 @@ fn agent_events_fold_into_scrollback_and_gauges() {
     assert!(rendered.contains("Stats"), "{rendered}");
     assert!(rendered.contains("task    ["), "{rendered}");
     assert!(rendered.contains("last in 100"), "{rendered}");
+    assert!(rendered.contains("cost n/a"), "{rendered}");
+    assert!(!rendered.contains("est. cost $"), "{rendered}");
     assert!(
         rendered.contains("[NAVIGATION] Message — press i or Enter to type"),
         "{rendered}"

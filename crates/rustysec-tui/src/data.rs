@@ -103,6 +103,9 @@ pub struct DashboardData {
     pub all_time_output: u64,
     pub all_time_cached: u64,
     pub all_time_cost_usd: f64,
+    /// False means no model pricing is configured: every cost
+    /// surface must say `cost n/a`, never `$0`.
+    pub pricing_configured: bool,
     /// (phase, used tokens in latest task, calls all-time)
     pub by_phase: Vec<(String, u64, u64)>,
     pub cache_entries: u64,
@@ -179,10 +182,33 @@ pub struct EngagementData {
     pub gap_support_line: Option<String>,
 }
 
+/// One not-yet-a-finding candidate for the Findings screen.
+/// Candidates are hypotheses/signals needing proof; rendering one
+/// must never imply a validated finding.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CandidateView {
+    pub id: String,
+    pub title: String,
+    pub state: String,
+    pub class: String,
+    pub signal: String,
+    pub next_step: String,
+}
+
+/// Honest cost label shared by Dashboard/Agent/detail surfaces.
+pub fn cost_label(pricing_configured: bool, cost_usd: f64, decimals: usize) -> String {
+    if pricing_configured {
+        format!("est. cost ${cost_usd:.decimals$}")
+    } else {
+        "cost n/a (pricing not configured)".to_string()
+    }
+}
+
 /// Findings + Wave D knowledge bundle (prioritization/coverage).
 #[derive(Debug, Clone, Default)]
 pub struct FindingsBundle {
     pub findings: Vec<FindingRow>,
+    pub candidates: Vec<CandidateView>,
     pub prioritized: Vec<PrioritizedFinding>,
     pub coverage: CoverageReport,
     /// Wave F proof rows by finding id (proof viewer).
@@ -302,6 +328,11 @@ pub struct Snapshot {
     pub engagement: EngagementData,
     pub auth_profiles: Vec<AuthRow>,
     pub scope: Option<ScopeData>,
+    /// A scope file the CLI found nearby but did not activate.
+    /// It is not enforced until the operator explicitly activates
+    /// it (Dashboard Enter/e); `s` still means Scope Setup.
+    pub inactive_scope_path: Option<String>,
+    pub candidates: Vec<CandidateView>,
     pub report: ReportPreview,
 }
 
@@ -332,6 +363,8 @@ pub struct Loader {
     pub external: ExternalSettings,
     pub scope: Option<NetworkScope>,
     pub scope_source: Option<String>,
+    pub inactive_scope_path: Option<String>,
+    pub pricing_configured: bool,
     pub mode: String,
 }
 
@@ -389,6 +422,7 @@ impl Loader {
         let Some(store) = self.open_store()? else {
             return Ok(DashboardData {
                 provider: self.provider.clone(),
+                pricing_configured: self.pricing_configured,
                 ..Default::default()
             });
         };
@@ -439,6 +473,7 @@ impl Loader {
             all_time_output: totals.output_tokens,
             all_time_cached: totals.cached_tokens,
             all_time_cost_usd: totals.estimated_cost_usd,
+            pricing_configured: self.pricing_configured,
             by_phase,
             cache_entries: cache.entries,
             cache_hits: cache.hits,
@@ -484,8 +519,7 @@ impl Loader {
             .and_then(|s| s.tool_executions_for_sessions(&[]).ok())
             .unwrap_or_default();
         let mut executed_tools: Vec<String> = executions.iter().map(|e| e.tool.clone()).collect();
-        executed_tools.sort();
-        executed_tools.dedup();
+        executed_tools.sort(); // duplicates preserved: coverage renders run counts
         let auth_used = executions
             .iter()
             .any(|e| e.args_redacted_json.contains("auth_profile"));
@@ -550,7 +584,49 @@ impl Loader {
             Some(store) => proof_views(store, findings.iter().map(|f| f.id.as_str())),
             None => BTreeMap::new(),
         };
+        let candidates = match &store {
+            Some(store) => store
+                .list_candidates(None, None)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|row| {
+                    let stored_next = row
+                        .original_signal
+                        .as_deref()
+                        .and_then(|signal| {
+                            signal.split("next:").nth(1).map(|n| n.trim().to_string())
+                        })
+                        .filter(|n| !n.is_empty());
+                    let next_step = match row.state.as_str() {
+                        "hypothesis" => "collect a safe signal or reject",
+                        "signal" => "reproduce safely; do not report yet",
+                        "reproduced" => "prove chain / minimum impact",
+                        "chain-proven" => "run the 7-question gate",
+                        "7q-passed" => "finish report-ready checks",
+                        "report-ready" => "review and report",
+                        "rejected" | "retracted" => "closed; history only",
+                        _ => "review candidate state",
+                    };
+                    let signal = match (row.original_signal, row.asset) {
+                        (Some(signal), Some(asset)) => format!("{signal} @ {asset}"),
+                        (Some(signal), None) => signal,
+                        (None, Some(asset)) => asset,
+                        (None, None) => "no signal recorded".to_string(),
+                    };
+                    CandidateView {
+                        id: row.id,
+                        title: row.title,
+                        state: row.state,
+                        class: row.vuln_class.unwrap_or_else(|| "unclassified".to_string()),
+                        signal,
+                        next_step: stored_next.unwrap_or_else(|| next_step.to_string()),
+                    }
+                })
+                .collect(),
+            None => Vec::new(),
+        };
         Ok(FindingsBundle {
+            candidates,
             prioritized: rustysec_report::knowledge::prioritize(&findings, &memory_texts, 10),
             coverage: rustysec_report::knowledge::coverage(&findings, &inputs),
             findings,
@@ -910,6 +986,8 @@ impl Loader {
             auth_profiles: self.load_auth_profiles(),
             tools: None,
             scope: self.scope_data(),
+            inactive_scope_path: self.inactive_scope_path.clone(),
+            candidates: bundle.candidates,
             report: self
                 .load_report(report_type, report_format)
                 .unwrap_or_default(),

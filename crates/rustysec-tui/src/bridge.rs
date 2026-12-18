@@ -62,6 +62,8 @@ pub enum AgentUiEvent {
         cached_tokens: u64,
         estimated: bool,
         cost_usd: f64,
+        /// False = render `cost n/a`, never `$0`.
+        pricing_configured: bool,
         task_used: u64,
         session_used: u64,
     },

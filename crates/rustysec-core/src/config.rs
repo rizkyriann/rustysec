@@ -101,6 +101,23 @@ pub struct Pricing {
     pub cached_input_multiplier: f64,
 }
 impl Pricing {
+    /// True when any tier has a non-zero price configured. UI cost
+    /// labels use this to distinguish "cost n/a (pricing not
+    /// configured)" from a genuinely zero estimated cost; a single
+    /// configured tier counts, even if the active tier is unpriced.
+    pub fn any_configured(&self) -> bool {
+        [
+            self.cheap_input,
+            self.cheap_output,
+            self.standard_input,
+            self.standard_output,
+            self.strong_input,
+            self.strong_output,
+        ]
+        .iter()
+        .any(|p| *p > 0.0)
+    }
+
     pub fn for_tier(&self, tier: crate::Tier) -> (f64, f64) {
         match tier {
             crate::Tier::Cheap => (self.cheap_input, self.cheap_output),
@@ -1412,6 +1429,14 @@ mod tests {
             "trivy_scan".into(),
         ];
         assert!(c.validate().0.is_empty(), "{:?}", c.validate().0);
+    }
+
+    #[test]
+    fn pricing_any_configured_counts_a_single_tier() {
+        assert!(!Pricing::default().any_configured());
+        let mut p = Pricing::default();
+        p.strong_output = 0.5;
+        assert!(p.any_configured());
     }
 
     #[test]

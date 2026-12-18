@@ -1337,9 +1337,10 @@ pub(crate) fn coverage_inputs(
 ) -> (rustysec_report::knowledge::CoverageInputs, Vec<String>) {
     let settings = crate::external_settings_from_config(&loaded.config);
     let executions = store.tool_executions_for_sessions(&[]).unwrap_or_default();
+    // Keep duplicates: coverage counts runs per tool (e.g.
+    // http_request×3), it does not just check presence.
     let mut executed_tools: Vec<String> = executions.iter().map(|e| e.tool.clone()).collect();
     executed_tools.sort();
-    executed_tools.dedup();
     let auth_used = executions
         .iter()
         .any(|e| e.args_redacted_json.contains("auth_profile"));
@@ -2803,6 +2804,43 @@ pub fn make_finding_sink(
                         ));
                     }
                 }
+            }
+        }
+        // Deterministic recon candidates from successful HTTP
+        // envelopes: query-parameter links/endpoints become
+        // `hypothesis` candidates (evidence ref + hypothesis + next
+        // step in the signal), never findings. Deduped in storage.
+        if envelope.status == rustysec_tools::Status::Ok {
+            let engagement_id = engagement.as_ref().map(|(id, _)| id.as_str());
+            let recorded = store.lock().unwrap().record_recon_candidates(
+                &envelope.tool,
+                envelope.target.as_deref(),
+                &envelope.data,
+                envelope.evidence_id.as_deref(),
+                engagement_id,
+            );
+            match recorded {
+                Ok(created) if !created.is_empty() => {
+                    let shown: Vec<String> = created
+                        .iter()
+                        .take(3)
+                        .map(|c| format!("{} {}", c.id, c.title))
+                        .collect();
+                    envelope.summary.push_str(&format!(
+                        " [recon candidates (hypotheses, not findings): {}{}]",
+                        shown.join("; "),
+                        if created.len() > 3 {
+                            format!("; +{} more", created.len() - 3)
+                        } else {
+                            String::new()
+                        }
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) => envelope.warnings.push(format!(
+                    "recon candidate recording failed: {}",
+                    redact(&e.to_string())
+                )),
             }
         }
         if !durable_notes.is_empty() {

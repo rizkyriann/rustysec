@@ -233,12 +233,17 @@ fn gather(
         findings.retain(|f| wanted.contains(&f.status));
     }
 
-    // Sessions in scope.
+    // Sessions in scope. Without --session/--project the report
+    // covers all findings/usage/executions, so it must also list
+    // the sessions they came from (mode/methodology consistency:
+    // never "sessions: none, mode: unspecified" over real data).
     let mut sessions = Vec::new();
     if let Some(s) = &session {
         sessions.push(s.clone());
     } else if let Some(pid) = &project_id {
         sessions = store.sessions_for_project(pid).map_err(storage_err)?;
+    } else {
+        sessions = store.list_sessions(true, None, 1000).map_err(storage_err)?;
     }
     let session_ids: Vec<String> = sessions.iter().map(|s| s.id.clone()).collect();
     let mut tasks = Vec::new();
@@ -366,7 +371,8 @@ fn gather(
         mode: session
             .as_ref()
             .map(|s| s.mode.clone())
-            .or_else(|| cli.mode.clone()),
+            .or_else(|| cli.mode.clone())
+            .or_else(|| Some(cfg.agent.mode.clone())),
         project_id: project_id.clone(),
         include_false_positives: args.include_false_positives,
         evidence_excerpts: args.evidence_excerpts,
@@ -378,7 +384,10 @@ fn gather(
         rustysec_version: env!("CARGO_PKG_VERSION").to_string(),
     };
     let (mut coverage, memory_texts) = coverage_inputs(&loaded, &store);
-    coverage.executed_tools = tools_map.keys().cloned().collect();
+    // Session-scoped executions with duplicates = run counts, so
+    // http_request/http_probe_set/param_discover count as recon
+    // with their counts in the coverage evidence.
+    coverage.executed_tools = executions.iter().map(|e| e.tool.clone()).collect();
     // Auth use within the report's sessions only.
     coverage.auth_used = executions
         .iter()

@@ -580,7 +580,8 @@ pub fn prioritize(
 #[derive(Debug, Clone, Default)]
 pub struct CoverageInputs {
     /// Tool names with recorded executions (or planned, for scan
-    /// context disclosure — the caller labels which).
+    /// context disclosure — the caller labels which). Duplicates are
+    /// meaningful: they are run counts (`http_request×3`).
     pub executed_tools: Vec<String>,
     pub available_tools: Vec<String>,
     pub missing_tools: Vec<String>,
@@ -624,26 +625,48 @@ const PHASES: &[(&str, &[&str], &str)] = &[
             "subfinder_enum",
             "nmap_scan",
             "archive_urls",
+            "waymore_archive",
             "cert_mining",
             "dns_resolve",
+            "http_request",
+            "http_probe_set",
+            "httpx_probe",
+            "katana_crawl",
+            "js_analyze",
+            "param_discover",
+            "arjun_params",
+            "reflection_triage",
+            "ffuf_discover",
+            "naabu_ports",
+            "whatweb_fingerprint",
+            "amass_enum",
+            "puredns_resolve",
         ],
-        "no recon tool executed yet (subfinder_enum/nmap_scan/archive_urls/cert_mining/dns_resolve)",
+        "no recon tool executed yet (http_request/http_probe_set/param_discover/subfinder_enum/httpx_probe/katana_crawl/archive_urls/cert_mining/dns_resolve)",
     ),
     (
         "deep-recon",
         &[
             "archive_urls",
+            "waymore_archive",
             "cert_mining",
             "dns_resolve",
             "js_analyze",
             "param_discover",
+            "arjun_params",
+            "reflection_triage",
         ],
         "no deep recon executed yet (archive_urls/cert_mining/dns_resolve/js_analyze/param_discover); historical/JS/param surface may be undiscovered",
     ),
     (
         "fingerprint",
-        &["httpx_probe", "whatweb_fingerprint"],
-        "no fingerprinting executed yet (httpx_probe/whatweb_fingerprint)",
+        &[
+            "httpx_probe",
+            "whatweb_fingerprint",
+            "http_request",
+            "http_probe_set",
+        ],
+        "no fingerprinting executed yet (httpx_probe/whatweb_fingerprint/http_request)",
     ),
     (
         "crawl",
@@ -652,7 +675,12 @@ const PHASES: &[(&str, &[&str], &str)] = &[
     ),
     (
         "discovery",
-        &["ffuf_discover", "param_discover"],
+        &[
+            "ffuf_discover",
+            "param_discover",
+            "arjun_params",
+            "http_probe_set",
+        ],
         "no content discovery executed yet (ffuf_discover/param_discover)",
     ),
     (
@@ -687,7 +715,12 @@ const PHASES: &[(&str, &[&str], &str)] = &[
 /// gaps disclosed. Deterministic; absence of evidence is a gap,
 /// never coverage.
 pub fn coverage(findings: &[FindingRow], inputs: &CoverageInputs) -> CoverageReport {
-    let executed: BTreeSet<&str> = inputs.executed_tools.iter().map(|s| s.as_str()).collect();
+    // Run counts per tool: duplicates in `executed_tools` are counts.
+    let mut executed_counts: std::collections::BTreeMap<&str, u64> = Default::default();
+    for tool in &inputs.executed_tools {
+        *executed_counts.entry(tool.as_str()).or_default() += 1;
+    }
+    let executed: BTreeSet<&str> = executed_counts.keys().copied().collect();
     // Finding source classes also evidence execution (e.g. a trivy
     // finding proves trivy ran even without session executions).
     let source_tools: BTreeSet<String> = findings
@@ -719,7 +752,16 @@ pub fn coverage(findings: &[FindingRow], inputs: &CoverageInputs) -> CoverageRep
             phase: (*phase).to_string(),
             covered,
             evidence: if covered {
-                format!("executed: {}", hit.join(", "))
+                format!(
+                    "executed: {}",
+                    hit.iter()
+                        .map(|t| match executed_counts.get(t) {
+                            Some(n) if *n > 1 => format!("{t}×{n}"),
+                            _ => (*t).to_string(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
             } else {
                 "no recorded execution".to_string()
             },
@@ -962,5 +1004,38 @@ mod tests {
         assert!(report.gaps.iter().any(|g| g.contains("dalfox_xss")));
         assert!(report.no_adapter.iter().any(|n| n.contains("SSTImap")));
         assert!(coverage_context_line(&report).contains("not-covered"));
+    }
+
+    #[test]
+    fn http_tools_count_as_recon_with_run_counts() {
+        let inputs = CoverageInputs {
+            executed_tools: vec![
+                "http_request".into(),
+                "http_request".into(),
+                "http_request".into(),
+                "http_probe_set".into(),
+                "param_discover".into(),
+                "param_discover".into(),
+            ],
+            ..Default::default()
+        };
+        let report = coverage(&[], &inputs);
+        let recon = report.phases.iter().find(|p| p.phase == "recon").unwrap();
+        assert!(recon.covered, "http tools are recon: {recon:?}");
+        assert!(
+            recon.evidence.contains("http_request×3"),
+            "{}",
+            recon.evidence
+        );
+        assert!(
+            recon.evidence.contains("param_discover×2"),
+            "{}",
+            recon.evidence
+        );
+        assert!(
+            !report.gaps.iter().any(|g| g.contains("no recon tool")),
+            "{:?}",
+            report.gaps
+        );
     }
 }

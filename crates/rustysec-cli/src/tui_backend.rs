@@ -68,6 +68,8 @@ struct UsageTrack {
     task_used: u64,
     session_prior: u64,
     task_limit: u64,
+    /// Any pricing configured in config (cost-label honesty).
+    pricing_configured: bool,
 }
 
 fn map_event(
@@ -124,13 +126,14 @@ fn map_event(
             });
         }
         AgentEvent::Usage { event, recorded } => {
-            let (task_used, session_used, remaining) = {
+            let (task_used, session_used, remaining, pricing_configured) = {
                 let mut track = track.lock().unwrap();
                 track.task_used += event.input_tokens + event.output_tokens;
                 (
                     track.task_used,
                     track.session_prior + track.task_used,
                     track.task_limit.saturating_sub(track.task_used),
+                    track.pricing_configured || recorded.priced,
                 )
             };
             approvals.set_budget_remaining(Some(remaining));
@@ -141,6 +144,7 @@ fn map_event(
                 cached_tokens: event.cached_tokens,
                 estimated: event.estimated,
                 cost_usd: recorded.cost_usd,
+                pricing_configured,
                 task_used,
                 session_used,
             });
@@ -655,6 +659,43 @@ impl CliBackend {
                     scope: None,
                 })
             }
+            ActionRequest::ScopeActivate { path } => {
+                // Operator explicitly activates a detected-but-inactive
+                // scope file: validate/parse it now, bind it for
+                // subsequent submits (fresh session, like ScopeSave),
+                // and return the fresh ScopeData so the snapshot and
+                // safety header refresh without a restart.
+                let path_buf = std::path::PathBuf::from(&path);
+                let scope = crate::scope_cli::load_scope_file(&path_buf)?;
+                cli.scope = Some(path_buf.clone());
+                {
+                    let mut state = self.state.lock().unwrap();
+                    if let Some(ctx) = state.ctx.take() {
+                        finish_chat_session(&ctx, &Ok(0));
+                    }
+                    state.profile = None;
+                    state.pending_session = None;
+                    state.current_session = None;
+                }
+                Ok(ActionOutcome {
+                    notice: format!(
+                        "scope activated: {} ({} allowlist, {} exclusion(s), hash {}) · active for the next submit (new session, no restart) · scope is enforcement, not legal permission",
+                        path_buf.display(),
+                        scope.allowlist_raw().len(),
+                        scope.exclusions_raw().len(),
+                        &scope.hash[..12.min(scope.hash.len())]
+                    ),
+                    refresh: None,
+                    session_id: None,
+                    provider: None,
+                    provider_models: None,
+                    scope_preview: None,
+                    scope: Some(Box::new(rustysec_tui::ScopeData::from_scope(
+                        &scope,
+                        Some(path_buf.display().to_string()),
+                    ))),
+                })
+            }
             ActionRequest::ScopePreview { draft } => {
                 let draft = draft.to_scope_draft();
                 let (path, preview) = crate::scope_cli::tui_scope_preview(cli, &draft)?;
@@ -878,6 +919,7 @@ fn run_submit(
             let mut track = track.lock().unwrap();
             track.session_prior = prior;
             track.task_limit = ctx.budget_limits.task;
+            track.pricing_configured = ctx.loaded.config.models.pricing.any_configured();
         }
         approvals.set_budget_remaining(Some(ctx.budget_limits.task));
         if let Some(gate) = &ctx.gate {
@@ -908,6 +950,7 @@ fn run_submit(
         track.session_prior = prior;
         if let Some(ctx) = &state.ctx {
             track.task_limit = ctx.budget_limits.task;
+            track.pricing_configured = ctx.loaded.config.models.pricing.any_configured();
         }
     }
     let ctx = state.ctx.as_mut().expect("prepared above");
@@ -1392,5 +1435,55 @@ mod tests {
         let db = dir.path().join("data/rustysec.db");
         let store = rustysec_storage::Store::open(&db).unwrap();
         assert!(store.audit_event_count().unwrap() >= 1);
+    }
+
+    #[test]
+    fn scope_activate_binds_detected_scope_for_next_submit() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = write_config(
+            dir.path(),
+            "http://127.0.0.1:9/v1",
+            "RUSTYSEC_TUI_MISSING_KEY_XYZ",
+        );
+        let scope_path = dir.path().join("scope.toml");
+        std::fs::write(
+            &scope_path,
+            "name=\"lab\"\nallowlist=[\"example.com\"]\nexclusions=[\"admin.example.com\"]\n",
+        )
+        .unwrap();
+        // No --scope at startup: detected-but-inactive until activate.
+        let cli =
+            Cli::try_parse_from(["rustysec", "--config", cfg.to_str().unwrap(), "tui"]).unwrap();
+        let mut backend = CliBackend::new(cli.for_tui_backend());
+        assert!(backend.cli.lock().unwrap().scope.is_none());
+        let out = backend
+            .action(ActionRequest::ScopeActivate {
+                path: scope_path.display().to_string(),
+            })
+            .unwrap();
+        assert!(out.notice.contains("scope activated"), "{}", out.notice);
+        assert!(out.notice.contains("active for the next submit"));
+        let scope = out.scope.expect("fresh scope for snapshot/header");
+        assert_eq!(scope.name.as_deref(), Some("lab"));
+        assert_eq!(scope.allowlist, vec!["example.com".to_string()]);
+        assert_eq!(
+            backend.cli.lock().unwrap().scope.as_deref(),
+            Some(scope_path.as_path()),
+            "activated scope bound for subsequent submits"
+        );
+        // Invalid file: clean error, previous binding untouched.
+        let bad = dir.path().join("bad.toml");
+        std::fs::write(&bad, "bogus_key = 1\n").unwrap();
+        assert!(
+            backend
+                .action(ActionRequest::ScopeActivate {
+                    path: bad.display().to_string(),
+                })
+                .is_err()
+        );
+        assert_eq!(
+            backend.cli.lock().unwrap().scope.as_deref(),
+            Some(scope_path.as_path())
+        );
     }
 }

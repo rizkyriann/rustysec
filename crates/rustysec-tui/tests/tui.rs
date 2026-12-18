@@ -478,7 +478,10 @@ fn agent_focus_is_explicit_and_draft_survives_tab_switches() {
         rendered.contains("[NAVIGATION] Message — press i or Enter to type"),
         "{rendered}"
     );
-    assert!(rendered.contains("Keys are shortcuts now"), "{rendered}");
+    assert!(
+        rendered.contains("Press i/Enter to type. Example:"),
+        "{rendered}"
+    );
     // Enter focuses; digits now type instead of switching.
     key(&mut app, KeyCode::Enter);
     assert!(app.agent_prompt_focused());
@@ -897,6 +900,16 @@ fn loader_reads_usage_sessions_findings_report_tools() {
                 ..Default::default()
             })
             .unwrap();
+        store
+            .create_candidate(
+                "Possible IDOR on orders",
+                Some("idor"),
+                Some("example.com/orders/1"),
+                None,
+                None,
+                Some("sequential order ids"),
+            )
+            .unwrap();
     }
     // Hermetic tools doctor: configured paths that do not exist, so
     // no version probe ever runs (decision 0006 lesson).
@@ -919,6 +932,8 @@ fn loader_reads_usage_sessions_findings_report_tools() {
         external,
         scope: None,
         scope_source: None,
+        inactive_scope_path: Some("./scope.toml".to_string()),
+        pricing_configured: false,
         mode: "audit".to_string(),
     };
     let snapshot = loader.load_initial("findings", "md");
@@ -926,6 +941,19 @@ fn loader_reads_usage_sessions_findings_report_tools() {
     assert_eq!(snapshot.dashboard.all_time_input, 1000);
     assert_eq!(snapshot.sessions.len(), 1);
     assert_eq!(snapshot.findings.len(), 1);
+    assert_eq!(snapshot.candidates.len(), 1);
+    assert_eq!(snapshot.candidates[0].state, "hypothesis");
+    assert_eq!(snapshot.candidates[0].class, "idor");
+    assert!(
+        snapshot.candidates[0]
+            .signal
+            .contains("sequential order ids")
+    );
+    assert!(!snapshot.dashboard.pricing_configured);
+    assert_eq!(
+        snapshot.inactive_scope_path.as_deref(),
+        Some("./scope.toml")
+    );
     assert!(snapshot.tools.is_none(), "tools lazy");
     assert!(
         snapshot.report.text.contains("Hardcoded secret pattern"),
@@ -956,6 +984,8 @@ fn loader_without_db_is_empty_not_created() {
         external: ExternalSettings::default(),
         scope: None,
         scope_source: None,
+        inactive_scope_path: None,
+        pricing_configured: true,
         mode: "learn".to_string(),
     };
     let snapshot = loader.load_initial("findings", "md");
@@ -1712,12 +1742,9 @@ fn first_run_sequence_provider_scope_first_target() {
     assert_eq!(app.onboarding_step(), OnboardingStep::FirstTarget);
     assert_eq!(app.screen, Screen::Agent);
     assert!(app.agent_prompt_focused());
-    assert!(
-        app.agent_prompt.contains("api.example.com"),
-        "{}",
-        app.agent_prompt
-    );
-    assert!(app.agent_prompt.contains("ask before active testing"));
+    // Example is a placeholder only, never actual input text.
+    assert!(app.agent_prompt.is_empty(), "{:?}", app.agent_prompt);
+    assert!(app.example_prompt().contains("api.example.com"));
     let text = render_to_string(&app, 160, 40);
     for needle in [
         "SAFETY",
@@ -1726,6 +1753,7 @@ fn first_run_sequence_provider_scope_first_target() {
         "research headers: ON (X-HackerOne-Research)",
         "network: in-scope only",
         "[TYPING] Message",
+        "Example (placeholder, not sent): Recon api.example.com",
     ] {
         assert!(text.contains(needle), "missing {needle}:\n{text}");
     }

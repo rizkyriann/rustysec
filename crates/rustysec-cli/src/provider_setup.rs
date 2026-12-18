@@ -35,6 +35,49 @@ impl KeySource {
 /// Masked display: fixed width, no key characters at all.
 pub(crate) const MASKED: &str = "••••••••";
 
+/// A known OpenAI-compatible provider preset: endpoint only, never
+/// a key. Beginners copy `base_url` into Dashboard Provider Setup
+/// (press p) or config, then enter their own key there / via env.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ProviderPreset {
+    pub(crate) name: &'static str,
+    pub(crate) base_url: &'static str,
+    pub(crate) note: &'static str,
+}
+
+pub(crate) const PROVIDER_PRESETS: &[ProviderPreset] = &[
+    ProviderPreset {
+        name: "groq",
+        base_url: "https://api.groq.com/openai/v1",
+        note: "fast hosted models; key from the Groq console",
+    },
+    ProviderPreset {
+        name: "openai",
+        base_url: "https://api.openai.com/v1",
+        note: "OpenAI API; key from the OpenAI platform",
+    },
+    ProviderPreset {
+        name: "openrouter",
+        base_url: "https://openrouter.ai/api/v1",
+        note: "many providers behind one key; model names are namespaced",
+    },
+    ProviderPreset {
+        name: "ollama (local)",
+        base_url: "http://localhost:11434/v1",
+        note: "local models, no key needed; any non-empty key value works",
+    },
+    ProviderPreset {
+        name: "lm-studio (local)",
+        base_url: "http://localhost:1234/v1",
+        note: "local models via LM Studio server; no key needed",
+    },
+    ProviderPreset {
+        name: "custom",
+        base_url: "https://your-provider.example/v1",
+        note: "any OpenAI-compatible endpoint with GET /models + chat completions",
+    },
+];
+
 #[derive(Debug, Clone)]
 pub(crate) struct ProviderStatus {
     pub base_url: String,

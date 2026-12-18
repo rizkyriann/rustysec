@@ -7,9 +7,9 @@
 
 use crate::bridge::{AgentUiEvent, SubmitRequest};
 use crate::data::{
-    AuthRow, DashboardData, DataPatch, EngagementData, ProofView, ProviderModelList,
+    AuthRow, CandidateView, DashboardData, DataPatch, EngagementData, ProofView, ProviderModelList,
     ProviderSetupData, ReportPreview, ScopeData, ScopePreviewData, SessionDetail, Snapshot,
-    ToolRow,
+    ToolRow, cost_label,
 };
 use crate::keys::{Action, Keymap, approval};
 use crate::sanitize::{sanitize_delta, sanitize_line, sanitize_text};
@@ -24,6 +24,11 @@ use std::collections::VecDeque;
 /// Approval arming delay (D9-6): decision keys arriving sooner are
 /// discarded as type-ahead/repeat.
 pub const APPROVAL_ARMING_MS: u64 = 300;
+
+/// After an approval decision, repeated/type-ahead `y/s/n/a` keys
+/// are drained for this long so they cannot leak into the screen
+/// underneath (e.g. `s` opening Scope Setup or `a` an audit form).
+pub const APPROVAL_KEY_LEAK_GUARD_MS: u64 = 300;
 
 /// Spinner frames (braille): text glyphs only, so the animation
 /// reads identically under NO_COLOR / mono themes.
@@ -349,6 +354,12 @@ pub enum ActionRequest {
     ScopeSave {
         draft: ScopeSetupDraft,
     },
+    /// Dashboard: explicitly activate a found-but-inactive scope
+    /// file. The backend parses/validates it and returns it as
+    /// `ActionOutcome.scope`; nothing is enforced before this.
+    ScopeActivate {
+        path: String,
+    },
 }
 
 impl std::fmt::Debug for ActionRequest {
@@ -397,6 +408,7 @@ impl std::fmt::Debug for ActionRequest {
                     ActionRequest::PushbackPlan { .. } => "PushbackPlan",
                     ActionRequest::DeepCoverage { .. } => "DeepCoverage",
                     ActionRequest::ProviderRemoveKey => "ProviderRemoveKey",
+                    ActionRequest::ScopeActivate { .. } => "ScopeActivate",
                     ActionRequest::ProviderSave { .. }
                     | ActionRequest::ProviderFetchModels { .. }
                     | ActionRequest::ScopePreview { .. }
@@ -443,6 +455,45 @@ pub struct ProviderForm {
     pub manual_model: String,
 }
 
+/// Beginner provider presets for Provider Setup step 1. Selecting
+/// one only fills the endpoint (and a recommended-model note); the
+/// operator still supplies/confirms the key and picks the model
+/// from the provider list in step 2. No key is ever preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderPreset {
+    pub name: &'static str,
+    pub base_url: &'static str,
+    pub recommended_model: &'static str,
+    pub note: &'static str,
+}
+
+pub const PROVIDER_PRESETS: [ProviderPreset; 4] = [
+    ProviderPreset {
+        name: "Groq",
+        base_url: "https://api.groq.com/openai/v1",
+        recommended_model: "openai/gpt-oss-120b",
+        note: "fast hosted models; pick openai/gpt-oss-120b if listed",
+    },
+    ProviderPreset {
+        name: "OpenAI",
+        base_url: "https://api.openai.com/v1",
+        recommended_model: "",
+        note: "pick a current general GPT model from the fetched list",
+    },
+    ProviderPreset {
+        name: "OpenRouter",
+        base_url: "https://openrouter.ai/api/v1",
+        recommended_model: "",
+        note: "many providers behind one key; pick a model slug from the list",
+    },
+    ProviderPreset {
+        name: "Ollama (local)",
+        base_url: "http://localhost:11434/v1",
+        recommended_model: "",
+        note: "local models you pulled yourself; key is usually not checked locally",
+    },
+];
+
 impl std::fmt::Debug for ProviderForm {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProviderForm")
@@ -464,6 +515,33 @@ impl std::fmt::Debug for ProviderForm {
 }
 
 impl ProviderForm {
+    /// Preset matching the current endpoint, if any.
+    pub fn preset_index(&self) -> Option<usize> {
+        PROVIDER_PRESETS
+            .iter()
+            .position(|preset| preset.base_url == self.base_url.trim())
+    }
+
+    /// Fill the endpoint from a preset. A concrete recommended
+    /// model becomes the step-2 preselection/manual prefill only;
+    /// nothing is saved and no key is touched.
+    pub fn apply_preset(&mut self, index: usize) {
+        let Some(preset) = PROVIDER_PRESETS.get(index) else {
+            return;
+        };
+        self.base_url = preset.base_url.to_string();
+        if !preset.recommended_model.is_empty() {
+            self.current_model = preset.recommended_model.to_string();
+            if self.manual_model.trim().is_empty() {
+                self.manual_model = preset.recommended_model.to_string();
+            }
+        }
+        self.message = Some(format!(
+            "{} preset: {} — {}",
+            preset.name, preset.base_url, preset.note
+        ));
+    }
+
     pub fn field_value_mut(&mut self) -> &mut String {
         if self.field == 0 {
             &mut self.base_url
@@ -781,6 +859,22 @@ impl ScopeForm {
             .collect()
     }
 
+    /// Errors relevant to the step on screen. In particular the
+    /// not-yet-visited allowlist (step 2) must not show as an
+    /// error while the operator is still on step 1.
+    pub fn visible_errors(&self) -> Vec<String> {
+        self.step_errors(self.step)
+    }
+
+    /// Warnings relevant to the step on screen (allowlist /
+    /// exclusion warnings belong to step 2 onward).
+    pub fn visible_warnings(&self) -> Vec<String> {
+        if self.step < 2 {
+            return Vec::new();
+        }
+        self.validation().warnings
+    }
+
     fn field_value_mut(&mut self) -> Option<&mut String> {
         match (self.step, self.field) {
             (1, 0) => Some(&mut self.name),
@@ -943,6 +1037,7 @@ pub struct App {
     pub dashboard: DashboardData,
     pub sessions: Vec<SessionRow>,
     pub findings: Vec<FindingRow>,
+    pub candidates: Vec<CandidateView>,
     pub tools: Option<Vec<ToolRow>>,
     pub prioritized: Vec<PrioritizedFinding>,
     pub coverage: CoverageReport,
@@ -950,6 +1045,9 @@ pub struct App {
     pub engagement: EngagementData,
     pub auth_profiles: Vec<AuthRow>,
     pub scope: Option<ScopeData>,
+    /// Found-but-inactive scope path (not enforced until the
+    /// operator activates it with Dashboard Enter/e).
+    pub inactive_scope_path: Option<String>,
     pub report: ReportPreview,
     pub session_detail: Option<SessionDetail>,
 
@@ -1002,6 +1100,7 @@ pub struct App {
     pub last_cached_tokens: u64,
     pub last_usage_estimated: bool,
     pub last_cost_usd: f64,
+    pub last_pricing_configured: bool,
     pub last_budget_line: Option<String>,
     pub last_termination: Option<String>,
     pub last_tool_calls: u64,
@@ -1011,6 +1110,8 @@ pub struct App {
     pub current_session: Option<String>,
     /// True while assistant deltas append to the last scrollback line.
     streaming: bool,
+    /// Drain repeated approval keys until this timestamp.
+    approval_key_guard_until_ms: u64,
     last_now_ms: u64,
 }
 
@@ -1028,6 +1129,7 @@ impl App {
         report_format: String,
         snapshot: Snapshot,
     ) -> App {
+        let pricing_configured = snapshot.dashboard.pricing_configured;
         let scope_path = snapshot
             .scope
             .as_ref()
@@ -1048,6 +1150,7 @@ impl App {
             dashboard: snapshot.dashboard,
             sessions: snapshot.sessions,
             findings: snapshot.findings,
+            candidates: snapshot.candidates,
             prioritized: snapshot.prioritized,
             coverage: snapshot.coverage,
             proof: snapshot.proof,
@@ -1055,6 +1158,7 @@ impl App {
             auth_profiles: snapshot.auth_profiles,
             tools: snapshot.tools,
             scope: snapshot.scope,
+            inactive_scope_path: snapshot.inactive_scope_path,
             report: snapshot.report,
             session_detail: None,
             selected: [0; 9],
@@ -1095,6 +1199,7 @@ impl App {
             last_cached_tokens: 0,
             last_usage_estimated: false,
             last_cost_usd: 0.0,
+            last_pricing_configured: pricing_configured,
             last_budget_line: None,
             last_termination: None,
             last_tool_calls: 0,
@@ -1103,6 +1208,7 @@ impl App {
             cancel_requested: false,
             current_session: None,
             streaming: false,
+            approval_key_guard_until_ms: 0,
             last_now_ms: 0,
         }
     }
@@ -1191,19 +1297,45 @@ impl App {
         self.screen = Screen::Agent;
         self.detail_open = false;
         self.input_mode = InputMode::AgentPrompt;
-        if self.agent_prompt.is_empty() && !self.first_target_done() {
-            self.agent_prompt = self.example_prompt();
-            self.agent_cursor = self.agent_prompt.chars().count();
+        // The example prompt is a placeholder only (rendered dim
+        // in the empty input box), never actual input text: Enter
+        // on an empty box sends nothing.
+    }
+
+    /// Explicitly activate the found-but-inactive scope, if any.
+    /// `s` still means Scope Setup; activation is Enter (on the
+    /// onboarding Scope step) or `e` on Dashboard/Scope.
+    fn activate_inactive_scope(&mut self) -> Vec<Effect> {
+        match self.inactive_scope_path.clone() {
+            Some(path) if self.scope.is_none() => {
+                self.request_action(ActionRequest::ScopeActivate { path }, self.last_now_ms)
+            }
+            _ => Vec::new(),
         }
     }
 
     /// Dashboard Enter follows the visible 1-2-3 sequence instead
-    /// of always opening Provider Setup.
-    fn advance_onboarding(&mut self) {
+    /// of always opening Provider Setup. On the Scope step with a
+    /// found-but-inactive scope file, Enter activates that file
+    /// (explicit operator action; `s` creates/edits instead).
+    fn advance_onboarding(&mut self) -> Vec<Effect> {
         match self.onboarding_step() {
-            OnboardingStep::Provider => self.open_provider_form(),
-            OnboardingStep::Scope => self.open_scope_form(),
-            OnboardingStep::FirstTarget | OnboardingStep::Done => self.go_to_first_target(),
+            OnboardingStep::Provider => {
+                self.open_provider_form();
+                Vec::new()
+            }
+            OnboardingStep::Scope => {
+                if self.inactive_scope_path.is_some() {
+                    self.activate_inactive_scope()
+                } else {
+                    self.open_scope_form();
+                    Vec::new()
+                }
+            }
+            OnboardingStep::FirstTarget | OnboardingStep::Done => {
+                self.go_to_first_target();
+                Vec::new()
+            }
         }
     }
 
@@ -1316,14 +1448,27 @@ impl App {
 
     pub fn filtered_tools(&self) -> Vec<usize> {
         match &self.tools {
-            Some(tools) => tools
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| {
-                    self.matches(&[&t.tool, &t.binary, &t.risk_class, &t.availability])
-                })
-                .map(|(i, _)| i)
-                .collect(),
+            Some(tools) => {
+                let mut indices: Vec<usize> = tools
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| {
+                        self.matches(&[&t.tool, &t.binary, &t.risk_class, &t.availability])
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                // Grouped for beginners: ready (built-in +
+                // installed external) first, optional missing
+                // second; alphabetical within each group. The
+                // selection index follows this grouped order.
+                indices.sort_by(|&a, &b| {
+                    let rank = |t: &ToolRow| if t.available { 0 } else { 1 };
+                    rank(&tools[a])
+                        .cmp(&rank(&tools[b]))
+                        .then_with(|| tools[a].tool.cmp(&tools[b].tool))
+                });
+                indices
+            }
             None => Vec::new(),
         }
     }
@@ -1473,6 +1618,7 @@ impl App {
                 let provider_saved =
                     provider.is_some() && self.provider_form.is_some() && !is_error;
                 let scope_saved = scope.is_some() && !is_error;
+                let mut onboarding_notice: Option<String> = None;
                 if self.activity.as_ref().is_some_and(|a| a.is_action) {
                     self.stop_activity();
                 }
@@ -1516,6 +1662,7 @@ impl App {
                         self.scope_path = source.clone();
                     }
                     self.scope = Some(*saved);
+                    self.inactive_scope_path = None;
                     self.scope_verdict = None;
                     self.scope_form = None;
                     self.input_mode = InputMode::Normal;
@@ -1542,16 +1689,30 @@ impl App {
                 if (provider_saved || scope_saved) && !self.first_target_done() {
                     match self.onboarding_step() {
                         OnboardingStep::Provider => self.open_provider_form(),
-                        OnboardingStep::Scope => self.open_scope_form(),
+                        OnboardingStep::Scope => {
+                            if let Some(path) = &self.inactive_scope_path {
+                                // Never auto-activate: the operator
+                                // confirms with Enter/e (s = setup).
+                                self.screen = Screen::Dashboard;
+                                self.input_mode = InputMode::Normal;
+                                onboarding_notice = Some(format!(
+                                    "found scope {path} (inactive) — Enter/e activates it, s creates/edits instead"
+                                ));
+                            } else {
+                                self.open_scope_form();
+                            }
+                        }
                         OnboardingStep::FirstTarget => self.go_to_first_target(),
                         OnboardingStep::Done => {}
                     }
                 }
-                self.status_msg = Some(if is_error {
-                    format!("action failed: {}", sanitize_line(&notice))
-                } else {
-                    sanitize_line(&notice)
-                });
+                self.status_msg = Some(onboarding_notice.unwrap_or_else(|| {
+                    if is_error {
+                        format!("action failed: {}", sanitize_line(&notice))
+                    } else {
+                        sanitize_line(&notice)
+                    }
+                }));
                 match refresh {
                     Some(screen) => vec![Effect::Refresh(screen)],
                     None => Vec::new(),
@@ -1571,6 +1732,7 @@ impl App {
     /// cards are compact lines (tool/status/counts/evidence/cache);
     /// raw output never reaches the TUI (§8.3).
     fn on_agent_event(&mut self, event: AgentUiEvent) -> Vec<Effect> {
+        let mut effects = Vec::new();
         match event {
             AgentUiEvent::Started { session_id, notice } => {
                 self.agent_running = true;
@@ -1669,6 +1831,7 @@ impl App {
                 cached_tokens,
                 estimated,
                 cost_usd,
+                pricing_configured,
                 task_used,
                 session_used,
             } => {
@@ -1680,9 +1843,11 @@ impl App {
                 self.last_cached_tokens = cached_tokens;
                 self.last_usage_estimated = estimated;
                 self.last_cost_usd = cost_usd;
+                self.last_pricing_configured = pricing_configured;
                 self.push_agent_detail(&format!(
-                    "[tokens phase={phase} in={input_tokens} out={output_tokens} cached={cached_tokens}{} · est. cost ${cost_usd:.6} · task {task_used}/{} session {session_used}/{}]",
+                    "[tokens phase={phase} in={input_tokens} out={output_tokens} cached={cached_tokens}{} · {} · task {task_used}/{} session {session_used}/{}]",
                     if estimated { " estimated" } else { "" },
+                    cost_label(pricing_configured, cost_usd, 6),
                     self.header.budget_task,
                     self.header.budget_session
                 ));
@@ -1728,6 +1893,8 @@ impl App {
                     self.push_agent_detail(&summary);
                 }
                 self.status_msg = Some(format!("task {termination} (exit {exit_code})"));
+                // Sessions list auto-refreshes after a task ends.
+                effects.push(Effect::Refresh(Screen::Sessions));
             }
             AgentUiEvent::Failed(message) => {
                 self.streaming = false;
@@ -1736,10 +1903,11 @@ impl App {
                 self.cancel_requested = false;
                 self.push_scrollback(&format!("[error: {message}]"));
                 self.status_msg = Some(sanitize_line(&message));
+                effects.push(Effect::Refresh(Screen::Sessions));
             }
         }
         self.pin_agent_bottom();
-        Vec::new()
+        effects
     }
 
     /// Submit through the backend; one task at a time.
@@ -1791,6 +1959,7 @@ impl App {
             DataPatch::Sessions(s) => self.sessions = s,
             DataPatch::Findings(bundle) => {
                 self.findings = bundle.findings;
+                self.candidates = bundle.candidates;
                 self.prioritized = bundle.prioritized;
                 self.coverage = bundle.coverage;
                 self.proof = bundle.proof;
@@ -1824,6 +1993,11 @@ impl App {
         let Some(prompt) = self.approvals.pop_front() else {
             return Vec::new();
         };
+        // Drain repeated/type-ahead approval keys briefly so a
+        // held/repeated y/s/n/a cannot leak into the screen below
+        // once the modal closes (next queued prompt re-arms for
+        // the same window, so this never delays a real decision).
+        self.approval_key_guard_until_ms = now_ms.saturating_add(APPROVAL_KEY_LEAK_GUARD_MS);
         // Next queued prompt arms from when it becomes visible.
         if let Some(next) = self.approvals.front_mut() {
             next.opened_at_ms = Some(now_ms);
@@ -1940,6 +2114,11 @@ impl App {
         if screen == Screen::Tools && self.tools.is_none() {
             return vec![Effect::Refresh(Screen::Tools)];
         }
+        // Sessions auto-refresh on entry: a task that finished
+        // while another screen was open must not leave a stale list.
+        if screen == Screen::Sessions {
+            return vec![Effect::Refresh(Screen::Sessions)];
+        }
         Vec::new()
     }
 
@@ -1964,6 +2143,16 @@ impl App {
     fn on_key(&mut self, key: KeyEvent, now_ms: u64) -> Vec<Effect> {
         self.last_now_ms = now_ms;
         if key.kind == KeyEventKind::Release {
+            return Vec::new();
+        }
+        // Approval key-leak guard: drain y/s/n/a repeats for a
+        // short window after a decision (see decide()).
+        if now_ms < self.approval_key_guard_until_ms
+            && matches!(key.code, KeyCode::Char('y' | 's' | 'n' | 'a'))
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
             return Vec::new();
         }
         // Approval modal captures everything.
@@ -2106,6 +2295,26 @@ impl App {
 
     fn on_prompt_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         match key.code {
+            // Readline-style editing: Ctrl-A start, Ctrl-E end,
+            // Ctrl-U delete before cursor, Ctrl-K delete after.
+            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.agent_cursor = 0;
+                Vec::new()
+            }
+            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.agent_cursor = self.agent_prompt.chars().count();
+                Vec::new()
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let keep: String = self.agent_prompt.chars().skip(self.agent_cursor).collect();
+                self.agent_prompt = keep;
+                self.agent_cursor = 0;
+                Vec::new()
+            }
+            KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.agent_prompt = self.agent_prompt.chars().take(self.agent_cursor).collect();
+                Vec::new()
+            }
             KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.show_agent_details = !self.show_agent_details;
                 Vec::new()
@@ -2348,10 +2557,7 @@ impl App {
                     self.input_mode = InputMode::AgentPrompt;
                     Vec::new()
                 }
-                Screen::Dashboard => {
-                    self.advance_onboarding();
-                    Vec::new()
-                }
+                Screen::Dashboard => self.advance_onboarding(),
                 _ => Vec::new(),
             },
             KeyCode::Char(c)
@@ -2369,6 +2575,11 @@ impl App {
                 // Screen-local keys (after configurable actions, so a
                 // user binding always wins).
                 match (self.screen, c) {
+                    (Screen::Dashboard, 'e') | (Screen::Scope, 'e')
+                        if self.scope.is_none() && self.inactive_scope_path.is_some() =>
+                    {
+                        return self.activate_inactive_scope();
+                    }
                     (Screen::Dashboard, 'p') => {
                         self.open_provider_form();
                     }
@@ -2836,9 +3047,42 @@ impl App {
                     now,
                 )
             }
+            // Provider presets (step 1): Alt+1..4 selects directly,
+            // Shift-Tab / Ctrl-P cycles. Plain digits stay text so
+            // endpoints/keys containing digits still type normally.
+            KeyCode::Char(c @ '1'..='4')
+                if step == 1 && key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                if let Some(form) = &mut self.provider_form {
+                    form.apply_preset(c as usize - '1' as usize);
+                    form.field = 1;
+                }
+                Vec::new()
+            }
+            KeyCode::Char('p') if step == 1 && key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(form) = &mut self.provider_form {
+                    let next = form
+                        .preset_index()
+                        .map_or(0, |i| (i + 1) % PROVIDER_PRESETS.len());
+                    form.apply_preset(next);
+                    form.field = 1;
+                }
+                Vec::new()
+            }
             KeyCode::F(2) if step == 1 => {
                 if let Some(form) = &mut self.provider_form {
                     form.show_key = !form.show_key;
+                }
+                Vec::new()
+            }
+            KeyCode::BackTab if step == 1 => {
+                // Shift-Tab cycles provider presets in step 1.
+                if let Some(form) = &mut self.provider_form {
+                    let next = form
+                        .preset_index()
+                        .map_or(0, |i| (i + 1) % PROVIDER_PRESETS.len());
+                    form.apply_preset(next);
+                    form.field = 1;
                 }
                 Vec::new()
             }
@@ -3301,6 +3545,29 @@ impl App {
                 }
                 Vec::new()
             }
+            // Risk presets (step 3, risk list focused): 1 safe,
+            // 2 standard, 3 all classes, 0 clear (= all, see the
+            // empty-selection explanation in the form). Presets
+            // only narrow the scope; gate approvals still apply.
+            KeyCode::Char(c @ ('0' | '1' | '2' | '3'))
+                if step == 3 && self.scope_form.as_ref().is_some_and(|f| f.field == 1) =>
+            {
+                if let Some(form) = &mut self.scope_form {
+                    for (class, on) in form.risk.iter_mut() {
+                        *on = match c {
+                            '0' => false,
+                            '1' => matches!(class.as_str(), "read-only" | "network-passive"),
+                            '2' => matches!(
+                                class.as_str(),
+                                "read-only" | "network-passive" | "network-active"
+                            ),
+                            _ => true,
+                        };
+                    }
+                    form.preview = None;
+                }
+                Vec::new()
+            }
             KeyCode::Char('j') | KeyCode::Char('k') if step == 5 => {
                 if let Some(form) = &mut self.scope_form {
                     form.preview_scroll = if key.code == KeyCode::Char('j') {
@@ -3374,6 +3641,7 @@ impl App {
             ActionRequest::ProviderRemoveKey => "removing saved API key",
             ActionRequest::ScopePreview { .. } => "building scope preview",
             ActionRequest::ScopeSave { .. } => "saving scope setup",
+            ActionRequest::ScopeActivate { .. } => "activating found scope",
             ActionRequest::FindingValidate { .. } => "validating finding",
             ActionRequest::SessionResume { .. } => "resuming session",
             ActionRequest::ReportExport { .. } | ActionRequest::FindingExport { .. } => {
@@ -3437,10 +3705,14 @@ impl App {
                 match c {
                     'y' => {
                         let confirm = self.confirm.take().expect("checked");
+                        self.approval_key_guard_until_ms =
+                            now_ms.saturating_add(APPROVAL_KEY_LEAK_GUARD_MS);
                         self.request_action(confirm.action, now_ms)
                     }
                     'n' => {
                         self.confirm = None;
+                        self.approval_key_guard_until_ms =
+                            now_ms.saturating_add(APPROVAL_KEY_LEAK_GUARD_MS);
                         self.status_msg = Some("cancelled (kept)".to_string());
                         Vec::new()
                     }

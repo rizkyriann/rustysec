@@ -827,7 +827,12 @@ pub fn assemble(data: ReportData, opts: &ReportOptions) -> Report {
     let prioritization = crate::knowledge::prioritize(&data.findings, &data.memory_texts, 10);
     let mut coverage_inputs = data.coverage_inputs.clone();
     if coverage_inputs.executed_tools.is_empty() {
-        coverage_inputs.executed_tools = data.tools.iter().map(|t| t.name.clone()).collect();
+        // Preserve run counts: coverage evidence renders http_request×N.
+        coverage_inputs.executed_tools = data
+            .tools
+            .iter()
+            .flat_map(|t| std::iter::repeat_n(t.name.clone(), t.runs.clamp(1, 10_000) as usize))
+            .collect();
     }
     coverage_inputs.report_generated = true;
     let coverage = crate::knowledge::coverage(&data.findings, &coverage_inputs);
@@ -946,7 +951,24 @@ pub fn assemble(data: ReportData, opts: &ReportOptions) -> Report {
             author: opts.author.as_ref().map(|a| redact(a)),
             scope_label: opts.scope_label.as_ref().map(|a| redact(a)),
             scope_hash: opts.scope_hash.clone(),
-            mode: opts.mode.clone(),
+            // Mode consistency: explicit option wins, else the
+            // sessions' own mode when they agree (or the latest
+            // session's), never a bare "unspecified" when sessions
+            // are in the report.
+            mode: opts.mode.clone().or_else(|| {
+                let mut modes: Vec<&str> = data.sessions.iter().map(|s| s.mode.as_str()).collect();
+                modes.sort();
+                modes.dedup();
+                match modes.len() {
+                    0 => None,
+                    1 => Some(modes[0].to_string()),
+                    _ => data
+                        .sessions
+                        .iter()
+                        .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
+                        .map(|s| s.mode.clone()),
+                }
+            }),
             project_id: opts.project_id.clone(),
         },
         methodology: Methodology {

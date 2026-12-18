@@ -189,7 +189,16 @@ pub fn candidate_command(cli: &Cli, action: &CandidateAction) -> CliResult<u8> {
                 "no candidates".to_string()
             } else {
                 rows.iter()
-                    .map(|r| format!("{} [{}] {}", r.id, r.state, r.title))
+                    .map(|r| {
+                        let mut line = format!("{} [{}] {}", r.id, r.state, r.title);
+                        if let Some(asset) = &r.asset {
+                            line.push_str(&format!("\n  asset: {asset}"));
+                        }
+                        if let Some(signal) = &r.original_signal {
+                            line.push_str(&format!("\n  signal: {signal}"));
+                        }
+                        line
+                    })
                     .collect::<Vec<_>>()
                     .join("\n")
             };

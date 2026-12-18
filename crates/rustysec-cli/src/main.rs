@@ -654,6 +654,8 @@ enum ToolsAction {
 
 #[derive(Subcommand, Debug)]
 enum ProviderAction {
+    /// List known OpenAI-compatible endpoint presets (offline; no keys)
+    Presets,
     /// Show endpoint, models, and key source (env|file|none, masked)
     Status {
         /// Also probe GET {base_url}/models (redirects never followed)
@@ -1160,6 +1162,14 @@ fn tui_command(cli: &Cli, skills_compat: &[PathBuf]) -> CliResult<u8> {
             }
             None => (None, None),
         };
+        // Junior first-run: a valid ./scope.toml beside the operator
+        // is detected but stays inactive until they activate it in
+        // the TUI (ScopeActivate) — never silently registered.
+        let inactive_scope_path = scope_cli::detect_inactive_scope(
+            scope.is_some(),
+            &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        )
+        .map(|p| p.display().to_string());
         let limits = budget_limits_for(cli, cfg);
         let tier = cfg
             .models
@@ -1192,6 +1202,8 @@ fn tui_command(cli: &Cli, skills_compat: &[PathBuf]) -> CliResult<u8> {
             external: external_settings_from_config(cfg),
             scope,
             scope_source,
+            inactive_scope_path,
+            pricing_configured: cfg.models.pricing.any_configured(),
             header,
             report_type: cfg.reporting.default_type.clone(),
             report_format: cfg.reporting.format.clone(),
@@ -1631,6 +1643,40 @@ fn available_tool_names(cfg: &rustysec_core::Config) -> std::collections::HashSe
     names
 }
 
+/// Built-in (no external binary) tool names: registry minus the
+/// external-adapter descriptors.
+fn builtin_tool_names(
+    settings: &rustysec_tools::external::ExternalSettings,
+    descriptors: &[rustysec_tools::external::ExternalDescriptor],
+) -> Vec<&'static str> {
+    let external: std::collections::HashSet<&str> = descriptors.iter().map(|d| d.tool).collect();
+    rustysec_tools::registry::phase5_registry(settings)
+        .names()
+        .into_iter()
+        .filter(|name| !external.contains(name))
+        .collect()
+}
+
+/// Beginner recommendation for `tools doctor`: built-ins always
+/// work; the guided recon/scan pipeline wants subfinder+httpx+
+/// nuclei first; everything else is optional depth.
+fn beginner_recommendation(available: &std::collections::HashSet<&str>) -> String {
+    const CORE: &[&str] = &["subfinder_enum", "httpx_probe", "nuclei_scan"];
+    let missing: Vec<&str> = CORE
+        .iter()
+        .copied()
+        .filter(|t| !available.contains(t))
+        .collect();
+    if missing.is_empty() {
+        "Beginner recommendation: core recon/scan tools are ready (subfinder_enum + httpx_probe + nuclei_scan). Start with a scope file, then a guided scan; built-in http_request/param_discover need no install. Other adapters are optional depth.".to_string()
+    } else {
+        format!(
+            "Beginner recommendation: you can start now with built-in tools (http_request, http_probe_set, param_discover — no install). For the guided recon/scan pipeline, install next: {} (see hints below / scripts/install-tools.sh --core). Everything else is optional; RustySec never auto-installs.",
+            missing.join(", ")
+        )
+    }
+}
+
 /// `tools list|doctor` (offline): adapter availability from binary
 /// detection + version probes. Missing tools print install hints;
 /// nothing is ever auto-installed (SEC-12).
@@ -1643,6 +1689,12 @@ fn tools_command(cli: &Cli, action: &ToolsAction) -> CliResult<u8> {
     let auth_profiles = rustysec_tools::auth::AuthVault::new(&loaded.paths.data_dir)
         .list()
         .unwrap_or_default();
+    let builtins = builtin_tool_names(&settings, &descriptors);
+    let available: std::collections::HashSet<&str> = descriptors
+        .iter()
+        .filter(|d| d.availability.is_available())
+        .map(|d| d.tool)
+        .collect();
     if cli.json {
         let items: Vec<serde_json::Value> = descriptors
             .iter()
@@ -1663,6 +1715,12 @@ fn tools_command(cli: &Cli, action: &ToolsAction) -> CliResult<u8> {
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "tools": items,
+                "groups": {
+                    "ready": descriptors.iter().filter(|d| d.availability.is_available()).map(|d| d.tool).collect::<Vec<_>>(),
+                    "built_in": builtins,
+                    "optional_missing": descriptors.iter().filter(|d| !d.availability.is_available()).map(|d| d.tool).collect::<Vec<_>>(),
+                },
+                "beginner_recommendation": beginner_recommendation(&available),
                 "auth_profiles": auth_profiles.iter().map(|m| serde_json::json!({
                     "label": m.label, "kind": m.kind.as_str(),
                     "expired": m.expired(rustysec_tools::cache::now_epoch_seconds()),
@@ -1679,18 +1737,58 @@ fn tools_command(cli: &Cli, action: &ToolsAction) -> CliResult<u8> {
         );
         return Ok(0);
     }
-    for d in &descriptors {
-        println!(
-            "{:<16} binary={:<10} risk={:<16} cache={:<16} headers={:<18} {}",
-            d.tool,
-            d.binary,
-            d.risk_class.as_str(),
-            d.cache_class,
-            d.header_support.label(),
-            d.availability.label()
+    if matches!(action, ToolsAction::Doctor) {
+        // Grouped for beginners: what works now, what is built in,
+        // what is optional depth. `tools list` stays flat.
+        let print_group =
+            |title: &str, rows: Vec<&rustysec_tools::external::ExternalDescriptor>| {
+                println!("{title} ({})", rows.len());
+                if rows.is_empty() {
+                    println!("  (none)");
+                }
+                for d in rows {
+                    println!(
+                        "  {:<16} binary={:<10} risk={:<16} cache={:<16} headers={:<18} {}",
+                        d.tool,
+                        d.binary,
+                        d.risk_class.as_str(),
+                        d.cache_class,
+                        d.header_support.label(),
+                        d.availability.label()
+                    );
+                    if !d.availability.is_available() {
+                        println!("                   hint: {}", d.install_hint);
+                    }
+                }
+            };
+        print_group(
+            "Ready (detected external + native adapters)",
+            descriptors
+                .iter()
+                .filter(|d| d.availability.is_available())
+                .collect(),
         );
-        if matches!(action, ToolsAction::Doctor) && !d.availability.is_available() {
-            println!("                 hint: {}", d.install_hint);
+        println!("Built-in (no install needed) ({})", builtins.len());
+        println!("  {}", builtins.join(", "));
+        print_group(
+            "Optional (not installed; depth, not required to start)",
+            descriptors
+                .iter()
+                .filter(|d| !d.availability.is_available())
+                .collect(),
+        );
+        println!("{}", beginner_recommendation(&available));
+    } else {
+        for d in &descriptors {
+            println!(
+                "{:<16} binary={:<10} risk={:<16} cache={:<16} headers={:<18} {}",
+                d.tool,
+                d.binary,
+                d.risk_class.as_str(),
+                d.cache_class,
+                d.header_support.label(),
+                d.availability.label()
+            );
         }
     }
     if matches!(action, ToolsAction::Doctor) {
@@ -3198,8 +3296,37 @@ pub(crate) fn provider_setup_data(
 }
 
 fn provider_command(cli: &Cli, action: &ProviderAction) -> CliResult<u8> {
+    if matches!(action, ProviderAction::Presets) {
+        if cli.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "presets": provider_setup::PROVIDER_PRESETS.iter().map(|p| serde_json::json!({
+                        "name": p.name, "base_url": p.base_url, "note": p.note,
+                    })).collect::<Vec<_>>(),
+                    "next": "run `rustysec tui`, Dashboard Provider Setup (press p), paste the endpoint + your API key, then pick a model",
+                }))
+                .unwrap()
+            );
+        } else {
+            println!(
+                "Known OpenAI-compatible provider presets (endpoint only; bring your own key):"
+            );
+            for preset in provider_setup::PROVIDER_PRESETS {
+                println!(
+                    "  {:<18} {:<42} {}",
+                    preset.name, preset.base_url, preset.note
+                );
+            }
+            println!(
+                "Next: run `rustysec tui`, Dashboard Provider Setup (press p), paste the endpoint + your API key, then pick a model. The key is stored only in the 0600 credential file (env overrides)."
+            );
+        }
+        return Ok(0);
+    }
     let loaded = load_config(cli)?;
     match action {
+        ProviderAction::Presets => unreachable!("handled above"),
         ProviderAction::Status { test } => {
             let status = provider_setup::status(&loaded, cli.config.as_deref());
             let mut test_result: Option<Result<usize, String>> = None;
@@ -3258,7 +3385,7 @@ fn provider_command(cli: &Cli, action: &ProviderAction) -> CliResult<u8> {
                 );
                 if status.needs_setup() {
                     println!(
-                        "setup needed:   run `rustysec tui`, Dashboard Provider Setup (press p)"
+                        "setup needed:   run `rustysec tui`, Dashboard Provider Setup (press p); `rustysec provider presets` lists known endpoints"
                     );
                 }
                 if let Some(err) = &status.credential_error {
@@ -3447,13 +3574,7 @@ fn fmt_cost(cost: f64, priced: bool) -> String {
 }
 
 fn any_pricing(loaded: &Loaded) -> bool {
-    let p = &loaded.config.models.pricing;
-    p.cheap_input > 0.0
-        || p.cheap_output > 0.0
-        || p.standard_input > 0.0
-        || p.standard_output > 0.0
-        || p.strong_input > 0.0
-        || p.strong_output > 0.0
+    loaded.config.models.pricing.any_configured()
 }
 
 fn totals_json(t: &Totals) -> serde_json::Value {
@@ -5975,7 +6096,8 @@ fn plain_context(
     } else {
         None
     })
-    .with_memory_context(ctx.memory_context.clone());
+    .with_memory_context(ctx.memory_context.clone())
+    .with_reply_prompt(prompt);
     let segments = assembler.segments(
         &classification.category,
         "(plain chat; no tools)",
@@ -6753,6 +6875,21 @@ mod tests {
         // no JSON event lines or deltas reach the TUI terminal.
         let out = AgentEventOutput::new(true, false, true);
         assert!(!out.json && out.quiet && !out.print_assistant_delta());
+    }
+
+    #[test]
+    fn beginner_recommendation_names_missing_core_only() {
+        let none: std::collections::HashSet<&str> = Default::default();
+        let text = beginner_recommendation(&none);
+        assert!(text.contains("http_request"), "{text}");
+        assert!(text.contains("subfinder_enum"), "{text}");
+        assert!(text.contains("never auto-installs"), "{text}");
+        let core: std::collections::HashSet<&str> =
+            ["subfinder_enum", "httpx_probe", "nuclei_scan"]
+                .into_iter()
+                .collect();
+        let text = beginner_recommendation(&core);
+        assert!(text.contains("core recon/scan tools are ready"), "{text}");
     }
 
     #[test]

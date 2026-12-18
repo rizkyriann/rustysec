@@ -115,7 +115,9 @@ panel explains the endpoint/token/model setup until it is filled, the
 **Scope** panel explains creating `scope.toml` until one exists, and
 **Overview** names the next step (including the first target). Press
 **Enter** to open the next step (or **p** for Provider Setup, **s** for
-Scope Setup). Budget/coverage detail stays hidden until setup is done. Provider Setup asks only for your
+Scope Setup). If a scope file is found but inactive, the Scope panel
+says so: **Enter**/**e** activates it, **s** creates/edits instead —
+it is never enforced before you choose. Budget/coverage detail stays hidden until setup is done. Provider Setup offers presets (**Alt+1** Groq, **Alt+2** OpenAI, **Alt+3** OpenRouter, **Alt+4** Ollama) that fill only the endpoint, and asks only for your
 provider **endpoint** and **API key** (masked; paste supported). Enter
 fetches the provider's model list; step 2 lets you filter and pick **one
 model**, saved for all tiers (cheap = standard = strong). If the provider
@@ -127,15 +129,21 @@ never to config, SQLite, or logs. An environment variable
 (`RUSTYSEC_API_KEY` by default) overrides the file. Verify any time:
 
 ```sh
+rustysec provider presets         # known endpoints (Groq/OpenAI/OpenRouter/Ollama/…)
 rustysec provider status          # endpoint/model/key source, masked
 rustysec provider status --test   # also probe GET {endpoint}/models
-rustysec tools doctor             # external adapters (offline)
+rustysec tools doctor             # ready / built-in / optional tools + beginner pick
 rustysec chat "explain SSRF briefly"
 ```
 
-After provider and scope are ready, RustySec opens Agent with an editable
-example prompt derived from your scope; nothing is sent until you press
-Enter. The Agent safety banner always shows program, mode, scope counts,
+If a valid `./scope.toml` already sits in the folder you start the TUI
+from and no scope is active yet, the Dashboard shows it as *found but
+inactive* — press Enter/`e` there to activate it for the next submit
+(no restart; it is never registered silently).
+
+After provider and scope are ready, RustySec opens Agent with an example
+prompt derived from your scope shown as a placeholder only (never actual
+input text); nothing is sent until you type and press Enter. The Agent safety banner always shows program, mode, scope counts,
 research-header state, and whether network work is blocked. Input is
 labeled **[TYPING]** or **[NAVIGATION]** so shortcuts never swallow text.
 In navigation, **w** opens the web scan form, **a** the local audit form,
@@ -182,6 +190,7 @@ rustysec hunt --engagement my-program --scope scope.toml \
 rustysec hunt resume my-program
 
 # Findings, reports, usage (offline, zero tokens)
+rustysec candidate list            # recon hypotheses (query-param endpoints; not findings)
 rustysec findings list --status unverified
 rustysec report --type audit --out audit.md
 rustysec report --engagement my-program --out engagement.md

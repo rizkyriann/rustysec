@@ -373,9 +373,11 @@ fn estimate_tokens(text: &str) -> u64 {
 /// the loop answers with a corrective nudge + `tool_choice=required`
 /// instead of accepting the narration as a final answer. Narrated
 /// approval is never treated as approval (SEC-5).
-fn narrates_approval(content: &str) -> bool {
+fn narrates_approval(content: &str, network_tools_available: bool) -> bool {
     let lower = content.to_ascii_lowercase();
-    [
+    // Strong approval narration/invention: always a nudge, whatever
+    // tools are advertised.
+    let strong = [
         "awaiting approval",
         "approval needed",
         "approval required",
@@ -393,9 +395,123 @@ fn narrates_approval(content: &str) -> bool {
         "perlu approval",
         "minta approval",
         "silakan approve",
+        "minta persetujuan",
+        "perlu persetujuan",
+        "menunggu persetujuan",
+        "awaiting your permission",
+        "awaiting your confirmation",
+        "need your permission",
+        "need your confirmation",
     ]
     .iter()
-    .any(|p| lower.contains(p))
+    .any(|p| lower.contains(p));
+    if strong {
+        return true;
+    }
+    // Broader permission questions ("may I…?", "boleh saya…?",
+    // "minta izin…") only count when network tools are actually
+    // advertised: that is the double-approval shape where the model
+    // asks in text instead of emitting the call the gate would
+    // approve. Without network tools the same words can be a
+    // legitimate clarifying question in a local/learn task.
+    network_tools_available
+        && [
+            "may i ",
+            "shall i ",
+            "can i proceed",
+            "can i run",
+            "can i scan",
+            "can i test",
+            "can i continue",
+            "could i proceed",
+            "should i proceed",
+            "should i run",
+            "should i scan",
+            "should i continue",
+            "do you want me to",
+            "would you like me to",
+            "permission to proceed",
+            "permission to run",
+            "permission to scan",
+            "permission to test",
+            "your permission",
+            "please confirm",
+            "confirm before i",
+            "before i proceed",
+            "before i run",
+            "before i scan",
+            "do you agree",
+            "minta izin",
+            "mohon izin",
+            "perlu izin",
+            "menunggu izin",
+            "izin untuk",
+            "boleh saya",
+            "bolehkah",
+            "apakah boleh",
+            "boleh lanjut",
+            "izin lanjut",
+            "silakan konfirmasi",
+            "minta konfirmasi",
+            "perlu konfirmasi",
+            "menunggu konfirmasi",
+            "konfirmasi dulu",
+            "apakah saya lanjut",
+            "mau saya lanjutkan",
+            "apakah anda setuju",
+            "anda setuju",
+            "setuju saya lanjut",
+        ]
+        .iter()
+        .any(|p| lower.contains(p))
+}
+
+/// True when any advertised tool can touch the network (name-based,
+/// deterministic; the gate remains the enforcement point).
+fn has_network_tool(tool_schemas: &[ToolSchema]) -> bool {
+    const NETWORK_MARKERS: &[&str] = &[
+        "http",
+        "probe",
+        "scan",
+        "crawl",
+        "discover",
+        "enum",
+        "fingerprint",
+        "archive",
+        "cert_",
+        "dns_",
+        "js_analyze",
+        "reflection",
+        "arjun",
+        "waymore",
+        "naabu",
+        "whatweb",
+        "dalfox",
+        "nuclei",
+        "ffuf",
+        "katana",
+        "subfinder",
+        "nmap",
+        "idor",
+        "sqli",
+        "xss",
+        "ssrf",
+        "ssti",
+        "jwt",
+        "lfi",
+        "upload",
+        "auth_login",
+        "browser_visit",
+        "amass",
+        "puredns",
+        "s3scanner",
+        "interactsh",
+        "nomore403",
+        "trufflehog",
+    ];
+    tool_schemas
+        .iter()
+        .any(|s| NETWORK_MARKERS.iter().any(|m| s.name.contains(m)))
 }
 
 /// Engage goal detection: a flag-shaped token in model text or tool
@@ -1447,7 +1563,8 @@ impl<'a> Agent<'a> {
         .with_guided_synthesis(guided)
         .with_resume_context(self.config.resume_context.clone())
         .with_memory_context(self.config.memory_context.clone())
-        .with_engage_slim(self.config.engage);
+        .with_engage_slim(self.config.engage)
+        .with_reply_prompt(prompt);
         let mut memory = WorkingMemory {
             classification: classification.category.clone(),
             checklist: vec![
@@ -2004,7 +2121,7 @@ impl<'a> Agent<'a> {
                 && !final_only
                 && !tool_schemas.is_empty()
                 && narration_nudges < 2
-                && narrates_approval(&outcome.content)
+                && narrates_approval(&outcome.content, has_network_tool(&tool_schemas))
             {
                 // Approval narration is not a final answer and never
                 // an approval: correct once/twice with a required
@@ -2019,8 +2136,15 @@ impl<'a> Agent<'a> {
                     tool_calls: Vec::new(),
                 });
                 pending_nudge = Some(
-                    "You described an approval instead of emitting a tool call. Approvals are handled by the RustySec engine: emit the typed tool call now and the operator will be asked through the approval gate if one is required. Never ask for, wait for, or invent approval in text.".into(),
+                    if rustysec_context::detect_prompt_language(prompt)
+                        == rustysec_context::PromptLanguage::Indonesian
+                    {
+                        "Kamu meminta izin/approval lewat teks, bukan mengeluarkan tool call. Approval ditangani engine RustySec: keluarkan typed tool call sekarang dan operator akan ditanya lewat approval gate bila diperlukan. Jangan meminta, menunggu, atau mengarang approval/izin di teks. Balas dalam Bahasa Indonesia.".into()
+                    } else {
+                        "You described an approval instead of emitting a tool call. Approvals are handled by the RustySec engine: emit the typed tool call now and the operator will be asked through the approval gate if one is required. Never ask for, wait for, or invent approval in text.".into()
+                    },
                 );
+                require_tool_next = true;
                 continue 'outer;
             }
             if outcome.tool_calls.is_empty()
@@ -3367,11 +3491,31 @@ mod tests {
 
     #[test]
     fn narration_and_action_detection() {
-        assert!(narrates_approval("Awaiting approval to run ffuf"));
+        assert!(narrates_approval("Awaiting approval to run ffuf", false));
         assert!(narrates_approval(
-            "Approved. Proceed with the described call"
+            "Approved. Proceed with the described call",
+            false
         ));
-        assert!(!narrates_approval("The scope was approved by the program."));
+        assert!(!narrates_approval(
+            "The scope was approved by the program.",
+            true
+        ));
+        // Broad permission questions: double-approval shape only
+        // when network tools are advertised.
+        for text in [
+            "May I run http_request against the target?",
+            "Shall I proceed with the scan?",
+            "Boleh saya lanjut scan target ini?",
+            "Saya minta izin dulu sebelum menjalankan probe.",
+            "Please confirm before I run nuclei.",
+        ] {
+            assert!(narrates_approval(text, true), "{text}");
+            assert!(!narrates_approval(text, false), "{text}");
+        }
+        assert!(!narrates_approval(
+            "Found 3 parameterized endpoints; next step is a benign marker probe.",
+            true
+        ));
         let c = classify_rules("Target: http://127.0.0.1:18080 find the flag", Mode::Lab);
         assert!(action_shaped(
             "Target: http://127.0.0.1:18080 find the flag",

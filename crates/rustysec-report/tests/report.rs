@@ -1,7 +1,7 @@
 //! Phase 8 golden / hostile / redaction / scale tests (plan §11).
 use rustysec_report::model::*;
 use rustysec_report::render::{escape_csv_cell, redaction_gate, render};
-use rustysec_storage::FindingRow;
+use rustysec_storage::{FindingRow, SessionRow};
 use std::collections::BTreeMap;
 
 fn row(id: &str, title: &str, severity: &str, status: &str, asset: &str) -> FindingRow {
@@ -322,4 +322,54 @@ fn determinism_and_cap_disclosed() {
     assert_eq!(report.total_matching, 5000);
     let md = render(&report, ReportFormat::Markdown);
     assert!(md.contains("truncated"));
+}
+
+#[test]
+fn mode_and_sessions_consistent_without_explicit_mode() {
+    let session = SessionRow {
+        id: "sess_1".into(),
+        created_at: "2026-12-10T00:00:00Z".into(),
+        updated_at: "2026-12-10T01:00:00Z".into(),
+        mode: "bug-bounty".into(),
+        autonomy: "assisted".into(),
+        status: "closed".into(),
+        scope_hash: None,
+        project_id: None,
+        title: None,
+        transcript_mode: "summary".into(),
+        archived: false,
+        task_count: 1,
+        findings_count: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+    };
+    let report = assemble(
+        ReportData {
+            sessions: vec![session],
+            tools: vec![ToolMethod {
+                name: "http_request".into(),
+                runs: 3,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        &ReportOptions {
+            generated_at: "2026-12-10T02:00:00Z".into(),
+            ..Default::default()
+        },
+    );
+    assert_eq!(report.engagement.mode.as_deref(), Some("bug-bounty"));
+    assert_eq!(report.methodology.sessions, vec!["sess_1".to_string()]);
+    let md = render(&report, ReportFormat::Markdown);
+    assert!(!md.contains("unspecified"), "{md}");
+    let recon = report
+        .coverage
+        .phases
+        .iter()
+        .find(|p| p.phase == "recon")
+        .unwrap();
+    assert!(
+        recon.covered && recon.evidence.contains("http_request×3"),
+        "{recon:?}"
+    );
 }

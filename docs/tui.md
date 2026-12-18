@@ -27,15 +27,18 @@ cargo build --release --no-default-features    # TUI-free minimal build
 |---|--------|----------------|---------|
 | 1 | Dashboard / Usage | `usage` / `findings coverage` / `findings prioritize` | Guided first run inside the existing Provider/Scope/Overview panels (Enter opens the next step; Budget/Tools/Engagement detail hidden until setup is done), latest session/task vs caps, all-time separate, phase gauges, cache, recent sessions, findings counts, deterministic coverage gaps + top prioritized next steps |
 | 2 | Agent | `chat` / `scan --tool` / `audit --tool` | Persistent safety banner (program/mode/scope/research headers/network state); live chat prompt with [TYPING]/[NAVIGATION] focus; web scan/local audit forms; conversation pane (user/assistant + envelope cards only), separate stats pane, Ctrl-O task details, cancellation |
-| 3 | Sessions | `session list/show/resume/rename/archive/delete/export` | `R` resume into Agent, `e` rename, `A` archive/unarchive, `D` delete (confirm modal), `x` export bundle (0600) |
-| 4 | Findings | `findings list/show/status/validate/prioritize/coverage/export` | Knowledge CWE/CVE mapping + priority score/next step in detail; `t` status change (Tab cycles), `v` validate (intrusive confirm modal = approve-each), `x` export JSON (0600) |
-| 5 | Tools | `tools doctor` | 37 adapters (detection + version probes, lazy on first entry) + built-in fs/git tools; `r` re-probes |
+| 3 | Sessions | `session list/show/resume/rename/archive/delete/export` | Auto-refreshes on entry and after an Agent task finishes/fails; `R` resume into Agent, `e` rename, `A` archive/unarchive, `D` delete (confirm modal), `x` export bundle (0600) |
+| 4 | Findings | `findings list/show/status/validate/prioritize/coverage/export` | Candidates section below the list (hypothesis/signal state, class, signal, next step — not findings yet, proof required); knowledge CWE/CVE mapping + priority score/next step in detail; `t` status change (Tab cycles), `v` validate (intrusive confirm modal = approve-each), `x` export JSON (0600) |
+| 5 | Tools | `tools doctor` | Grouped READY (built-in + installed external) first, OPTIONAL missing below; beginner recommendation: install httpx, katana, nuclei first (never auto-installed); 37 adapters (detection + version probes, lazy on first entry) + built-in fs/git tools; `r` re-probes |
 | 8 | Auth | `auth list/show/forget` | Profiles label/kind/expiry/hosts only (values never rendered); `D` forget (destructive confirm); add via CLI `auth add` (material never typed into the TUI) |
 | 6 | Scope | scope matcher via `scan` validation | Read-only viewer + test-target input using the gate's matcher; `s` opens Scope Setup (staged form, preview + diff, backup before save) |
 | 7 | Report | `report` | Deterministic preview via rustysec-report; `t` type, `f` format, `x` export (Phase 8 path: atomic 0600, audit event, redaction gate blocks) |
 | 9 | Engage | `graph chains\|prioritize`, `intent approve\|skip`, `engagement pushback\|deep-coverage` | Coverage matrix summary, budget gauge, proof/chain counts, prioritized intent queue with transparent scores; bb-methodology header (engagement_type, define/select/route, phase + asset phases, effort guidance, interest pause, rotation prompts, negatives), Wave F pushback/deep-coverage state, triage gate verdicts, honest manual/gap coverage line; `Enter` proof viewer, `A` approve / `S` skip intent, `c`/`x`/`l` interest-pause decision, `p` pushback plan, `D` deep-coverage offer/accept, `X` decline (all confirm modal; intrusive still approve-each), `[`/`]` switch engagement |
 
-Data loads on entry and on `r` refresh only. There is no polling
+Data loads on entry and on `r` refresh only (Sessions also
+auto-refresh after an Agent task finishes/fails). When model
+pricing is not configured, every cost surface reads
+`cost n/a (pricing not configured)` instead of `$0`. There is no polling
 timer; an idle TUI consumes ~0 CPU and stays quiet over SSH.
 Actions are unavailable while an agent task is running (browsing
 stays available); destructive confirms reuse the approval-modal
@@ -53,8 +56,18 @@ are ready (and no history exists yet) the Budget, Tools, and Engagement
 panels stay hidden so the screen stays quiet. `Enter` opens the next
 incomplete step; completing
 provider setup chains to scope setup for a new user, and completing
-scope setup opens Agent with an editable example prompt derived from
-the scope allowlist. Nothing is sent automatically. Existing users
+scope setup opens Agent with an example prompt derived from the
+scope allowlist shown as a **placeholder only** (never actual input
+text; Enter on the empty box sends nothing). If a scope file was
+found nearby but is not active, the Scope panel says so plainly:
+**Enter** (on the onboarding Scope step) or **`e`** activates it for
+the next submit, while **`s`** still means Scope Setup
+(create/edit). A found scope is never auto-activated or enforced
+before that explicit action. Provider Setup step 1 offers presets —
+**Alt+1** Groq, **Alt+2** OpenAI, **Alt+3** OpenRouter, **Alt+4**
+Ollama (local), Shift-Tab cycles — which fill only the endpoint
+(plus a recommended-model note/preselection); you still supply the
+key and pick the model. Existing users
 with sessions are not redirected when they later edit provider/scope.
 Empty screens name the next step instead of only saying “none”.
 
@@ -90,9 +103,12 @@ Empty screens name the next step instead of only saying “none”.
   Session/classification/routing/context/usage/termination
   metadata never enters the conversation; `Ctrl-O` swaps the
   stats pane for the bounded task-detail log and back. The
-  message input is always visible at the bottom with a
-  placeholder when empty; typed text appears there (horizontally
-  scrolled to the cursor) before `Enter` sends it. Streaming
+  message input is always visible at the bottom with the example
+  prompt as a placeholder when empty (placeholder text is never
+  sent); typed text appears there (horizontally scrolled to the
+  cursor) before `Enter` sends it. Readline-style editing:
+  `Ctrl-A`/`Ctrl-E` start/end, `Ctrl-U` delete before cursor,
+  `Ctrl-K` delete after cursor. Streaming
   assistant text is coalesced before redraw and wraps to the
   conversation width. Raw tool output never reaches the TUI.
 - Cancellation: first `Esc`/`Ctrl-C` cancels the running task
@@ -123,6 +139,9 @@ Empty screens name the next step instead of only saying “none”.
 | `t` / `f` / `x` | Report type / format / export (Report screen) |
 | `R` / `e` / `A` / `D` / `x` | Sessions: resume / rename / archive / delete / export |
 | `s` | Scope Setup (Dashboard/Scope/Agent navigation); approval modal only: session approval |
+| `e` | Dashboard/Scope: activate a found-but-inactive scope file (Enter on the onboarding Scope step does the same) |
+| `Alt+1`–`Alt+4` / Shift-Tab | Provider Setup step 1: Groq / OpenAI / OpenRouter / Ollama preset (endpoint only) |
+| `Ctrl-A`/`Ctrl-E`/`Ctrl-U`/`Ctrl-K` | Agent input: start / end / delete before cursor / delete after cursor |
 | `w` / `a` | Agent (nav): web scan form / local audit form |
 | `t` / `v` / `x` | Findings: status / validate (confirm) / export |
 | `D` | Auth: forget profile (confirm) |
@@ -150,7 +169,10 @@ verdict with meaning, cache status, and session/budget figures. Interaction rule
 
 - Focus starts on **Deny**; there is no default-approve path.
 - Decision keys arm **300 ms** after the modal opens; earlier
-  keystrokes (type-ahead, repeats) are discarded.
+  keystrokes (type-ahead, repeats) are discarded. After a decision,
+  repeated `y`/`s`/`n`/`a` keys are drained for 300 ms so they
+  cannot leak into the screen underneath (e.g. `s` opening Scope
+  Setup or `a` an audit form).
 - `y` approve once · `s` approve class+target for the session
   (only when offered; intrusive/filesystem-write never offer it) ·
   `n`/`Esc` deny · `a` abort task · `v` full-args view (`j`/`k`
@@ -164,6 +186,16 @@ verdict with meaning, cache status, and session/budget figures. Interaction rule
   UI channel closes, the gate denies (fail-closed).
 - Audit events are the gate's, identical to the CLI prompt path
   (asserted by test against a direct handler).
+
+Scope Setup shows only the current step's validation errors (the
+empty allowlist is a step-2 matter, not a step-1 error). Step 3
+explains that an empty risk-class selection means **all** classes
+are allowed by scope — approvals, scope, and rate limits still
+apply; it is not auto-approve — and offers presets while the risk
+list is focused: `1` safe (read-only + network-passive), `2`
+standard (+ network-active), `3` all, `0` clear. Step 4 headers
+and User-Agent are labeled **optional**: leave them blank unless
+the program requires a research header.
 
 ## Config
 

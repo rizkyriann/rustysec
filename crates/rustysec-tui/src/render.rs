@@ -3,7 +3,10 @@
 //! reaches a cell (§8.3). Severity/status always render as text
 //! labels, never color alone (D9-8).
 
-use crate::app::{App, ApprovalChoice, FINDING_STATUSES, FormKind, Screen, tab_label};
+use crate::app::{
+    App, ApprovalChoice, FINDING_STATUSES, FormKind, PROVIDER_PRESETS, Screen, tab_label,
+};
+use crate::data::cost_label;
 use crate::sanitize::{sanitize_line, sanitize_text};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -124,7 +127,7 @@ fn footer_text(app: &App) -> String {
                 .to_string(),
             3 => " Scope Setup step 3/5: rate, then Tab to risk classes (↑↓ + Space; none = all) · Ctrl-N next · Esc back"
                 .to_string(),
-            4 => " Scope Setup step 4/5: headers \"Name: value\" per line · Tab to User-Agent · Ctrl-N preview · Esc back"
+            4 => " Scope Setup step 4/5: headers optional (only if program requires) · Tab to User-Agent (optional) · Ctrl-N preview · Esc back"
                 .to_string(),
             _ => " Scope Setup step 5/5: j/k scroll preview+diff · Enter save (backup + atomic 0600) · Esc back"
                 .to_string(),
@@ -135,7 +138,7 @@ fn footer_text(app: &App) -> String {
             " Provider Setup step 2/2: type to filter · ↑↓ choose · Tab manual/list · Enter/Ctrl-S save model for all tiers · Esc back"
                 .to_string()
         } else {
-            " Provider Setup step 1/2: Tab/↑↓ field · Enter/Ctrl-T fetch models · F2 show/hide key · Ctrl-D remove saved key · Esc cancel"
+            " Provider Setup step 1/2: Alt+1-4 / Shift-Tab preset · Tab/↑↓ field · Enter/Ctrl-T fetch models · F2 show/hide key · Esc cancel"
                 .to_string()
         };
     }
@@ -145,7 +148,7 @@ fn footer_text(app: &App) -> String {
     if app.input_active() {
         return match app.screen {
             Screen::Agent => {
-                " TYPING: Enter send · Esc navigation (w web scan · a local audit · s scope setup) · Ctrl-O details · Ctrl-C quit"
+                " TYPING: Enter send · Esc navigation · Ctrl-A/E start/end · Ctrl-U/K delete before/after · Ctrl-O details · Ctrl-C quit"
                     .to_string()
             }
             Screen::Scope => " Enter test target · Esc back · Ctrl-C quit".to_string(),
@@ -165,8 +168,22 @@ fn footer_text(app: &App) -> String {
         format!(" · filter: {}", sanitize_line(&app.filter))
     };
     let actions = match app.screen {
-        Screen::Dashboard => " · Enter next step · p provider · s scope",
-        Screen::Scope => " · s scope setup · Enter/i test target",
+        Screen::Dashboard => {
+            if app.scope.is_none() && app.inactive_scope_path.is_some() && app.provider_ready() {
+                " · Enter/e use found scope · p provider · s scope setup"
+            } else if app.scope.is_none() && app.inactive_scope_path.is_some() {
+                " · Enter provider first · e use found scope · s scope setup"
+            } else {
+                " · Enter next step · p provider · s scope"
+            }
+        }
+        Screen::Scope => {
+            if app.scope.is_none() && app.inactive_scope_path.is_some() {
+                " · e use found scope · s scope setup · Enter/i test target"
+            } else {
+                " · s scope setup · Enter/i test target"
+            }
+        }
         Screen::Sessions => " · R resume e rename A archive D delete x export",
         Screen::Findings => " · t status v validate x export",
         Screen::Auth => " · D forget (add via CLI auth add)",
@@ -728,10 +745,20 @@ fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<L
                     ));
                 }
                 OnboardingStep::Scope => {
-                    guidance.extend(wrap_lines(
-                        "next: press s (or Enter) in the Scope panel above — create scope.toml; network stays blocked until then.",
-                        inner_w,
-                    ));
+                    if let Some(path) = &app.inactive_scope_path {
+                        guidance.extend(wrap_lines(
+                            &format!(
+                                "next: found scope {} is inactive — Enter/e activates it; s creates/edits instead. Network stays blocked until activated.",
+                                sanitize_line(path)
+                            ),
+                            inner_w,
+                        ));
+                    } else {
+                        guidance.extend(wrap_lines(
+                            "next: press s (or Enter) in the Scope panel above — create scope.toml; network stays blocked until then.",
+                            inner_w,
+                        ));
+                    }
                     guidance.extend(wrap_lines(
                         "browsing is offline and spends zero tokens",
                         inner_w,
@@ -739,7 +766,7 @@ fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<L
                 }
                 OnboardingStep::FirstTarget => {
                     guidance.extend(wrap_lines(
-                        "next: Enter opens Agent with an editable example prompt. Nothing is sent automatically.",
+                        "next: Enter opens Agent; the example is a placeholder only. Nothing is sent automatically.",
                         inner_w,
                     ));
                     guidance.extend(wrap_lines(
@@ -765,8 +792,13 @@ fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<L
                 ));
                 guidance.extend(wrap_lines(
                     &format!(
-                        "{} Scope — authorized targets in scope.toml (s)",
-                        mark(app.scope_ready())
+                        "{} Scope — authorized targets in scope.toml ({})",
+                        mark(app.scope_ready()),
+                        if app.inactive_scope_path.is_some() {
+                            "e use found / s edit"
+                        } else {
+                            "s"
+                        }
                     ),
                     inner_w,
                 ));
@@ -825,9 +857,11 @@ fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<L
                 )));
                 // Cost rides the all-time line when it fits, so
                 // compact panels still show it exactly once.
+                // Unconfigured pricing always reads `cost n/a`.
+                let cost = cost_label(d.pricing_configured, d.all_time_cost_usd, 4);
                 let all_time_with_cost = format!(
-                    "all-time (not vs caps): calls={} · est. cost ${:.4}",
-                    d.all_time_calls, d.all_time_cost_usd
+                    "all-time (not vs caps): calls={} · {cost}",
+                    d.all_time_calls
                 );
                 let cost_on_all_time = all_time_with_cost.chars().count() <= inner_w;
                 lines.push(line(if cost_on_all_time {
@@ -842,19 +876,16 @@ fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<L
                     )
                 } else {
                     format!(
-                        "in={} out={} cached={} est ${:.4}",
-                        d.all_time_input, d.all_time_output, d.all_time_cached, d.all_time_cost_usd
+                        "in={} out={} cached={} {cost}",
+                        d.all_time_input, d.all_time_output, d.all_time_cached
                     )
                 };
                 // Very large totals: drop cached before the cost
-                // figure gets clipped.
+                // label gets clipped.
                 lines.push(line(if io_line.chars().count() <= inner_w {
                     io_line
                 } else {
-                    format!(
-                        "in={} out={} est ${:.4}",
-                        d.all_time_input, d.all_time_output, d.all_time_cost_usd
-                    )
+                    format!("in={} out={} {cost}", d.all_time_input, d.all_time_output)
                 }));
                 if inner_h > lines.len() {
                     lines.push(line(format!(
@@ -1216,9 +1247,10 @@ fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<L
                     .collect();
                 let mut lines = vec![
                     line(format!(
-                        "external ready {}/{} · built-in {built_in}",
+                        "READY external {}/{} · built-in {built_in} · OPTIONAL missing {}",
                         ready.len(),
-                        external.len()
+                        external.len(),
+                        missing.len()
                     )),
                     line(format!(
                         "missing: {}",
@@ -1229,7 +1261,11 @@ fn dash_panel_content(app: &App, panel: DashPanel, area: Rect) -> (String, Vec<L
                         }
                     )),
                 ];
-                if inner_h > 2 && !ready.is_empty() {
+                if inner_h > 2 && !missing.is_empty() {
+                    lines.push(line(
+                        "beginner first installs: httpx, katana, nuclei (Tools 5)".to_string(),
+                    ));
+                } else if inner_h > 2 && !ready.is_empty() {
                     lines.push(line(format!(
                         "ready: {}",
                         join_fit(&ready, inner_w.saturating_sub(7))
@@ -1335,6 +1371,30 @@ fn draw_scope_panel(frame: &mut Frame, app: &App, area: Rect) {
                     }
                 ),
                 "done · s edits with preview + diff before save".to_string(),
+            ]
+            .iter()
+            .flat_map(|t| wrap_lines(t, inner_w))
+            .collect(),
+        ),
+        None if app.inactive_scope_path.is_some() => (
+            if app.provider_ready() {
+                "Scope found — inactive (Enter/e use · s setup)"
+            } else {
+                "Scope found — inactive (e use · s setup)"
+            },
+            [
+                format!(
+                    "Found {} but it is NOT active or enforced yet.",
+                    sanitize_line(app.inactive_scope_path.as_deref().unwrap_or(""))
+                ),
+                if app.provider_ready() {
+                    "Enter/e activates it for the next submit · s creates/edits instead."
+                } else {
+                    "e activates it for the next submit · s creates/edits instead."
+                }
+                .to_string(),
+                "Check it is your authorized scope. Scope is enforcement, not legal permission."
+                    .to_string(),
             ]
             .iter()
             .flat_map(|t| wrap_lines(t, inner_w))
@@ -1641,8 +1701,8 @@ fn draw_agent_stats(frame: &mut Frame, app: &App, area: Rect, compact: bool) {
                 app.header.budget_task, app.header.budget_session
             )),
             Line::from(format!(
-                "{last} · est. cost ${:.6} · Ctrl-O details",
-                app.last_cost_usd
+                "{last} · {} · Ctrl-O details",
+                cost_label(app.last_pricing_configured, app.last_cost_usd, 6)
             )),
             Line::from(format!(
                 "session {} · {}",
@@ -1691,7 +1751,11 @@ fn draw_agent_stats(frame: &mut Frame, app: &App, area: Rect, compact: bool) {
                 gauge(session_used, app.header.budget_session, 10)
             )),
             Line::from(last),
-            Line::from(format!("est. cost ${:.6}", app.last_cost_usd)),
+            Line::from(cost_label(
+                app.last_pricing_configured,
+                app.last_cost_usd,
+                6,
+            )),
         ];
         if let (Some(segments), Some(est)) = (app.context_segments, app.context_est_tokens) {
             lines.push(Line::from(format!("context {segments} seg · ~{est} tok")));
@@ -1882,7 +1946,10 @@ fn draw_agent(frame: &mut Frame, app: &App, area: Rect) {
             ))),
             OnboardingStep::FirstTarget | OnboardingStep::Done if app.agent_prompt.is_empty() => {
                 for wrapped in wrap_conversation_line(
-                    &format!("Example (editable, not sent): {}", app.example_prompt()),
+                    &format!(
+                        "Example placeholder (not input, not sent): {}",
+                        app.example_prompt()
+                    ),
                     inner_w,
                 ) {
                     lines.push(Line::from(Span::styled(wrapped, app.theme.dim)));
@@ -1945,11 +2012,14 @@ fn draw_agent(frame: &mut Frame, app: &App, area: Rect) {
         Line::from(vec![
             Span::styled("> ", app.theme.title),
             Span::styled(
-                if prompt_focused {
-                    "Type here. Example: Recon the in-scope target and ask before active testing…"
-                } else {
-                    "Keys are shortcuts now. Press i or Enter, then type your message…"
-                },
+                fit(
+                    &if prompt_focused {
+                        format!("Example (placeholder, not sent): {}", app.example_prompt())
+                    } else {
+                        format!("Press i/Enter to type. Example: {}", app.example_prompt())
+                    },
+                    text_width,
+                ),
                 app.theme.dim,
             ),
         ])
@@ -2101,8 +2171,57 @@ fn draw_sessions(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
+/// Candidates section under the findings list: hypotheses/signals
+/// that are not findings yet, with state/class/signal/next step.
+fn draw_candidates(frame: &mut Frame, app: &App, area: Rect) {
+    let inner_w = area.width.saturating_sub(2) as usize;
+    let mut lines: Vec<Line> = Vec::new();
+    if app.candidates.is_empty() {
+        lines.push(Line::from(
+            "none yet — suspicious signals appear here as candidates before they can become findings",
+        ));
+    } else {
+        for candidate in &app.candidates {
+            lines.push(Line::from(fit(
+                &format!(
+                    "{} [{} / {}] {} — signal: {} · next: {}",
+                    sanitize_line(&candidate.id),
+                    sanitize_line(&candidate.state),
+                    sanitize_line(&candidate.class),
+                    sanitize_line(&candidate.title),
+                    sanitize_line(&candidate.signal),
+                    sanitize_line(&candidate.next_step)
+                ),
+                inner_w,
+            )));
+        }
+    }
+    draw_lines(
+        frame,
+        app,
+        area,
+        &format!(
+            "Candidates — not findings yet ({}; proof required)",
+            app.candidates.len()
+        ),
+        lines,
+        0,
+    );
+}
+
 fn draw_findings(frame: &mut Frame, app: &App, area: Rect) {
     let (list_area, detail_area) = list_detail_areas(area, app.detail_open);
+    // Findings list on top, candidates section below it.
+    let (findings_area, candidates_area) = if list_area.height >= 10 {
+        let candidates_h = (list_area.height / 3).clamp(4, 8);
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(3), Constraint::Length(candidates_h)])
+            .split(list_area);
+        (chunks[0], Some(chunks[1]))
+    } else {
+        (list_area, None)
+    };
     if detail_area != Some(area) || !app.detail_open {
         let rows: Vec<Line> = app
             .filtered_findings()
@@ -2132,7 +2251,7 @@ fn draw_findings(frame: &mut Frame, app: &App, area: Rect) {
             draw_lines(
                 frame,
                 app,
-                list_area,
+                findings_area,
                 &title,
                 if app.findings.is_empty() {
                     vec![
@@ -2152,12 +2271,17 @@ fn draw_findings(frame: &mut Frame, app: &App, area: Rect) {
             draw_list(
                 frame,
                 app,
-                list_area,
+                findings_area,
                 &title,
                 rows,
                 app.selected[Screen::Findings.index()],
             );
         }
+    }
+    if (detail_area != Some(area) || !app.detail_open)
+        && let Some(candidates_area) = candidates_area
+    {
+        draw_candidates(frame, app, candidates_area);
     }
     if let Some(detail) = detail_area
         && app.detail_open
@@ -2287,13 +2411,57 @@ fn draw_tools(frame: &mut Frame, app: &App, area: Rect) {
         ),
         Some(tools) => {
             if detail_area != Some(area) || !app.detail_open {
+                // Grouped: ready (built-in + installed) first,
+                // optional missing second (filtered_tools order).
+                let ready = tools.iter().filter(|t| t.available).count();
+                let built_in = tools.iter().filter(|t| t.binary == "built-in").count();
+                let missing = tools.len() - ready;
+                let (summary_area, tools_area) = if list_area.height >= 12 {
+                    let chunks = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([Constraint::Length(5), Constraint::Min(3)])
+                        .split(list_area);
+                    (Some(chunks[0]), chunks[1])
+                } else {
+                    (None, list_area)
+                };
+                if let Some(summary_area) = summary_area {
+                    draw_lines(
+                        frame,
+                        app,
+                        summary_area,
+                        "Tools — ready vs optional",
+                        vec![
+                            Line::from(format!(
+                                "READY: {ready} (built-in {built_in} + installed external {}) · OPTIONAL MISSING: {missing}",
+                                ready - built_in.min(ready)
+                            )),
+                            Line::from(
+                                "Beginner recommendation: install httpx, katana, and nuclei first — they cover probing, crawling, and template checks.",
+                            ),
+                            Line::from(
+                                "Missing optional tools are okay and never auto-installed; built-ins keep working.",
+                            ),
+                        ],
+                        0,
+                    );
+                }
                 let rows: Vec<Line> = app
                     .filtered_tools()
                     .iter()
                     .map(|&i| {
                         let t = &tools[i];
                         Line::from(format!(
-                            "{:<16} {:<10} {:<16} {:<16} {}",
+                            "{:<16} {:<16} {:<10} {:<16} {:<16} {}",
+                            if t.available {
+                                if t.binary == "built-in" {
+                                    "READY built-in"
+                                } else {
+                                    "READY installed"
+                                }
+                            } else {
+                                "OPTIONAL missing"
+                            },
                             sanitize_line(&t.tool),
                             sanitize_line(&t.binary),
                             sanitize_line(&t.risk_class),
@@ -2306,7 +2474,7 @@ fn draw_tools(frame: &mut Frame, app: &App, area: Rect) {
                     draw_lines(
                         frame,
                         app,
-                        list_area,
+                        tools_area,
                         "Tools doctor (r re-probe, Enter detail)",
                         vec![
                             Line::from("No tools match this filter — press Esc to clear it."),
@@ -2320,8 +2488,8 @@ fn draw_tools(frame: &mut Frame, app: &App, area: Rect) {
                     draw_list(
                         frame,
                         app,
-                        list_area,
-                        "Tools doctor (r re-probe, Enter detail)",
+                        tools_area,
+                        "Tools doctor — READY first, OPTIONAL missing below (r re-probe, Enter detail)",
                         rows,
                         app.selected[Screen::Tools.index()],
                     );
@@ -2358,6 +2526,15 @@ fn draw_scope(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines: Vec<Line> = Vec::new();
     match &app.scope {
         None => {
+            if let Some(path) = &app.inactive_scope_path {
+                lines.push(Line::from(format!(
+                    "Found scope {} — inactive, not enforced yet.",
+                    sanitize_line(path)
+                )));
+                lines.push(Line::from(
+                    "Press e to activate it for the next submit, or s to create/edit a scope instead.",
+                ));
+            }
             lines.push(Line::from("No scope file loaded (--scope, [scope] scope_file, or security.default_scope_path)."));
             lines.push(Line::from(
                 "Network-active work without a declared scope is blocked by the gate.",
@@ -2548,9 +2725,11 @@ fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
         Line::from("START HERE: Dashboard Enter follows 1 Provider → 2 Scope → 3 First target."),
         Line::from("s always means Scope Setup, except inside the approval modal (s = session)."),
         Line::from(
+            "Found scope inactive: Enter/e activates, s setup. Example = placeholder; Ctrl-A/E/U/K edit.",
+        ),
+        Line::from(
             "Agent input: [TYPING] letters go to the message; [NAVIGATION] letters are shortcuts.",
         ),
-        Line::from(""),
         Line::from("1-9 / Tab / Shift-Tab   switch screen (incl. Auth, Engage)"),
         Line::from("j/k, arrows             move / scroll"),
         Line::from("d/u, PgUp/PgDn          page down/up"),
@@ -2560,9 +2739,7 @@ fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
         Line::from("Esc                     back one level"),
         Line::from("r                       refresh (no polling); spinner = task/action running"),
         Line::from("t / f / x               report type / format / export (Report)"),
-        Line::from(
-            "Agent: i/Enter type · Enter send · Esc navigation · w web scan · a local audit · s Scope Setup · Ctrl-O details/stats",
-        ),
+        Line::from("Agent: i/Enter type/send · Esc nav · w web scan · a audit · s scope · Ctrl-O"),
         Line::from("Sessions: R resume e rename A archive D delete x export"),
         Line::from("Findings: t status (Tab cycle) v validate (confirm) x export json"),
         Line::from("Auth: labels/expiry only; D forget (confirm); add via CLI `auth add`"),
@@ -2571,26 +2748,23 @@ fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
             "        A approve intent S skip (confirm; intrusive still approve-each); [ ] switch engagement",
         ),
         Line::from(
-            "        c/x/l interest pause continue/skip/later; p pushback; D deep-coverage; X decline (confirm)",
+            "        c/x/l interest pause; p pushback; D deep-coverage; X decline (confirm)",
         ),
         Line::from(
             "Web scan form (w): no tools selected = default pipeline; Tab tools -> auth label",
         ),
-        Line::from(
-            "Dashboard: Enter next step · p Provider Setup (endpoint+key masked, fetch/pick model)",
-        ),
+        Line::from("Dashboard: Enter next/activate found scope · e use found · p Provider Setup"),
+        Line::from("Provider presets: Alt+1 Groq Alt+2 OpenAI Alt+3 OpenRouter Alt+4 Ollama"),
         Line::from(
             "Dashboard/Scope/Agent: s Scope Setup (5 steps, preview+diff, Enter save, Esc back)",
         ),
         Line::from("Esc/Ctrl-C              cancel running task; again to exit"),
         Line::from(format!("{q}                       quit (idle)")),
         Line::from("Ctrl-C                  quit (idle); cancel task; deny in modal"),
-        Line::from(""),
         Line::from("Approval modal (fixed keys, not rebindable):"),
         Line::from("  y once · s session (only if offered) · n/Esc deny · a abort · v full args"),
         Line::from("  Enter/Space never approve; paste and mouse cannot approve;"),
         Line::from("  keys arm 300 ms after the modal opens; focus starts on Deny."),
-        Line::from(""),
         Line::from("Browsing spends zero tokens; provider built only on submit."),
         Line::from(
             "CLI parity: usage / chat / session / findings / tools doctor / report / graph chains|prioritize / intent.",
@@ -2883,12 +3057,33 @@ fn draw_provider_form(frame: &mut Frame, app: &App, area: Rect) {
             ),
             inner_w,
         )));
+        lines.push(Line::from(Span::styled(
+            "Presets (Alt+1..4 or Shift-Tab cycles; fills endpoint only, never a key):",
+            app.theme.title,
+        )));
+        for (i, preset) in PROVIDER_PRESETS.iter().enumerate() {
+            let marker = if form.preset_index() == Some(i) {
+                ">"
+            } else {
+                " "
+            };
+            lines.push(Line::from(fit(
+                &format!(
+                    "{marker} Alt+{} {:<14} {} — {}",
+                    i + 1,
+                    preset.name,
+                    preset.base_url,
+                    preset.note
+                ),
+                inner_w,
+            )));
+        }
         lines.push(Line::from(""));
         lines.push(field_line(0, "endpoint", &sanitize_line(&form.base_url)));
         lines.push(field_line(1, "api key", &key_display));
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            "Tab/↑↓ field · Enter next / fetch models · Ctrl-T fetch models · F2 show/hide key · Ctrl-U clear field",
+            "Alt+1..4 preset · Tab/↑↓ field · Enter next / fetch models · Ctrl-T fetch · F2 show/hide key · Ctrl-U clear",
             app.theme.dim,
         )));
         lines.push(Line::from(Span::styled(
@@ -3167,6 +3362,30 @@ fn draw_scope_form(frame: &mut Frame, app: &App, area: Rect) {
                     lines.push(Line::from(fit(&text, inner_w)));
                 }
             }
+            let selected: Vec<&str> = form
+                .risk
+                .iter()
+                .filter(|(_, on)| *on)
+                .map(|(class, _)| class.as_str())
+                .collect();
+            lines.push(Line::from(Span::styled(
+                fit(
+                    &if selected.is_empty() {
+                        "risk selection empty = ALL classes allowed by scope; approvals, scope, and rate still apply (not auto-approve)".to_string()
+                    } else {
+                        format!(
+                            "risk selection: {} — other classes are blocked by scope; approvals still apply",
+                            selected.join(", ")
+                        )
+                    },
+                    inner_w,
+                ),
+                app.theme.warn,
+            )));
+            lines.push(Line::from(Span::styled(
+                "presets (risk list focused): 1 safe (read-only+passive) · 2 standard (+network-active) · 3 all · 0 clear",
+                app.theme.dim,
+            )));
             lines.push(Line::from(Span::styled(
                 "rate blank = config default · scope can only lower the rate",
                 app.theme.dim,
@@ -3174,17 +3393,21 @@ fn draw_scope_form(frame: &mut Frame, app: &App, area: Rect) {
         }
         4 => {
             lines.push(Line::from(Span::styled(
-                "Step 4/5 — required research headers + User-Agent (engine-injected)",
+                "Step 4/5 — research headers (optional) + User-Agent (optional)",
                 app.theme.title,
+            )));
+            lines.push(Line::from(Span::styled(
+                "Optional: leave blank unless the program requires a research header / User-Agent.",
+                app.theme.dim,
             )));
             multi_lines(
                 &mut lines,
                 0,
-                "headers",
+                "headers (optional)",
                 &form.headers_text,
                 "Name: value per line",
             );
-            field_line(&mut lines, 1, "user-agent", &form.user_agent);
+            field_line(&mut lines, 1, "user-agent (opt)", &form.user_agent);
             lines.push(Line::from(Span::styled(
                 fit("header values never enter the model prompt/envelope/audit (names only) · adapters without a header channel stay unadvertised", inner_w),
                 app.theme.dim,
@@ -3238,20 +3461,23 @@ fn draw_scope_form(frame: &mut Frame, app: &App, area: Rect) {
     }
     // Live validation (steps 1-4; step 5 preview carries its own).
     if form.step < 5 {
-        let validation = form.validation();
-        for error in validation.errors.iter().take(4) {
+        // Only this step's errors: e.g. the empty allowlist
+        // (step 2) must not appear while still on step 1.
+        let errors = form.visible_errors();
+        let warnings = form.visible_warnings();
+        for error in errors.iter().take(4) {
             lines.push(Line::from(Span::styled(
                 fit(&format!("error: {}", sanitize_line(error)), inner_w),
                 app.theme.error,
             )));
         }
-        if validation.errors.len() > 4 {
+        if errors.len() > 4 {
             lines.push(Line::from(Span::styled(
-                format!("(+{} more errors)", validation.errors.len() - 4),
+                format!("(+{} more errors)", errors.len() - 4),
                 app.theme.error,
             )));
         }
-        for warning in validation.warnings.iter().take(2) {
+        for warning in warnings.iter().take(2) {
             lines.push(Line::from(Span::styled(
                 fit(&format!("warning: {}", sanitize_line(warning)), inner_w),
                 app.theme.warn,
