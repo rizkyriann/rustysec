@@ -84,8 +84,9 @@ pub(crate) struct ChatOptions {
     pub(crate) title: Option<String>,
     /// Phase 6: transcript mode override (full|off from flags).
     pub(crate) transcript_mode: Option<String>,
-    /// Phase 6: network work requires a scope (scan); resume without
-    /// a matching scope exits 3 instead of local-only resume.
+    /// Network work requires a scope (scan/engage): prepare_chat
+    /// exits 3 before any provider call when none resolves; resume
+    /// without a matching scope exits 3 instead of local-only resume.
     pub(crate) require_scope: bool,
     /// Phase 10 Wave A operator auth profile label (`--auth`).
     pub(crate) auth_profile: Option<String>,
@@ -4540,6 +4541,22 @@ pub(crate) fn prepare_chat(
         }
         None => None,
     };
+    // Scope-required commands (scan/engage, SEC-1/2): refuse
+    // deterministically here — before auth, API-key, provider,
+    // session, or any LLM call — when no scope resolved from
+    // --scope, [scope] scope_file, or security.default_scope_path.
+    // Scan also pre-checks in guided_scan_plan_auth; engage relies
+    // on this gate, so help text ("requires --scope") is enforced
+    // in code, not just documented. Zero provider calls/tokens.
+    if options.require_scope && network_scope.is_none() {
+        let command = if options.engage { "engage" } else { "scan" };
+        return Err(CliError::new(
+            3,
+            format!(
+                "{command} requires a network scope file (--scope scope.toml); network-active work without a declared scope is blocked. Zero provider calls made (0 LLM tokens). Create one with `rustysec scope init --out ./scope.toml --name <program> --allow '<target>'` (or `rustysec scope import scope.md --targets target.csv --out ./scope.toml`, or TUI Dashboard press s), then rerun: `rustysec --scope ./scope.toml {command} ...`. Scope is enforcement, not legal permission — only test targets you are authorized to test."
+            ),
+        ));
+    }
     // Phase 10 Wave A auth profile (DX-12): resolve + binding
     // pre-check before any provider call. The model sees only the
     // label/kind/expiry appended to the scope summary below.

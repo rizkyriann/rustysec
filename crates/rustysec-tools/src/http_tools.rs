@@ -192,10 +192,25 @@ impl Tool for HttpProbeSet {
         )
     }
     fn prepare(&self, args: &Value) -> Result<PreparedCall, ToolError> {
+        // Recovery hint on every validation failure: the exact
+        // shape to retry with (payloads is an array of strings,
+        // the literal {PAYLOAD} placeholder marks substitution).
+        // Validation itself is unchanged or stricter (method now
+        // checked against the advertised enum); scope/approval
+        // gating downstream is untouched.
+        const SHAPE: &str = "expected {\"method\":\"GET\",\"url_template\":\"http://127.0.0.1:8080/path?q={PAYLOAD}\",\"payloads\":[\"baseline\",\"probe\"],\"session\":\"optional\",\"marker\":\"optional\"} (payloads must be an array of 1..=200 strings, not a single string; put the literal {PAYLOAD} in url_template or body_template)";
         let a: ProbeArgs = serde_json::from_value(args.clone())
-            .map_err(|e| ToolError::validation(format!("invalid arguments: {e}")))?;
+            .map_err(|e| ToolError::validation(format!("invalid arguments: {e}; {SHAPE}")))?;
+        if !matches!(
+            a.method.as_str(),
+            "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
+        ) {
+            return Err(ToolError::validation(format!(
+                "method must be GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS (uppercase); {SHAPE}"
+            )));
+        }
         if a.payloads.is_empty() || a.payloads.len() > 200 {
-            return Err(ToolError::validation("payloads 1..=200"));
+            return Err(ToolError::validation(format!("payloads 1..=200; {SHAPE}")));
         }
         if !a.url_template.contains("{PAYLOAD}")
             && !a
@@ -204,13 +219,15 @@ impl Tool for HttpProbeSet {
                 .unwrap_or("")
                 .contains("{PAYLOAD}")
         {
-            return Err(ToolError::validation(
-                "{PAYLOAD} required in url_template or body_template",
-            ));
+            return Err(ToolError::validation(format!(
+                "{{PAYLOAD}} required in url_template or body_template; {SHAPE}"
+            )));
         }
-        validate_session(&a.session)?;
+        validate_session(&a.session)
+            .map_err(|e| ToolError::validation(format!("{}; {SHAPE}", e.message)))?;
         let first = a.url_template.replace("{PAYLOAD}", "probe");
-        validate_url(&first)?;
+        validate_url(&first)
+            .map_err(|e| ToolError::validation(format!("{}; {SHAPE}", e.message)))?;
         let risk = risk_for(&a.method);
         let norm = json!({"method":a.method,"url_template":a.url_template,"payload_count":a.payloads.len(),"session":a.session});
         Ok(prepared(
@@ -776,6 +793,34 @@ mod tests {
     fn risk() {
         assert_eq!(risk_for("GET"), RiskClass::NetworkActive);
         assert_eq!(risk_for("POST"), RiskClass::Intrusive);
+    }
+    #[test]
+    fn probe_set_validation_errors_carry_recovery_shape() {
+        // payloads as a single string (common model slip), missing
+        // {PAYLOAD}, and a lowercase/unknown method each fail with
+        // the exact retry shape; none is silently coerced.
+        for bad in [
+            json!({"method":"GET","url_template":"http://127.0.0.1:8080/?q={PAYLOAD}","payloads":"one"}),
+            json!({"method":"GET","url_template":"http://127.0.0.1:8080/","payloads":["one"]}),
+            json!({"method":"get","url_template":"http://127.0.0.1:8080/?q={PAYLOAD}","payloads":["one"]}),
+            json!({"method":"GET","url_template":"http://127.0.0.1:8080/?q={PAYLOAD}","payloads":[]}),
+        ] {
+            let err = HttpProbeSet.prepare(&bad).err().unwrap();
+            assert_eq!(err.code, ErrorCode::Validation);
+            assert!(
+                err.message
+                    .contains("\"payloads\":[\"baseline\",\"probe\"]"),
+                "{}",
+                err.message
+            );
+            assert!(err.message.contains("{PAYLOAD}"), "{}", err.message);
+        }
+        // The documented shape still prepares.
+        assert!(
+            HttpProbeSet
+                .prepare(&json!({"method":"GET","url_template":"http://127.0.0.1:8080/?q={PAYLOAD}","payloads":["baseline","probe"]}))
+                .is_ok()
+        );
     }
 }
 

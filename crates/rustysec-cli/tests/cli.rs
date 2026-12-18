@@ -5475,3 +5475,52 @@ fn chat_scope_guidance_zero_llm() {
         stdout(&out)
     );
 }
+
+#[test]
+fn engage_without_scope_refuses_before_any_provider_call() {
+    // Regression: help says engage requires --scope (like scan),
+    // but engage used to fall through to the LLM with no scope.
+    // With a live mock provider + key configured, it must still
+    // exit 3 deterministically and make zero provider calls.
+    let dir = tempfile::tempdir().unwrap();
+    let (url, captured) = mock_provider(vec![sse_final("should never be requested")]);
+    let cfg = write_mock_config(dir.path(), &url);
+    let out = run(
+        dir.path(),
+        &[
+            "--config",
+            cfg.to_str().unwrap(),
+            "engage",
+            "Target: http://127.0.0.1:8080 find the flag",
+        ],
+        &[("RUSTYSEC_API_KEY", "synthetic-key-0000")],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "stdout: {} stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let err = stderr(&out);
+    assert!(
+        err.contains("engage requires a network scope file"),
+        "{err}"
+    );
+    assert!(err.contains("--scope"), "{err}");
+    assert!(err.contains("rustysec scope init"), "{err}");
+    assert!(err.contains("Zero provider calls"), "{err}");
+    assert!(err.contains("not legal permission"), "{err}");
+    assert!(
+        captured.lock().unwrap().is_empty(),
+        "provider must not be called without a scope"
+    );
+    // Usage accounting agrees: no calls, no tokens recorded.
+    let usage = run(
+        dir.path(),
+        &["--config", cfg.to_str().unwrap(), "usage", "--json"],
+        &[],
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout(&usage)).unwrap();
+    assert_eq!(v["totals"]["calls"], 0, "{v}");
+}

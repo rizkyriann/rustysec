@@ -153,26 +153,38 @@ impl Tool for EvidenceSlice {
     }
 
     fn prepare(&self, args: &Value) -> Result<PreparedCall, ToolError> {
+        // Recovery hint on every validation failure: the exact
+        // shape to retry with, so a malformed call costs one
+        // corrected retry instead of a guessing loop. Validation
+        // itself is unchanged (deny_unknown_fields, id pattern,
+        // caps, session confinement at execution).
+        const SHAPE: &str = "expected {\"evidence_id\":\"ev_<id from a tool envelope>\",\"start_line\":1,\"max_lines\":50,\"contains\":\"optional substring\"} (only evidence_id is required; copy it exactly, never invent one)";
         let a: SliceArgs = serde_json::from_value(args.clone())
-            .map_err(|e| ToolError::validation(format!("invalid arguments: {e}")))?;
+            .map_err(|e| ToolError::validation(format!("invalid arguments: {e}; {SHAPE}")))?;
         let valid_id = a.evidence_id.strip_prefix("ev_").is_some_and(|rest| {
             !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric())
         });
         if !valid_id {
-            return Err(ToolError::validation(
-                "evidence_id must match ev_[A-Za-z0-9]+",
-            ));
+            return Err(ToolError::validation(format!(
+                "evidence_id must match ev_[A-Za-z0-9]+; {SHAPE}"
+            )));
         }
         if a.start_line == 0 {
-            return Err(ToolError::validation("start_line must be >= 1"));
+            return Err(ToolError::validation(format!(
+                "start_line must be >= 1; {SHAPE}"
+            )));
         }
         if !(1..=200).contains(&a.max_lines) {
-            return Err(ToolError::validation("max_lines must be in 1..=200"));
+            return Err(ToolError::validation(format!(
+                "max_lines must be in 1..=200; {SHAPE}"
+            )));
         }
         if let Some(needle) = &a.contains
             && (needle.is_empty() || needle.chars().count() > 200)
         {
-            return Err(ToolError::validation("contains must be 1..=200 characters"));
+            return Err(ToolError::validation(format!(
+                "contains must be 1..=200 characters; {SHAPE}"
+            )));
         }
         let target = a.evidence_id.clone();
         Ok(PreparedCall {
@@ -286,6 +298,33 @@ mod tests {
         let long = "x".repeat(5000);
         let (data, _, _) = slice_evidence(long.as_bytes(), &args());
         assert!(data["lines"][0]["text"].as_str().unwrap().chars().count() <= 320);
+    }
+
+    #[test]
+    fn validation_errors_carry_recovery_shape() {
+        // Wrong-typed / unknown / malformed-id args fail with the
+        // exact retry shape; nothing is silently coerced.
+        for bad in [
+            json!({"evidence_id": 42}),
+            json!({"id": "ev_TEST123"}),
+            json!({"evidence_id": "TEST123"}),
+            json!({"evidence_id": "ev_TEST123", "max_lines": 0}),
+        ] {
+            let err = EvidenceSlice.prepare(&bad).err().unwrap();
+            assert_eq!(err.code, ErrorCode::Validation);
+            assert!(
+                err.message
+                    .contains("\"evidence_id\":\"ev_<id from a tool envelope>\""),
+                "{}",
+                err.message
+            );
+            assert!(err.message.contains("never invent"), "{}", err.message);
+        }
+        assert!(
+            EvidenceSlice
+                .prepare(&json!({"evidence_id": "ev_TEST123"}))
+                .is_ok()
+        );
     }
 
     #[test]
