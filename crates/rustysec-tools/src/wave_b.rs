@@ -1039,10 +1039,31 @@ pub fn parse_ffuf(bytes: &[u8], scope: &crate::scope::NetworkScope) -> Result<To
             continue;
         }
         let redirect_raw = clean_field(record.get("redirectlocation"), 500);
-        let redirect = if redirect_raw.is_empty() {
+        // ffuf reports the Location header verbatim, often relative
+        // ("/login.php"). Resolve it against the result URL origin
+        // before the scope verdict, otherwise every relative
+        // redirect-to-login is dropped as out-of-scope and the
+        // auth-redirect suspect detection below never sees it
+        // (live loopback retest 2026-12-18).
+        let redirect_resolved = if redirect_raw.is_empty()
+            || redirect_raw.contains("://")
+            || redirect_raw.starts_with("//")
+        {
+            redirect_raw.clone()
+        } else if let Some((scheme, rest)) = url_raw.split_once("://") {
+            let authority = rest.split('/').next().unwrap_or_default();
+            if redirect_raw.starts_with('/') {
+                format!("{scheme}://{authority}{redirect_raw}")
+            } else {
+                format!("{scheme}://{authority}/{redirect_raw}")
+            }
+        } else {
+            redirect_raw.clone()
+        };
+        let redirect = if redirect_resolved.is_empty() {
             String::new()
-        } else if scope.verdict(&redirect_raw).allowed() {
-            strip_query_values(&redirect_raw)
+        } else if scope.verdict(&redirect_resolved).allowed() {
+            strip_query_values(&redirect_resolved)
         } else {
             // Redirect targets are never followed (-r off) and an
             // out-of-scope target is counted, never shown.
@@ -1082,6 +1103,55 @@ pub fn parse_ffuf(bytes: &[u8], scope: &crate::scope::NetworkScope) -> Result<To
                 >= 5
     };
     let soft404_suspects = rows.iter().filter(|r| suspect(r)).count() as u64;
+    // Redirect suspects: a keyword path that merely redirects to a
+    // login/auth page proves an auth wall, not that the path exists
+    // (live DVWA test 2026-12-18: invented /admin-zzq -> 302 login
+    // was promoted to a finding). Same for catch-all redirect
+    // clusters (identical status/target/size in bulk). Suspects stay
+    // in results/evidence as candidates; they are never promoted to
+    // findings and never silently dropped.
+    let mut redirect_clusters: BTreeMap<String, u64> = BTreeMap::new();
+    for row in &rows {
+        if (300..400).contains(&row.status) && !row.redirect.is_empty() {
+            *redirect_clusters
+                .entry(format!(
+                    "{}|{}|{}|{}|{}",
+                    row.status, row.redirect, row.length, row.words, row.lines
+                ))
+                .or_insert(0) += 1;
+        }
+    }
+    let auth_redirect = |row: &Row| -> bool {
+        if !(300..400).contains(&row.status) || row.redirect.is_empty() {
+            return false;
+        }
+        let target = row.redirect.to_ascii_lowercase();
+        let path = target
+            .split("://")
+            .nth(1)
+            .and_then(|rest| rest.split_once('/').map(|(_, p)| format!("/{p}")))
+            .unwrap_or(target);
+        [
+            "/login", "login.", "/signin", "/sign-in", "/auth/", "/oauth", "/sso",
+        ]
+        .iter()
+        .any(|marker| path.contains(marker))
+    };
+    let redirect_suspect = |row: &Row| -> bool {
+        auth_redirect(row)
+            || ((300..400).contains(&row.status)
+                && !row.redirect.is_empty()
+                && redirect_clusters
+                    .get(&format!(
+                        "{}|{}|{}|{}|{}",
+                        row.status, row.redirect, row.length, row.words, row.lines
+                    ))
+                    .copied()
+                    .unwrap_or(0)
+                    >= 5)
+    };
+    let auth_redirect_suspects = rows.iter().filter(|r| auth_redirect(r)).count() as u64;
+    let redirect_suspects = rows.iter().filter(|r| redirect_suspect(r)).count() as u64;
     let mut observations = obs::Observations::default();
     for row in &rows {
         if let Some(ep) = obs::observe_endpoint(
@@ -1091,6 +1161,8 @@ pub fn parse_ffuf(bytes: &[u8], scope: &crate::scope::NetworkScope) -> Result<To
                 "status": row.status, "length": row.length,
                 "content_type": row.content_type,
                 "soft404_suspect": suspect(row),
+                "auth_redirect_suspect": auth_redirect(row),
+                "redirect_suspect": redirect_suspect(row),
             }),
         ) && !row.redirect.is_empty()
             && let Some((dst, _)) = obs::endpoint_asset(&row.redirect)
@@ -1109,8 +1181,8 @@ pub fn parse_ffuf(bytes: &[u8], scope: &crate::scope::NetworkScope) -> Result<To
     // Interesting first: non-suspect, then 200/401/403, then URL.
     let mut shown_rows = rows.clone();
     shown_rows.sort_by(|a, b| {
-        suspect(a)
-            .cmp(&suspect(b))
+        (suspect(a) || redirect_suspect(a))
+            .cmp(&(suspect(b) || redirect_suspect(b)))
             .then_with(|| {
                 let rank = |s: u64| match s {
                     200 => 0,
@@ -1138,7 +1210,12 @@ pub fn parse_ffuf(bytes: &[u8], scope: &crate::scope::NetworkScope) -> Result<To
         .into_iter()
         .find(|(keyword, _)| haystack.contains(keyword))
         .unwrap_or(("", ""));
-        if !keyword.is_empty() && row.status != 404 && findings.len() < 10 {
+        if !keyword.is_empty()
+            && row.status != 404
+            && !suspect(row)
+            && !redirect_suspect(row)
+            && findings.len() < 10
+        {
             let mut f = finding(
                 &format!("Discovered sensitive-looking path ({keyword}): {}", row.url),
                 severity,
@@ -1158,7 +1235,7 @@ pub fn parse_ffuf(bytes: &[u8], scope: &crate::scope::NetworkScope) -> Result<To
     }
     let handoff: Vec<String> = shown_rows
         .iter()
-        .filter(|r| !suspect(r) && matches!(r.status, 200 | 401 | 403))
+        .filter(|r| !suspect(r) && !redirect_suspect(r) && matches!(r.status, 200 | 401 | 403))
         .map(|r| r.url.clone())
         .take(20)
         .collect();
@@ -1175,6 +1252,8 @@ pub fn parse_ffuf(bytes: &[u8], scope: &crate::scope::NetworkScope) -> Result<To
                 "lines": row.lines,
                 "content_type": row.content_type,
                 "soft404_suspect": suspect(row),
+                "auth_redirect_suspect": auth_redirect(row),
+                "redirect_suspect": redirect_suspect(row),
             });
             if !row.redirect.is_empty()
                 && let Some(obj) = value.as_object_mut()
@@ -1196,10 +1275,12 @@ pub fn parse_ffuf(bytes: &[u8], scope: &crate::scope::NetworkScope) -> Result<To
                 "out_of_scope_results": out_of_scope,
                 "redirect_out_of_scope": redirect_out_of_scope,
                 "soft404_suspects": soft404_suspects,
+                "auth_redirect_suspects": auth_redirect_suspects,
+                "redirect_suspects": redirect_suspects,
                 "malformed_lines": malformed,
                 "records_capped": capped,
             },
-            "note": "query values stripped; command-line/config fields dropped; soft-404 suspects flagged by identical status/length/words/lines clusters, not dropped",
+            "note": "query values stripped; command-line/config fields dropped; soft-404 and redirect-to-login/catch-all suspects flagged deterministically, kept as candidates, never promoted to findings",
         }),
         850,
         &["results", "findings", "handoff_targets"],
@@ -1213,12 +1294,14 @@ pub fn parse_ffuf(bytes: &[u8], scope: &crate::scope::NetworkScope) -> Result<To
                 "length": row.length, "words": row.words, "lines": row.lines,
                 "content_type": row.content_type,
                 "soft404_suspect": suspect(row),
+                "auth_redirect_suspect": auth_redirect(row),
+                "redirect_suspect": redirect_suspect(row),
             })
         })
         .collect();
     let mut outcome = ToolOutcome::ok(
         format!(
-            "ffuf: {total} in-scope result(s), {soft404_suspects} soft-404 suspect(s), {out_of_scope} out-of-scope excluded"
+            "ffuf: {total} in-scope result(s), {soft404_suspects} soft-404 suspect(s), {redirect_suspects} redirect suspect(s), {out_of_scope} out-of-scope excluded"
         ),
         data,
         Counts::new(total, shown_count),
@@ -2833,6 +2916,42 @@ mod tests {
         let out = parse_ffuf(huge.as_bytes(), &scope()).unwrap();
         assert_eq!(out.counts.total, 20_000);
         assert!(out.data.to_string().len() <= 1000 * 4);
+    }
+
+    #[test]
+    fn ffuf_auth_redirect_and_catchall_not_promoted_to_findings() {
+        // Live DVWA regression: invented /admin-zzq 302->login was
+        // promoted to a low finding. Auth-wall redirects and
+        // catch-all redirect clusters stay candidates, not findings;
+        // a real 403 admin and unique 200 .env still promote.
+        let jsonl = concat!(
+            "{\"input\":{\"FUZZ\":\"admin-zzq\"},\"status\":302,\"length\":0,\"words\":0,\"lines\":0,\"url\":\"http://127.0.0.1:8080/admin-zzq\",\"redirectlocation\":\"http://127.0.0.1:8080/login.php\"}\n",
+            "{\"input\":{\"FUZZ\":\"phpinfo.php\"},\"status\":302,\"length\":0,\"words\":0,\"lines\":0,\"url\":\"http://127.0.0.1:8080/phpinfo.php\",\"redirectlocation\":\"/login.php\"}\n",
+            "{\"input\":{\"FUZZ\":\"admin\"},\"status\":403,\"length\":123,\"words\":9,\"lines\":4,\"url\":\"http://127.0.0.1:8080/admin\"}\n",
+            "{\"input\":{\"FUZZ\":\".env\"},\"status\":200,\"length\":42,\"words\":3,\"lines\":2,\"url\":\"http://127.0.0.1:8080/.env\"}\n",
+        );
+        let out = parse_ffuf(jsonl.as_bytes(), &scope()).unwrap();
+        assert_eq!(out.counts.total, 4, "{}", out.data);
+        assert_eq!(out.data["counts_detail"]["auth_redirect_suspects"], 2);
+        let findings = out.data["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 2, "{}", out.data);
+        let titles: Vec<&str> = findings
+            .iter()
+            .filter_map(|f| f["title"].as_str())
+            .collect();
+        assert!(titles.iter().any(|t| t.contains("/admin")), "{titles:?}");
+        assert!(titles.iter().any(|t| t.contains(".env")), "{titles:?}");
+        assert!(!titles.iter().any(|t| t.contains("zzq")), "{titles:?}");
+        // Catch-all redirect cluster (>=5 identical) also demotes.
+        let mut jsonl = String::new();
+        for name in ["backup", "a1", "a2", "a3", "a4"] {
+            jsonl.push_str(&format!(
+                "{{\"input\":{{\"FUZZ\":\"{name}\"}},\"status\":302,\"length\":10,\"words\":1,\"lines\":1,\"url\":\"http://127.0.0.1:8080/{name}\",\"redirectlocation\":\"http://127.0.0.1:8080/home\"}}\n"
+            ));
+        }
+        let out = parse_ffuf(jsonl.as_bytes(), &scope()).unwrap();
+        assert_eq!(out.data["counts_detail"]["redirect_suspects"], 5);
+        assert_eq!(out.data["findings"].as_array().unwrap().len(), 0);
     }
 
     #[test]
