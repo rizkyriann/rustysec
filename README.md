@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.png" alt="RustySec — AI Cybersecurity Agent" width="640">
+</p>
+
 # RustySec
 
 **A CLI-first, Rust-based AI cybersecurity agent for authorized security
