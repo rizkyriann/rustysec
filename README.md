@@ -21,6 +21,21 @@ no raw scanner output in the prompt, no unbounded agent loop. It is a
 token-efficient recon/audit assistant with typed, approval-gated tool
 execution — not an autonomous pentester.
 
+## Screenshots
+
+Dashboard with provider and a localhost lab scope ready — setup guidance,
+budget, findings, coverage gaps, and tools in one screen:
+
+![RustySec TUI Dashboard with provider and local-lab scope ready](assets/tui-dashboard.png)
+
+Agent tab — conversation only, with the safety banner (program, mode,
+scope, network state) always visible and token stats in a separate pane:
+
+![RustySec TUI Agent tab with safety banner and token stats](assets/tui-agent.png)
+
+*Screenshots from a fresh local-lab configuration (example model names,
+loopback scope, no findings yet); browsing the TUI spends zero tokens.*
+
 ## Why token-efficient?
 
 Most AI security agents burn tokens three ways: they load every skill into
