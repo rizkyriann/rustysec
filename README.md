@@ -43,6 +43,42 @@ Mock = deterministic benchmark harness, **not** a live claim. Details in
 | Guided scan (httpx pinned) | 10,652 → **2,865–2,958 tokens** | live |
 | Optimized vs naive baseline (input tokens) | **−66%**, calls −33% | mock benchmark |
 
+### Lab test results (2026-12-20)
+
+Live `engage` runs against Juice Shop, VAmPI, and DVWA containers bound to
+loopback only on a separate lab host, reached through an SSH tunnel
+(loopback → loopback; no public exposure). Model:
+`kimi-k3.1-pro-abliterated` via MawHub, an unofficial provider used for
+lab data only. Its hidden prompt inflates usage (~3,000 input
+tokens/step including it), so these token counts are not comparable to
+the Groq numbers above. Findings stay `unverified` until proof-bound
+validation, per the security model below.
+
+The first pass produced **0 durable findings in 200,980 tokens**: a proven
+Juice Shop SQLi differential existed only in agent prose, JSON-API auth
+failed, and DVWA auth false-positived on its login wall. After fixes in
+`446fd26` (proven verdicts recorded as evidence-bound findings, JSON auth,
+verified sessions) and `bf30e27` (CSRF form discovery before login), the
+reruns were:
+
+| Lab | Result | Tokens | Time |
+|---|---|---:|---:|
+| Juice Shop | 1 high finding (SQLi, proven, unverified) | 13,205 | 69.9 s |
+| VAmPI | 1 high finding (IDOR, proven, unverified); JSON register/login verified | 18,468 | 106.4 s |
+| DVWA | 1 high finding (SQLi, proven, unverified); CSRF login verified, authenticated site map of 40 pages | 66,666 | 256.6 s |
+
+Successful reruns totaled 98,339 tokens; two earlier failed DVWA reruns
+(121,492 tokens, before DB initialization and the CSRF-form fix) are not
+hidden. crAPI was not run (lab-host disk limit).
+
+For balance: on the XBOW benchmark's level-1 batch (3 challenges, same
+model/provider, opaque loopback URL, no source or hints), RustySec scored
+**0/3 solved** (305,660 input tokens on the first batch; later strategy
+iterations also 0/3). Correct-class helpers reached `proven` verdicts,
+but the model did not convert proof into flag capture. RustySec is a
+recon/audit/lab assistant with code-enforced guardrails, not an
+autonomous pentester, and these results should be read that way.
+
 ## Features
 
 - **Agent + TUI.** Interactive REPL, one-shot, and piped-stdin chat with
