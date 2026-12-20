@@ -2,6 +2,13 @@
   <img src="assets/logo.png" alt="RustySec — AI Cybersecurity Agent" width="400">
 </p>
 
+<p align="center">
+  <a href="https://github.com/rizkyriann/rustysec/actions/workflows/ci.yml"><img src="https://github.com/rizkyriann/rustysec/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="License: MIT OR Apache-2.0"></a>
+  <img src="https://img.shields.io/badge/Rust-1.89%2B-orange.svg" alt="Rust 1.89+">
+  <img src="https://img.shields.io/badge/platform-Linux-lightgrey.svg" alt="Platform: Linux">
+</p>
+
 # RustySec
 
 **A CLI-first, Rust-based AI cybersecurity agent for authorized security
