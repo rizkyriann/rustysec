@@ -1,8 +1,8 @@
 //! Per-class proof helpers (AX Phase 3/4): general deterministic
 //! probes producing minimum proof. Intrusive, scope-checked in Rust.
 use crate::http_tools::{
-    HttpArgs, do_http, parse_url, prepared, spec, surface_digest, url_encode, validate_session,
-    validate_url,
+    HttpArgs, body_content_type, body_template_string, do_http, parse_url, prepared, spec,
+    surface_digest, url_encode, validate_session, validate_url,
 };
 use crate::{
     Counts, ErrorCode, PreparedCall, ScopeCheck, Tool, ToolContext, ToolError, ToolOutcome,
@@ -47,7 +47,7 @@ struct ClassArgs {
     #[serde(default)]
     session: Option<String>,
     #[serde(default)]
-    body_template: Option<String>,
+    body_template: Option<Value>,
 }
 fn get() -> String {
     "GET".into()
@@ -63,17 +63,28 @@ impl Tool for ClassProbe {
         spec(
             self.name,
             self.desc,
-            json!({"type":"object","properties":{"url_template":{"type":"string"},"method":{"type":"string","enum":["GET","POST"]},"session":{"type":"string"},"body_template":{"type":"string"}},"required":["url_template"],"additionalProperties":false}),
+            json!({"type":"object","properties":{"url_template":{"type":"string"},"method":{"type":"string","enum":["GET","POST"]},"session":{"type":"string"},"body_template":{}},"required":["url_template"],"additionalProperties":false}),
             RiskClass::Intrusive,
         )
     }
     fn prepare(&self, args: &Value) -> Result<PreparedCall, ToolError> {
-        let a: ClassArgs = serde_json::from_value(args.clone())
+        let mut a: ClassArgs = serde_json::from_value(args.clone())
             .map_err(|e| ToolError::validation(format!("invalid arguments: {e}")))?;
+        // JSON APIs: body_template may be an object or a
+        // stringified JSON object, not only a raw string.
+        if let Some(bt) = a.body_template.take() {
+            let Some(t) = body_template_string(&bt) else {
+                return Err(ToolError::validation(
+                    "body_template must be a string or JSON object",
+                ));
+            };
+            a.body_template = Some(Value::String(t));
+        }
         if !a.url_template.contains("{PAYLOAD}")
             && !a
                 .body_template
-                .as_deref()
+                .as_ref()
+                .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .contains("{PAYLOAD}")
         {
@@ -152,7 +163,14 @@ fn execute_class(ctx: &ToolContext, class: &str, a: &ClassArgs) -> ToolOutcome {
         h.body = a
             .body_template
             .as_ref()
+            .and_then(|v| v.as_str())
             .map(|b| b.replace("{PAYLOAD}", payload));
+        // A JSON body template must go out as application/json
+        // (and a form template as form-urlencoded), or JSON
+        // APIs reject the probe before it reaches the parameter.
+        if let Some(ct) = h.body.as_deref().and_then(body_content_type) {
+            h.headers.insert("Content-Type".into(), ct.into());
+        }
         match do_http(ctx, &h) {
             Ok((r, _, _)) => {
                 let text = String::from_utf8_lossy(&r.body).to_string();
@@ -1145,6 +1163,35 @@ mod tests {
         let sig = hmac_sha256(&[0x0b; 20], b"Hi There");
         assert_eq!(crate::sha256_hex(&sig).len(), 64);
         assert_eq!(format!("{:02x?}", &sig[..4]), "[b0, 34, 4c, 61]");
+    }
+    #[test]
+    fn class_probe_body_template_json_object() {
+        // JSON API probe: body_template as object or stringified
+        // JSON is accepted and flattened with {PAYLOAD} intact.
+        let probe = ClassProbe {
+            name: "sqli_probe",
+            class: "sqli",
+            desc: "test",
+        };
+        for bt in [
+            json!({"q": "{PAYLOAD}"}),
+            json!("{\"q\":\"{PAYLOAD}\"}"),
+            json!("\"{\\\"q\\\":\\\"{PAYLOAD}\\\"}\""),
+        ] {
+            assert!(
+                probe
+                    .prepare(&json!({"url_template":"http://127.0.0.1/api/search",
+                        "method":"POST","body_template":bt}))
+                    .is_ok(),
+                "{bt}"
+            );
+        }
+        assert!(
+            probe
+                .prepare(&json!({"url_template":"http://127.0.0.1/api/search",
+                    "method":"POST","body_template":42}))
+                .is_err()
+        );
     }
     #[test]
     fn verdicts() {

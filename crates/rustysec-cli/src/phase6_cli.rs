@@ -2660,7 +2660,14 @@ fn extract_rule_id(finding: &serde_json::Value) -> Option<String> {
 
 /// Findings sink (plan §5.1): upserts envelope findings into the
 /// durable store and rewrites IDs before the envelope reaches the
-/// LLM. Cache-hit envelopes upsert too (observation; dedup handles).
+/// LLM. Every new row starts `unverified` regardless of any status
+/// the envelope claimed — promotion to `validated` requires bound
+/// proof in storage (DH-10), never a tool/helper verdict alone.
+/// A cache/dedup replay of an already-durable finding is not a new
+/// observation: it is noted and skipped, so `seen_count` and the
+/// observation log only move on real re-observation. Storage
+/// fingerprint dedupe (source class + rule id + canonical asset +
+/// title) merges genuine re-observations of the same finding.
 pub fn make_finding_sink(
     store: Arc<Mutex<Store>>,
     project_id: Option<String>,
@@ -2670,6 +2677,11 @@ pub fn make_finding_sink(
     engagement: Option<(String, String)>, // (engagement_id, auth_state)
 ) -> FindingSink {
     Arc::new(Mutex::new(move |envelope: &mut CompactToolResult| {
+        // Proven helper verdicts (sqli_probe etc.) emit no
+        // findings[] of their own; synthesize the candidate here so
+        // every sink caller — agent loop and hunt intent execution
+        // alike — records it durably. Idempotent per envelope.
+        rustysec_agent::synthesize_helper_finding(envelope);
         let mut durable_notes: Vec<String> = Vec::new();
         if let Some(findings) = envelope
             .data
@@ -2692,6 +2704,24 @@ pub fn make_finding_sink(
                     .unwrap_or("")
                     .to_string();
                 if title.is_empty() || asset.is_empty() {
+                    continue;
+                }
+                // Cache/dedup replay of a durable finding: not a
+                // new observation, do not bump seen_count.
+                if envelope.cached
+                    && let Some(id) = obj.get("id").and_then(|v| v.as_str())
+                    && id.starts_with("find_")
+                {
+                    let status = obj
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unverified")
+                        .to_string();
+                    durable_notes.push(format!("{id} {status} (cached, deduped)"));
+                    let mut touched = touched.lock().unwrap();
+                    if !touched.finding_ids.iter().any(|f| f == id) {
+                        touched.finding_ids.push(id.to_string());
+                    }
                     continue;
                 }
                 let rule_id = extract_rule_id(finding);
@@ -2742,6 +2772,8 @@ pub fn make_finding_sink(
                     .or_else(|| {
                         obj.get("class").and_then(|v| v.as_str()).map(|c| match c {
                             "secret" => "secrets".to_string(),
+                            "cmdi" => "rce".to_string(),
+                            "deser" => "deserialization".to_string(),
                             other => other.to_string(),
                         })
                     })
@@ -3143,4 +3175,91 @@ pub fn retrieve_memory_context(ctx: &ChatContext, prompt: &str) -> (Option<Strin
         ));
     }
     (Some(out), scored.len() as u64, tokens)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustysec_tools::{Counts, Status};
+
+    fn helper_envelope(cached: bool) -> CompactToolResult {
+        CompactToolResult {
+            schema_version: "tool-result/v1".into(),
+            tool: "sqli_probe".into(),
+            status: Status::Ok,
+            target: Some("http://127.0.0.1:3000/rest/products/search?q=probe".into()),
+            summary: "sqli probe proven=true verdict=proven".into(),
+            // Raw helper verdict shape: no findings[] of its own.
+            data: serde_json::json!({
+                "class": "sqli", "proven": true, "verdict": "proven",
+                "reason": "sql error=true boolean-diff=true",
+                "best": {"payload": "'", "status": 500},
+                "best_url": "http://127.0.0.1:3000/rest/products/search?q=%27",
+                "rows": []
+            }),
+            counts: Counts::default(),
+            evidence_id: Some("ev_sqli1".into()),
+            cached,
+            cache_age_seconds: cached.then_some(0),
+            duration_ms: 0,
+            exit_status: None,
+            warnings: Vec::new(),
+            error_code: None,
+        }
+    }
+
+    #[test]
+    fn finding_sink_records_helper_proof_unverified_evidence_bound_deduped() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("rustysec.db")).unwrap();
+        store
+            .create_session("sess_TEST", "lab", "assisted")
+            .unwrap();
+        let store = Arc::new(Mutex::new(store));
+        let touched = Arc::new(Mutex::new(Touched::default()));
+        let sink = make_finding_sink(
+            store.clone(),
+            None,
+            "sess_TEST".into(),
+            Arc::new(Mutex::new("task_TEST".to_string())),
+            touched.clone(),
+            None,
+        );
+        let mut env = helper_envelope(false);
+        sink.lock().unwrap()(&mut env);
+        let finding = &env.data["findings"][0];
+        let id = finding["id"]
+            .as_str()
+            .expect("durable id rewritten")
+            .to_string();
+        assert!(id.starts_with("find_"), "{id}");
+        assert_eq!(finding["status"], "unverified", "never born validated");
+        assert_eq!(finding["evidence_ids"][0], "ev_sqli1");
+        assert!(env.summary.contains("durable findings"), "{}", env.summary);
+        {
+            let store = store.lock().unwrap();
+            let rows = store.list_findings(&FindingFilter::default()).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].seen_count, 1);
+            assert_eq!(rows[0].status, "unverified");
+            assert_eq!(rows[0].evidence_ids, vec!["ev_sqli1".to_string()]);
+            assert_eq!(rows[0].rule_id.as_deref(), Some("helper/sqli/proven"));
+        }
+        // Cache/dedup replay of the same envelope: no new observation.
+        let mut replay = env.clone();
+        replay.cached = true;
+        replay.cache_age_seconds = Some(0);
+        sink.lock().unwrap()(&mut replay);
+        assert!(replay.summary.contains("deduped"), "{}", replay.summary);
+        // Genuine re-observation (fresh execution, same fingerprint):
+        // same durable row, seen_count moves, still one finding.
+        let mut again = helper_envelope(false);
+        sink.lock().unwrap()(&mut again);
+        assert_eq!(again.data["findings"][0]["id"], id);
+        let store = store.lock().unwrap();
+        let rows = store.list_findings(&FindingFilter::default()).unwrap();
+        assert_eq!(rows.len(), 1, "fingerprint dedupe");
+        assert_eq!(rows[0].seen_count, 2, "cache replay did not count");
+        assert_eq!(touched.lock().unwrap().finding_ids, vec![id]);
+    }
 }

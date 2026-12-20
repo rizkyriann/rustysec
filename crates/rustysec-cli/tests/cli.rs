@@ -2031,13 +2031,14 @@ fn phase6_guided_gitleaks_findings_dedup_across_runs() {
     );
     let find_id = findings[0]["finding"]["id"].as_str().unwrap().to_string();
     assert!(request.contains(&find_id), "durable ID reached LLM");
-    // Repeat run (cache hit envelope): same finding, seen x2, no dup row.
+    // Repeat run (cache hit envelope): same finding, cached/deduped, no dup row
+    // and no fake re-observation count.
     let (url, captured) = mock_provider(vec![sse_final("Still one finding.")]);
     let out = run_audit(&url);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let request = captured.lock().unwrap()[0].clone();
     assert!(
-        request.contains("seen x2"),
+        request.contains("(cached, deduped)"),
         "cache-hit observation: {request}"
     );
     let out = run(
@@ -2053,7 +2054,7 @@ fn phase6_guided_gitleaks_findings_dedup_across_runs() {
     );
     let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(v["findings"].as_array().unwrap().len(), 1);
-    assert_eq!(v["findings"][0]["provenance"]["seen_count"], 2);
+    assert_eq!(v["findings"][0]["provenance"]["seen_count"], 1);
     assert_eq!(v["findings"][0]["finding"]["id"], find_id);
 }
 

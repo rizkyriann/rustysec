@@ -35,7 +35,18 @@ Explore → exploit → finish, with step allocation enforced in Rust:
 deterministic `site_map` surface extraction (links/forms/params/signals)
 first, own-account `auth_register` when an auth wall is present, then one
 active hypothesis completed from structural helper verdicts
-(proven/differential/no-differential) before rotation. Evidence re-reads
+(proven/differential/no-differential) before rotation. A proven helper
+verdict deterministically records a durable finding (fingerprint-deduped,
+evidence-bound when the envelope carries an evidence id) with honest
+`unverified` status — helper-proven is not `validated`; promotion still
+requires bound proof. When that proof satisfies the goal (a flag in tool
+evidence, or a proven helper for a non-flag, non-exhaustive prompt) the
+loop completes deterministically with no extra synthesis LLM call;
+flag-seeking and exhaustive prompts keep exploiting after a proof.
+Identical deterministic errors (e.g. repeated HTTP 400 with only value
+tweaks) force structural variation: the second identical error nudges,
+and a third materially-identical `http_request`/`http_probe_set` proposal
+is blocked before execution. Evidence re-reads
 are tightly capped because surface/verdict digests ride in context.
 Progress counts new endpoints/forms/params/auth-state/proof features,
 not response novelty alone. Observe → hypothesize → probe → verify →

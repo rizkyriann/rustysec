@@ -21,7 +21,10 @@ skills/
     dns-analysis/SKILL.md
     subdomain-enumeration/SKILL.md
     technology-fingerprinting/SKILL.md
-  web-security/                   # P1/P2, added per roadmap
+  web-security/
+    authenticated-surface-mapping/SKILL.md
+    file-upload-validation/SKILL.md
+    local-file-inclusion-validation/SKILL.md
   network-security/
   linux-security/
   windows-ad/

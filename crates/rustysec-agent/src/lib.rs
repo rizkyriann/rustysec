@@ -351,11 +351,286 @@ pub struct TaskOutcome {
 }
 
 fn apply_finding_sink(config: &AgentConfig, envelope: &mut CompactToolResult) {
+    // Deterministic helper verdicts become finding candidates first,
+    // so the durable sink below upserts them through the exact same
+    // dedupe/evidence-binding path as adapter findings.
+    synthesize_helper_finding(envelope);
     if let Some(sink) = &config.finding_sink
         && let Ok(mut sink) = sink.lock()
     {
         sink(envelope);
     }
+}
+
+/// One deterministic proof helper: canonical class, coverage
+/// vocabulary class, and conservative severity/confidence. Severity
+/// is by class only (impact unassessed); confidence reflects what
+/// the helper actually demonstrated (e.g. XSS marker reflection is
+/// not browser execution, generic differentials are weaker).
+struct HelperProof {
+    class: &'static str,
+    coverage_class: &'static str,
+    label: &'static str,
+    severity: &'static str,
+    confidence: &'static str,
+}
+
+fn helper_proof(tool: &str) -> Option<HelperProof> {
+    let p = |class, coverage_class, label, severity, confidence| HelperProof {
+        class,
+        coverage_class,
+        label,
+        severity,
+        confidence,
+    };
+    Some(match tool {
+        "sqli_probe" => p("sqli", "sqli", "SQL injection", "high", "high"),
+        "idor_check" => p(
+            "idor",
+            "idor",
+            "IDOR / broken object authorization",
+            "high",
+            "high",
+        ),
+        "upload_probe" => p(
+            "upload",
+            "upload",
+            "Unrestricted file upload",
+            "high",
+            "high",
+        ),
+        "lfi_probe" => p("lfi", "lfi", "Local file inclusion", "high", "high"),
+        "ssti_probe2" => p(
+            "ssti",
+            "ssti",
+            "Server-side template injection",
+            "high",
+            "high",
+        ),
+        "xss_probe" => p("xss", "xss", "Reflected XSS marker", "medium", "medium"),
+        "jwt_probe" => p("jwt", "jwt", "JWT authentication bypass", "high", "high"),
+        "ssrf_check" => p(
+            "ssrf",
+            "ssrf",
+            "Server-side request forgery",
+            "high",
+            "medium",
+        ),
+        "cmdi_probe" => p("cmdi", "rce", "Command injection", "high", "high"),
+        "deser_probe" => p(
+            "deser",
+            "deserialization",
+            "Insecure deserialization",
+            "high",
+            "medium",
+        ),
+        // crypto_probe is an offline signal with no asset; a repeated
+        // ECB block alone is not a finding. smuggling_check never
+        // asserts proven. Neither synthesizes a finding.
+        _ => return None,
+    })
+}
+
+/// True only for a deterministic helper envelope that asserts proof:
+/// status ok, `proven=true`, and `verdict` absent or `proven`
+/// (jwt/crypto helpers omit the verdict label). Differential /
+/// accepted-unverified verdicts never synthesize findings.
+fn helper_proven(envelope: &CompactToolResult) -> Option<HelperProof> {
+    if envelope.status != Status::Ok {
+        return None;
+    }
+    let proof = helper_proof(&envelope.tool)?;
+    if envelope.data.get("proven").and_then(|v| v.as_bool()) != Some(true) {
+        return None;
+    }
+    match envelope.data.get("verdict").and_then(|v| v.as_str()) {
+        None | Some("proven") => Some(proof),
+        Some(_) => None,
+    }
+}
+
+/// Canonical asset for dedupe: fragment dropped, query values
+/// abstracted to `{}` (keys kept, sorted), numeric path segments
+/// abstracted to `{id}`. Payload/marker/id variation therefore maps
+/// to one durable finding; the concrete best row stays in detail.
+fn canonical_asset(raw: &str) -> String {
+    let raw = raw.trim().split('#').next().unwrap_or("");
+    let (base, query) = match raw.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (raw, None),
+    };
+    let mut out = base
+        .split('/')
+        .map(|seg| {
+            if !seg.is_empty() && seg.chars().all(|c| c.is_ascii_digit()) {
+                "{id}"
+            } else {
+                seg
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    if let Some(query) = query {
+        let mut keys: Vec<&str> = query
+            .split('&')
+            .filter_map(|pair| pair.split('=').next())
+            .filter(|k| !k.is_empty())
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        if !keys.is_empty() {
+            out.push('?');
+            out.push_str(
+                &keys
+                    .iter()
+                    .map(|k| format!("{k}={{}}"))
+                    .collect::<Vec<_>>()
+                    .join("&"),
+            );
+        }
+    }
+    out.chars().take(300).collect()
+}
+
+/// Bound a JSON value for finding detail / context: strings capped,
+/// arrays/objects truncated. Evidence detail must not become a
+/// second copy of the raw rows (token efficiency).
+fn bounded_json(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(s) => serde_json::Value::String(s.chars().take(240).collect()),
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().take(6).map(bounded_json).collect())
+        }
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.iter()
+                .take(12)
+                .map(|(k, v)| (k.clone(), bounded_json(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Turn a proven helper verdict into a finding/v1 candidate inside
+/// the envelope, before the finding sink runs. The candidate is
+/// honestly `unverified`: helper proof is deterministic evidence,
+/// but promotion to `validated` still requires bound proof
+/// (DH-10) — this code never mints a validated status, and it
+/// mints no finding id either (an id appears only when the durable
+/// sink upserts and rewrites it). Idempotent per envelope: an
+/// existing finding with the same rule id is left untouched, so
+/// cache/dedup replays cannot duplicate it. Public so deterministic
+/// non-agent callers (hunt intent execution) that invoke the CLI
+/// finding sink directly get the same recording path.
+pub fn synthesize_helper_finding(envelope: &mut CompactToolResult) -> bool {
+    let Some(proof) = helper_proven(envelope) else {
+        return false;
+    };
+    let rule_id = format!("helper/{}/proven", proof.class);
+    if let Some(findings) = envelope.data.get("findings").and_then(|f| f.as_array())
+        && findings.iter().any(|f| {
+            // The durable sink strips rule_id from the envelope copy,
+            // so also match the retained helper_verdict class —
+            // otherwise a cache replay would re-synthesize and
+            // re-upsert the same finding.
+            f.get("rule_id").and_then(|v| v.as_str()) == Some(rule_id.as_str())
+                || f.get("helper_verdict")
+                    .and_then(|h| h.get("class"))
+                    .and_then(|v| v.as_str())
+                    == Some(proof.class)
+        })
+    {
+        return false;
+    }
+    let asset_raw = [
+        envelope.data.get("best_url").and_then(|v| v.as_str()),
+        envelope
+            .data
+            .get("best")
+            .and_then(|b| b.get("stored_url"))
+            .and_then(|v| v.as_str()),
+        envelope
+            .data
+            .get("best")
+            .and_then(|b| b.get("url"))
+            .and_then(|v| v.as_str()),
+        envelope.target.as_deref(),
+        envelope.data.get("final_url").and_then(|v| v.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|s| !s.trim().is_empty());
+    let Some(asset_raw) = asset_raw else {
+        return false;
+    };
+    let asset = canonical_asset(asset_raw);
+    if asset.is_empty() {
+        return false;
+    }
+    let reason: String = envelope
+        .data
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("deterministic helper proof")
+        .chars()
+        .take(160)
+        .collect();
+    let best = bounded_json(
+        envelope
+            .data
+            .get("best")
+            .unwrap_or(&serde_json::Value::Null),
+    );
+    let evidence_ids: Vec<serde_json::Value> = envelope
+        .evidence_id
+        .iter()
+        .map(|e| serde_json::Value::String(e.clone()))
+        .collect();
+    let finding = serde_json::json!({
+        "schema_version": "finding/v1",
+        "title": format!("{} at {}", proof.label, asset).chars().take(200).collect::<String>(),
+        "severity": proof.severity,
+        "asset": asset,
+        "confidence": proof.confidence,
+        "status": "unverified",
+        "evidence_ids": evidence_ids,
+        "reproduction": [
+            format!("Deterministic {} helper verdict=proven ({reason}).", envelope.tool),
+            "Bind recorded request/response proof or run findings validate before promotion to validated (DH-10).",
+        ],
+        "impact": "unassessed beyond deterministic class proof (unverified)",
+        "remediation": format!("Fix the root cause of the {} weakness and retest with the same helper.", proof.label),
+        "scope_attestation": "Helper executed through the Rust policy gate (configured scope/approval enforced); not a legal authorization claim.",
+        "severity_rationale": "Severity by vulnerability class only; impact not assessed. Helper-proven is not validated.",
+        "rule_id": rule_id,
+        "class": proof.coverage_class,
+        "helper_verdict": {
+            "tool": envelope.tool,
+            "class": proof.class,
+            "verdict": "proven",
+            "reason": reason,
+            "best": best,
+            "evidence_bound": envelope.evidence_id.is_some(),
+        },
+    });
+    let Some(data) = envelope.data.as_object_mut() else {
+        return false;
+    };
+    match data.get_mut("findings") {
+        Some(serde_json::Value::Array(findings)) => findings.push(finding),
+        Some(_) => return false,
+        None => {
+            data.insert("findings".into(), serde_json::Value::Array(vec![finding]));
+        }
+    }
+    let note = format!(
+        " [helper-proven finding candidate: {} unverified]",
+        proof.class
+    );
+    if envelope.summary.chars().count() + note.chars().count() <= 500 {
+        envelope.summary.push_str(&note);
+    }
+    true
 }
 
 fn emit(on_event: &EventHandler, event: &AgentEvent) {
@@ -518,19 +793,102 @@ fn has_network_tool(tool_schemas: &[ToolSchema]) -> bool {
 
 /// Engage goal detection: a flag-shaped token in model text or tool
 /// evidence ends the loop as completed; anything else is not proof.
-fn contains_flag(text: &str) -> bool {
+fn extract_flag(text: &str) -> Option<String> {
     let mut rest = text;
     while let Some(i) = rest.find("FLAG{") {
         let tail = &rest[i + 5..];
         if let Some(end) = tail.find('}') {
             let inner = &tail[..end];
             if inner.len() >= 4 && !inner.contains(char::is_whitespace) {
-                return true;
+                return Some(format!("FLAG{{{inner}}}"));
             }
         }
         rest = &rest[i + 5..];
     }
-    false
+    None
+}
+
+fn contains_flag(text: &str) -> bool {
+    extract_flag(text).is_some()
+}
+
+/// Deterministic engage completion after proof, where the proof
+/// satisfies the goal — no extra LLM synthesis call (token
+/// efficiency, exact flag/finding citation):
+/// - a flag in tool evidence always completes, reported verbatim;
+/// - a proven helper completes only when the prompt is neither
+///   flag-seeking (proof is a step toward the flag, not the goal)
+///   nor exhaustive (all/multiple findings requested).
+///
+/// The final text is honest about semantics: helper-proven finding,
+/// status as recorded (unverified unless the store already held a
+/// promoted row), evidence bound or explicitly unbound, and
+/// not-persisted when no durable sink rewrote an id.
+fn deterministic_completion(envelope: &CompactToolResult, prompt: &str) -> Option<String> {
+    let evidence = envelope.evidence_id.as_deref().unwrap_or("none (unbound)");
+    let finding_note = envelope
+        .data
+        .get("findings")
+        .and_then(|f| f.as_array())
+        .and_then(|findings| {
+            findings.iter().find(|f| {
+                // Sink strips rule_id; helper_verdict is retained.
+                f.get("helper_verdict").is_some()
+                    || f.get("rule_id")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|r| r.starts_with("helper/"))
+            })
+        })
+        .map(|f| {
+            format!(
+                " Finding {} status={} asset={}.",
+                f.get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("not persisted (no durable sink)"),
+                f.get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unverified"),
+                f.get("asset").and_then(|v| v.as_str()).unwrap_or(""),
+            )
+        })
+        .unwrap_or_default();
+    if let Some(flag) =
+        extract_flag(&envelope.summary).or_else(|| extract_flag(&envelope.data.to_string()))
+    {
+        return Some(format!(
+            "Flag proof from tool evidence: {flag} (tool {}, evidence {evidence}).{finding_note}",
+            envelope.tool
+        ));
+    }
+    let proof = helper_proven(envelope)?;
+    let lower = prompt.to_ascii_lowercase();
+    let flag_seeking = lower.contains("flag");
+    let exhaustive = [
+        "all vulnerabilit",
+        "every vulnerabilit",
+        "multiple vulnerabilit",
+        "all findings",
+        "semua vulnerabilit",
+        "semua temuan",
+        "beberapa vulnerabilit",
+    ]
+    .iter()
+    .any(|k| lower.contains(k));
+    if flag_seeking || exhaustive {
+        return None;
+    }
+    let reason: String = envelope
+        .data
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("deterministic helper proof")
+        .chars()
+        .take(160)
+        .collect();
+    Some(format!(
+        "Proven by deterministic {} helper: {} ({reason}). Evidence {evidence}.{finding_note} Helper-proven is recorded unverified; promotion to validated requires bound proof (DH-10).",
+        envelope.tool, proof.label
+    ))
 }
 
 /// Class helpers with deterministic signal keywords. Signals come
@@ -632,6 +990,218 @@ fn engage_helpers(signal: &str, step: u64) -> Vec<&'static str> {
     EngageGuard::default().helpers(signal, step)
 }
 
+/// Material fingerprint of a proposal: everything that makes a call
+/// structurally different (method, path template, query/body key
+/// structure, header names, session), with payload/query/body
+/// *values* abstracted away. Two calls that differ only in values
+/// share a fingerprint — tweaking a value is not variation.
+fn material_fingerprint(tool: &str, arguments: &str) -> String {
+    fn key_paths(value: &serde_json::Value, prefix: &str, depth: usize, out: &mut Vec<String>) {
+        if depth > 2 || out.len() >= 24 {
+            return;
+        }
+        match value {
+            serde_json::Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                for k in keys {
+                    let path = if prefix.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{prefix}.{k}")
+                    };
+                    out.push(path.clone());
+                    key_paths(&map[k], &path, depth + 1, out);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                if let Some(first) = items.first() {
+                    key_paths(first, prefix, depth + 1, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let args: serde_json::Value =
+        serde_json::from_str(arguments).unwrap_or(serde_json::Value::Null);
+    let get = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("");
+    let url = ["url", "url_template", "target"]
+        .iter()
+        .map(|k| get(k))
+        .find(|s| !s.is_empty())
+        .unwrap_or("");
+    let path = canonical_asset(url);
+    let method = {
+        let m = get("method");
+        if m.is_empty() { "GET" } else { m }.to_ascii_uppercase()
+    };
+    let mut structure: Vec<String> = Vec::new();
+    for field in ["json", "form", "extra_fields"] {
+        if let Some(v) = args.get(field) {
+            let mut paths = Vec::new();
+            key_paths(v, field, 0, &mut paths);
+            structure.extend(paths);
+        }
+    }
+    for field in ["body", "body_template"] {
+        let body = get(field);
+        if !body.is_empty() {
+            match serde_json::from_str::<serde_json::Value>(body) {
+                Ok(v) if v.is_object() => {
+                    let mut paths = Vec::new();
+                    key_paths(&v, field, 0, &mut paths);
+                    structure.extend(paths);
+                }
+                _ => structure.push(format!("{field}:raw")),
+            }
+        }
+    }
+    if let Some(headers) = args.get("headers").and_then(|v| v.as_object()) {
+        let mut names: Vec<String> = headers.keys().map(|k| k.to_ascii_lowercase()).collect();
+        names.sort();
+        // Content-Type value is structural (json vs form vs raw);
+        // other header values are not.
+        let content_type = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .and_then(|(_, v)| v.as_str())
+            .unwrap_or("");
+        structure.push(format!("headers={} ct={content_type}", names.join(",")));
+    }
+    let sessions = ["session", "session_a", "session_b"]
+        .iter()
+        .map(|k| get(k))
+        .collect::<Vec<_>>()
+        .join("/");
+    format!(
+        "{tool}:{method}:{path}:{}:sess={sessions}",
+        structure.join(",")
+    )
+}
+
+/// HTTP statuses that are deterministic structural rejections: the
+/// same material call will keep failing until something structural
+/// changes. 404 is excluded (enumeration legitimately repeats it),
+/// 429/5xx are transient, 401/403 nudge but do not hard-block
+/// (credential/session variation can be the material change).
+const STRUCTURAL_ERROR_STATUSES: &[u64] = &[400, 405, 409, 422];
+const DETERMINISTIC_ERROR_STATUSES: &[u64] = &[400, 401, 403, 405, 409, 422];
+
+fn normalize_error_text(text: &str) -> String {
+    let mut out = String::new();
+    let mut last_space = false;
+    for c in text.chars().take(240) {
+        let c = if c.is_ascii_digit() {
+            '#'
+        } else {
+            c.to_ascii_lowercase()
+        };
+        if c.is_whitespace() {
+            if !last_space {
+                out.push(' ');
+            }
+            last_space = true;
+        } else {
+            out.push(c);
+            last_space = false;
+        }
+    }
+    out.trim().chars().take(120).collect()
+}
+
+/// Identical deterministic error signature for an envelope, if it
+/// carries one: same tool + path template + HTTP status + body
+/// identity (hash, else normalized preview). Returns the signature
+/// and whether it is a structural (hard-block eligible) status.
+fn deterministic_error_signature(
+    tool: &str,
+    envelope: &CompactToolResult,
+) -> Option<(String, bool)> {
+    let path = canonical_asset(
+        envelope
+            .data
+            .get("final_url")
+            .and_then(|v| v.as_str())
+            .or(envelope.target.as_deref())
+            .unwrap_or(""),
+    );
+    if let Some(status) = envelope.data.get("status").and_then(|v| v.as_u64()) {
+        if DETERMINISTIC_ERROR_STATUSES.contains(&status) {
+            let body_id = envelope
+                .data
+                .get("body_sha256")
+                .and_then(|v| v.as_str())
+                .map(|h| h.chars().take(16).collect::<String>())
+                .unwrap_or_else(|| {
+                    normalize_error_text(
+                        envelope
+                            .data
+                            .get("body_preview")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(&envelope.summary),
+                    )
+                });
+            return Some((
+                format!("{tool}:{path}:{status}:{body_id}"),
+                STRUCTURAL_ERROR_STATUSES.contains(&status),
+            ));
+        }
+        return None;
+    }
+    // Probe-set / helper rows: every row the same deterministic
+    // error status is one identical error, not N data points.
+    if let Some(rows) = envelope.data.get("rows").and_then(|v| v.as_array())
+        && !rows.is_empty()
+    {
+        let statuses: Vec<u64> = rows
+            .iter()
+            .filter_map(|r| r.get("status").and_then(|v| v.as_u64()))
+            .collect();
+        if statuses.len() == rows.len()
+            && statuses
+                .iter()
+                .all(|s| DETERMINISTIC_ERROR_STATUSES.contains(s))
+            && statuses.iter().all(|s| *s == statuses[0])
+        {
+            let hashes: Vec<String> = rows
+                .iter()
+                .take(6)
+                .map(|r| {
+                    r.get("sha256")
+                        .and_then(|v| v.as_str())
+                        .map(|h| h.chars().take(12).collect::<String>())
+                        .unwrap_or_else(|| {
+                            normalize_error_text(
+                                r.get("preview").and_then(|v| v.as_str()).unwrap_or(""),
+                            )
+                        })
+                })
+                .collect();
+            return Some((
+                format!("{tool}:{path}:{}:{}", statuses[0], hashes.join(",")),
+                STRUCTURAL_ERROR_STATUSES.contains(&statuses[0]),
+            ));
+        }
+        return None;
+    }
+    if envelope.status == Status::Error
+        && matches!(
+            envelope.error_code,
+            Some(ErrorCode::Validation) | Some(ErrorCode::ToolFailed)
+        )
+    {
+        return Some((
+            format!(
+                "{tool}:{path}:{}:{}",
+                envelope.error_code.map(|c| c.as_str()).unwrap_or("error"),
+                normalize_error_text(&envelope.summary)
+            ),
+            false,
+        ));
+    }
+    None
+}
+
 /// Deterministic engage anti-loop guard (run 5 lesson: 227 of 448
 /// tool calls were evidence_slice re-reads, and failed classes were
 /// retried without rotation). Enforced in Rust, never prompt text:
@@ -640,6 +1210,10 @@ fn engage_helpers(signal: &str, step: u64) -> Vec<&'static str> {
 ///   summaries rides in the hint instead of re-reads.
 /// - identical tool+args: first repeat is a dedup cache hit, further
 ///   repeats are blocked with a rotate instruction.
+/// - identical deterministic errors (VAmPI lesson: repeated HTTP 400
+///   with only value tweaks): second identical error forces a
+///   structural-variation nudge; a third materially-identical
+///   http_request/http_probe_set proposal is blocked pre-execution.
 /// - class helpers: attempts tracked per class; 3 attempts without a
 ///   proof signal put the class on cooldown for 6 steps and it is
 ///   neither advertised nor executable; helper ranking scores signal
@@ -669,6 +1243,11 @@ struct EngageGuard {
     authenticated: bool,
     proven_classes: HashSet<&'static str>,
     proven_next: Option<String>,
+    /// Identical deterministic error signature -> occurrence count.
+    error_signatures: HashMap<String, u64>,
+    /// Material fingerprint -> structural-error count (hard block
+    /// at 2 for http_request/http_probe_set; cleared on success).
+    error_material_counts: HashMap<String, u64>,
 }
 
 impl EngageGuard {
@@ -888,6 +1467,24 @@ impl EngageGuard {
                     .into(),
             );
         }
+        // Identical deterministic structural error twice from a
+        // materially-identical call: a third value-only tweak is
+        // blocked before execution. Forced variation must be
+        // structural — method, path, body/query key structure,
+        // content-type, or session/auth — or a new hypothesis.
+        if matches!(tool, "http_request" | "http_probe_set")
+            && self
+                .error_material_counts
+                .get(&material_fingerprint(tool, arguments))
+                .copied()
+                .unwrap_or(0)
+                >= 2
+        {
+            return Some(
+                "identical deterministic error already returned twice for this materially-identical call; changing only payload/query/body values is blocked. Vary structurally: method, path, body/query key structure, content-type, or session/auth — or rotate hypothesis class/endpoint"
+                    .into(),
+            );
+        }
         None
     }
 
@@ -953,6 +1550,42 @@ impl EngageGuard {
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0)
                 > 0;
+        // Identical deterministic error tracking (VAmPI 400 repeats):
+        // count by error signature for the forced-variation nudge,
+        // and by material fingerprint for the pre-execution block.
+        // A success from the same material call clears its count.
+        let material = material_fingerprint(tool, arguments);
+        let mut error_nudge: Option<String> = None;
+        if !proof_signal {
+            match deterministic_error_signature(tool, envelope) {
+                Some((sig, structural)) => {
+                    let count = {
+                        let c = self.error_signatures.entry(sig).or_insert(0);
+                        *c += 1;
+                        *c
+                    };
+                    if structural && matches!(tool, "http_request" | "http_probe_set") {
+                        *self.error_material_counts.entry(material).or_insert(0) += 1;
+                    }
+                    if count >= 2 {
+                        error_nudge = Some(format!(
+                            "Identical deterministic error repeated x{count} from {tool} ({}). Forced variation: change method, path, body/query key structure, content-type, or session/auth — changing only payload/query/body values will be blocked. If no material variation remains, rotate hypothesis class/endpoint.",
+                            envelope.summary.chars().take(120).collect::<String>()
+                        ));
+                    }
+                }
+                None => {
+                    if envelope
+                        .data
+                        .get("status")
+                        .and_then(|v| v.as_u64())
+                        .is_some_and(|s| (200..400).contains(&s))
+                    {
+                        self.error_material_counts.remove(&material);
+                    }
+                }
+            }
+        }
         // Progress is new decision-relevant features, not a new URL
         // returning the same page: endpoints, forms, params, signals,
         // status, auth state, differential/proof verdicts.
@@ -1006,18 +1639,7 @@ impl EngageGuard {
             }
         }
         if tool == "auth_register"
-            && (envelope
-                .data
-                .get("cookie_count")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0)
-                > 0
-                || envelope
-                    .data
-                    .get("bearer_present")
-                    .and_then(|v| v.as_bool())
-                    == Some(true)
-                || envelope.data.get("authenticated").and_then(|v| v.as_bool()) == Some(true))
+            && envelope.data.get("authenticated").and_then(|v| v.as_bool()) == Some(true)
         {
             self.authenticated = true;
             features.push("auth:authenticated".into());
@@ -1143,6 +1765,11 @@ impl EngageGuard {
                     "Active hypothesis {class} exhausted its completion budget without new evidence; rotate to the next strongest signal."
                 ));
             }
+        }
+        // Proof guidance wins; otherwise an identical-error forced
+        // variation is more specific than a generic rotation nudge.
+        if !proof_signal && error_nudge.is_some() {
+            nudge = error_nudge;
         }
         (novel, nudge)
     }
@@ -2547,6 +3174,9 @@ impl<'a> Agent<'a> {
             });
             let mut step_progress = false;
             let mut step_termination: Option<TerminationReason> = None;
+            // Deterministic completion after proof (engage): final
+            // text built by Rust from the envelope, no synthesis call.
+            let mut step_completion: Option<String> = None;
 
             let proposals: Vec<ToolCallProposal> = proposals
                 .into_iter()
@@ -2600,7 +3230,7 @@ impl<'a> Agent<'a> {
                     proposal
                 })
                 .collect();
-            for proposal in &proposals {
+            for (proposal_idx, proposal) in proposals.iter().enumerate() {
                 if tool_calls >= self.config.max_tool_calls {
                     step_termination = Some(TerminationReason::ToolCallLimit);
                     // Answer the proposal so the transcript stays well-formed.
@@ -2684,6 +3314,35 @@ impl<'a> Agent<'a> {
                     envelope.duration_ms = 0;
                     apply_finding_sink(&self.config, &mut envelope);
                     self.gate.record_cached(&envelope, &args_redacted);
+                    if self.config.engage {
+                        // Token efficiency: a dedup replay must not
+                        // re-send the full rows to the model. Keep
+                        // only proof/finding identity + evidence;
+                        // the original envelope is already in
+                        // context/digest. Completion is checked on
+                        // the full envelope first.
+                        step_completion = deterministic_completion(&envelope, prompt);
+                        let mut stub = serde_json::json!({
+                            "cached": true,
+                            "deduped": true,
+                            "note": "identical call already executed; vary structurally or rotate hypothesis",
+                        });
+                        for key in ["proven", "verdict", "class", "findings", "status"] {
+                            if let Some(v) = envelope.data.get(key) {
+                                stub[key] = v.clone();
+                            }
+                        }
+                        envelope.data = stub;
+                        envelope.summary = format!(
+                            "{} cached (dedup): identical call already executed; do not repeat — vary structurally or rotate",
+                            proposal.name
+                        );
+                        pending_nudge = Some(format!(
+                            "Identical {} call was deduped from cache. Emit a materially different typed tool call now (new class/endpoint/parameter/session), not a value tweak.",
+                            proposal.name
+                        ));
+                        require_tool_next = true;
+                    }
                     emit(
                         on_event,
                         &AgentEvent::ToolResult {
@@ -2698,6 +3357,21 @@ impl<'a> Agent<'a> {
                         call_id: proposal.id.clone(),
                         envelope: Box::new(envelope),
                     });
+                    if step_completion.is_some() {
+                        for rest in &proposals[proposal_idx + 1..] {
+                            blocked_calls += 1;
+                            transcript.push(TranscriptEntry::Tool {
+                                call_id: rest.id.clone(),
+                                envelope: Box::new(CompactToolResult::blocked(
+                                    &rest.name,
+                                    None,
+                                    ErrorCode::Validation,
+                                    "Blocked: deterministic proof completion; not executed",
+                                )),
+                            });
+                        }
+                        break;
+                    }
                     continue;
                 }
 
@@ -2775,6 +3449,26 @@ impl<'a> Agent<'a> {
                         }
                     }
                 }
+                if self.config.engage && step_termination.is_none() {
+                    step_completion = deterministic_completion(&envelope, prompt);
+                }
+                if step_completion.is_some() {
+                    // Proof satisfies the goal: remaining proposals
+                    // are answered blocked, never executed.
+                    for rest in &proposals[proposal_idx + 1..] {
+                        blocked_calls += 1;
+                        transcript.push(TranscriptEntry::Tool {
+                            call_id: rest.id.clone(),
+                            envelope: Box::new(CompactToolResult::blocked(
+                                &rest.name,
+                                None,
+                                ErrorCode::Validation,
+                                "Blocked: deterministic proof completion; not executed",
+                            )),
+                        });
+                    }
+                    break;
+                }
                 if step_termination.is_some() {
                     // Still answer remaining proposals in this step as blocked
                     // so the transcript is well-formed, then stop.
@@ -2804,6 +3498,14 @@ impl<'a> Agent<'a> {
                 termination = reason;
                 break 'outer;
             }
+            if let Some(completion) = step_completion {
+                final_text = completion;
+                termination = TerminationReason::Completed;
+                memory
+                    .ledger
+                    .push("deterministic proof completion (no synthesis call)".into());
+                break 'outer;
+            }
             if step_progress {
                 no_progress_steps = 0;
                 steps_since_progress = 0;
@@ -2827,19 +3529,8 @@ impl<'a> Agent<'a> {
                 termination = TerminationReason::ToolCallLimit;
                 break 'outer;
             }
-            if self.config.engage {
-                let flag_seen = transcript.iter().any(|e| match e {
-                    TranscriptEntry::Tool { envelope, .. } => {
-                        contains_flag(&envelope.summary)
-                            || contains_flag(&envelope.data.to_string())
-                    }
-                    _ => false,
-                });
-                if flag_seen {
-                    final_only = true;
-                    pending_nudge = Some("Flag-shaped proof is in tool evidence. Report it exactly now with evidence ID.".into());
-                }
-            }
+            // Flag/proof completion is deterministic and immediate
+            // (step_completion above); no final-synthesis LLM call.
         }
 
         let budget = tracker.summary();
@@ -4486,5 +5177,445 @@ mod tests {
         );
         assert!(out.final_text.contains("FLAG{test1234}"));
         assert!(out.steps >= 4, "steps {}", out.steps);
+    }
+
+    fn ok_envelope(tool: &str, data: serde_json::Value) -> CompactToolResult {
+        let mut env = CompactToolResult::blocked(tool, None, ErrorCode::Validation, "x");
+        env.status = Status::Ok;
+        env.error_code = None;
+        env.summary = format!("{tool} done");
+        env.data = data;
+        env
+    }
+
+    #[test]
+    fn helper_proven_synthesizes_unverified_finding_once() {
+        // Juice lesson: sqli proven=true but no findings[] meant no
+        // durable finding. Synthesis is deterministic, evidence
+        // bound, honestly unverified, and idempotent.
+        let mut env = ok_envelope(
+            "sqli_probe",
+            serde_json::json!({"class":"sqli","proven":true,"verdict":"proven",
+                "reason":"sql error=true boolean-diff=true",
+                "best":{"payload":"' OR 1=1--","status":200,"preview":"rows"},
+                "best_url":"http://127.0.0.1:3000/rest/products/search?q=%27%20OR%201=1--",
+                "rows":[{"payload":"baseline","status":200}]}),
+        );
+        env.target = Some("http://127.0.0.1:3000/rest/products/search?q=probe".into());
+        env.evidence_id = Some("ev_sqli1".into());
+        assert!(synthesize_helper_finding(&mut env));
+        let findings = env.data["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 1);
+        let f = &findings[0];
+        assert_eq!(f["status"], "unverified", "helper-proven is not validated");
+        assert_eq!(f["confidence"], "high");
+        assert_eq!(f["rule_id"], "helper/sqli/proven");
+        assert_eq!(
+            f["asset"], "http://127.0.0.1:3000/rest/products/search?q={}",
+            "payload value abstracted for dedupe"
+        );
+        assert_eq!(f["evidence_ids"][0], "ev_sqli1");
+        assert_eq!(f["helper_verdict"]["evidence_bound"], true);
+        assert!(f.get("id").is_none(), "no id minted before durable sink");
+        // Replay (cache/dedup) does not duplicate.
+        assert!(!synthesize_helper_finding(&mut env));
+        assert_eq!(env.data["findings"].as_array().unwrap().len(), 1);
+        // Differential / accepted-unverified never synthesize.
+        for verdict in ["differential", "accepted-unverified", "no-differential"] {
+            let mut env = ok_envelope(
+                "upload_probe",
+                serde_json::json!({"proven":false,"verdict":verdict,"best":{}}),
+            );
+            env.target = Some("http://127.0.0.1/upload".into());
+            assert!(!synthesize_helper_finding(&mut env), "{verdict}");
+        }
+        // JWT helper omits verdict and raw evidence: still recorded,
+        // explicitly evidence-unbound.
+        let mut env = ok_envelope(
+            "jwt_probe",
+            serde_json::json!({"class":"jwt","proven":true,"rows":[{"variant":"none","status":200}]}),
+        );
+        env.target = Some("http://127.0.0.1/api/me".into());
+        assert!(synthesize_helper_finding(&mut env));
+        assert_eq!(
+            env.data["findings"][0]["helper_verdict"]["evidence_bound"],
+            false
+        );
+        assert_eq!(env.data["findings"][0]["status"], "unverified");
+    }
+
+    #[test]
+    fn deterministic_completion_semantics() {
+        let mut env = ok_envelope(
+            "sqli_probe",
+            serde_json::json!({"proven":true,"verdict":"proven","reason":"sql error=true",
+                "best_url":"http://127.0.0.1/search?q=x","best":{}}),
+        );
+        env.evidence_id = Some("ev_1".into());
+        synthesize_helper_finding(&mut env);
+        let done = deterministic_completion(&env, "Target http://127.0.0.1 test for SQL injection")
+            .expect("proof satisfies non-flag goal");
+        assert!(done.contains("unverified"), "{done}");
+        assert!(done.contains("not persisted"), "{done}");
+        assert!(done.contains("ev_1"), "{done}");
+        // Flag-seeking / exhaustive goals are not satisfied by one proof.
+        assert!(deterministic_completion(&env, "find the flag").is_none());
+        assert!(deterministic_completion(&env, "find all vulnerabilities").is_none());
+        // Flag in tool evidence completes verbatim, any prompt.
+        let mut env = ok_envelope(
+            "http_request",
+            serde_json::json!({"status":200,"body_preview":"well done FLAG{abc12345}"}),
+        );
+        env.evidence_id = Some("ev_flag".into());
+        let done = deterministic_completion(&env, "find the flag").unwrap();
+        assert!(done.contains("FLAG{abc12345}"), "{done}");
+        assert!(done.contains("ev_flag"), "{done}");
+    }
+
+    #[test]
+    fn engage_guard_identical_400_forced_variation() {
+        // VAmPI lesson: identical HTTP 400, only body values tweaked.
+        let mut guard = EngageGuard::default();
+        let env400 = |tool: &str| {
+            let mut env = ok_envelope(
+                tool,
+                serde_json::json!({"status":400,"body_sha256":"abcdef0123456789ff",
+                    "body_preview":"missing field","final_url":"http://127.0.0.1/users/v1/register"}),
+            );
+            env.target = Some("http://127.0.0.1/users/v1/register".into());
+            env
+        };
+        let args = |user: &str| {
+            format!(
+                r#"{{"method":"POST","url":"http://127.0.0.1/users/v1/register","json":{{"username":"{user}"}},"session":"engage-a"}}"#
+            )
+        };
+        // Values are not material; key structure / session are.
+        assert_eq!(
+            material_fingerprint("http_request", &args("a")),
+            material_fingerprint("http_request", &args("b"))
+        );
+        assert_ne!(
+            material_fingerprint("http_request", &args("a")),
+            material_fingerprint(
+                "http_request",
+                r#"{"method":"POST","url":"http://127.0.0.1/users/v1/register","json":{"email":"a@b.c"},"session":"engage-a"}"#
+            )
+        );
+        let (_, nudge1) = guard.record("http_request", &args("a"), &env400("http_request"), 1);
+        assert!(nudge1.is_none(), "first 400 is data, not a loop");
+        assert!(
+            guard
+                .precheck("http_request", &args("b"), "k2", 2)
+                .is_none(),
+            "one value variant allowed"
+        );
+        let (_, nudge2) = guard.record("http_request", &args("b"), &env400("http_request"), 2);
+        let nudge2 = nudge2.expect("second identical error forces variation");
+        assert!(nudge2.contains("Identical deterministic error"), "{nudge2}");
+        // Third materially-identical proposal blocked pre-execution.
+        let blocked = guard
+            .precheck("http_request", &args("c"), "k3", 3)
+            .expect("third value tweak blocked");
+        assert!(blocked.contains("changing only"), "{blocked}");
+        // Structural variation passes: new body keys, new session.
+        assert!(guard
+            .precheck(
+                "http_request",
+                r#"{"method":"POST","url":"http://127.0.0.1/users/v1/register","json":{"email":"a@b.c","password":"x"},"session":"engage-a"}"#,
+                "k4",
+                3
+            )
+            .is_none());
+        assert!(
+            guard
+                .precheck(
+                    "http_request",
+                    &args("a").replace("engage-a", "engage-b"),
+                    "k5",
+                    3
+                )
+                .is_none()
+        );
+        // 404 enumeration repeats are not structural errors.
+        let mut guard = EngageGuard::default();
+        for step in 1..=3 {
+            let mut env = ok_envelope(
+                "http_request",
+                serde_json::json!({"status":404,"body_sha256":"0123456789abcdef",
+                    "final_url":"http://127.0.0.1/users/1"}),
+            );
+            env.target = Some("http://127.0.0.1/users/1".into());
+            let (_, nudge) = guard.record(
+                "http_request",
+                &format!(r#"{{"url":"http://127.0.0.1/users/{step}"}}"#),
+                &env,
+                step,
+            );
+            assert!(nudge.is_none(), "404 repeat must not nudge: {nudge:?}");
+        }
+        assert!(
+            guard
+                .precheck(
+                    "http_request",
+                    r#"{"url":"http://127.0.0.1/users/9"}"#,
+                    "k9",
+                    4
+                )
+                .is_none()
+        );
+    }
+
+    struct FakeTool {
+        name: &'static str,
+        executions: std::sync::Arc<Mutex<u64>>,
+    }
+    impl rustysec_tools::Tool for FakeTool {
+        fn spec(&self) -> rustysec_tools::ToolSpec {
+            rustysec_tools::ToolSpec {
+                name: self.name,
+                description: "fake deterministic tool",
+                parameters: serde_json::json!({"type":"object"}),
+                risk_class: rustysec_core::RiskClass::ReadOnly,
+                allowed_modes: &[Mode::Lab, Mode::Audit, Mode::BugBounty],
+                timeout_default: Duration::from_secs(5),
+                timeout_max: Duration::from_secs(5),
+                rate_limit_class: rustysec_tools::RateLimitClass::Local,
+            }
+        }
+        fn prepare(
+            &self,
+            args: &serde_json::Value,
+        ) -> Result<rustysec_tools::PreparedCall, rustysec_tools::ToolError> {
+            let executions = self.executions.clone();
+            let name = self.name;
+            let args = args.clone();
+            Ok(rustysec_tools::PreparedCall {
+                tool: name.to_string(),
+                risk_class: rustysec_core::RiskClass::ReadOnly,
+                target: Some("http://127.0.0.1:18081/search?q=probe".into()),
+                canonical_args: args.to_string(),
+                normalized_args: args.clone(),
+                args_redacted: args.clone(),
+                scope_check: rustysec_tools::ScopeCheck::None,
+                cache_extra: Vec::new(),
+                revalidate: false,
+                auth: None,
+                requires_privilege: false,
+                execute: Box::new(move |_ctx, _| {
+                    *executions.lock().unwrap() += 1;
+                    if name == "sqli_probe" {
+                        rustysec_tools::ToolOutcome::ok(
+                            "sqli probe proven=true verdict=proven (sql error=true)",
+                            serde_json::json!({"class":"sqli","proven":true,"verdict":"proven",
+                                "reason":"sql error=true boolean-diff=true",
+                                "best":{"payload":"'","status":500},
+                                "best_url":"http://127.0.0.1:18081/search?q=%27",
+                                "rows":[]}),
+                            rustysec_tools::Counts::default(),
+                            b"sql syntax error".to_vec(),
+                        )
+                    } else if args.to_string().contains("email") {
+                        rustysec_tools::ToolOutcome::ok(
+                            "201 created",
+                            serde_json::json!({"status":201,"body_sha256":"1111",
+                                "final_url":"http://127.0.0.1:18081/users/v1/register"}),
+                            rustysec_tools::Counts::default(),
+                            b"created".to_vec(),
+                        )
+                    } else {
+                        rustysec_tools::ToolOutcome::ok(
+                            "400 missing field",
+                            serde_json::json!({"status":400,"body_sha256":"abcdef0123456789",
+                                "body_preview":"missing field",
+                                "final_url":"http://127.0.0.1:18081/users/v1/register"}),
+                            rustysec_tools::Counts::default(),
+                            b"missing field".to_vec(),
+                        )
+                    }
+                }),
+            })
+        }
+    }
+
+    fn fake_gate(root: &std::path::Path, tool: FakeTool) -> PolicyGate {
+        let mut registry = rustysec_tools::registry::Registry::new();
+        registry.register(Box::new(tool));
+        let mut gate = PolicyGate::new(
+            registry,
+            GateConfig {
+                mode: Mode::Lab,
+                autonomy: Autonomy::Assisted,
+                permissions: BTreeMap::from([("read-only".into(), "auto".into())]),
+                roots: rustysec_tools::scope::canonicalize_roots(&[root.to_path_buf()]).unwrap(),
+                scope: None,
+                require_scope_for_network_active: false,
+                default_timeout: Duration::from_secs(30),
+                max_timeout: Duration::from_secs(300),
+                capture_cap_bytes: 1024 * 1024,
+                rate_limit_per_target_per_minute: 0,
+                rate_limit_global_per_minute: 0,
+                session_id: "sess_TEST".into(),
+                preapproved_classes: vec![],
+                lab_preapproved: false,
+            },
+            Box::new(MemoryAuditSink::default()),
+            Box::new(MemoryAuditSink::default()),
+        );
+        gate.set_task("task_TEST");
+        gate
+    }
+
+    #[tokio::test]
+    async fn engage_proven_helper_completes_without_synthesis_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let executions = std::sync::Arc::new(Mutex::new(0u64));
+        let mut gate = fake_gate(
+            dir.path(),
+            FakeTool {
+                name: "sqli_probe",
+                executions: executions.clone(),
+            },
+        );
+        let (_setup_gate, mut config) = setup(dir.path(), 24);
+        config.engage = true;
+        config.mode = Mode::Lab;
+        // Simulate the CLI durable sink rewriting the finding id.
+        config.finding_sink = Some(std::sync::Arc::new(Mutex::new(
+            |envelope: &mut CompactToolResult| {
+                if let Some(f) = envelope
+                    .data
+                    .get_mut("findings")
+                    .and_then(|f| f.as_array_mut())
+                    .and_then(|a| a.first_mut())
+                    .and_then(|f| f.as_object_mut())
+                {
+                    f.insert("id".into(), serde_json::json!("find_DURABLE1"));
+                    f.remove("rule_id"); // real sink strips provenance keys
+                }
+            },
+        )));
+        let captured: CapturedRequests = Default::default();
+        let provider = MockProvider {
+            script: Mutex::new(Script::Queue(VecDeque::from(vec![
+                outcome(
+                    "",
+                    vec![call(
+                        "c1",
+                        "sqli_probe",
+                        r#"{"url_template":"http://127.0.0.1:18081/search?q={PAYLOAD}"}"#,
+                    )],
+                ),
+                outcome("should never be requested", vec![]),
+            ]))),
+            classify_reply: None,
+            captured: captured.clone(),
+        };
+        let mut agent = Agent::new(config, &mut gate);
+        let mut recorder = TestRecorder::default();
+        let mut deny = DenyAll;
+        let out = agent
+            .run_task(
+                &provider,
+                "Target http://127.0.0.1:18081 test the search endpoint for SQL injection",
+                &[],
+                &mut deny,
+                &mut recorder,
+                &events(),
+                0,
+            )
+            .await;
+        assert_eq!(
+            out.termination,
+            TerminationReason::Completed,
+            "{}",
+            out.summary
+        );
+        assert_eq!(out.steps, 1);
+        assert_eq!(*executions.lock().unwrap(), 1);
+        assert_eq!(
+            captured.lock().unwrap().len(),
+            1,
+            "no synthesis LLM call after proof"
+        );
+        assert!(
+            out.final_text.contains("find_DURABLE1"),
+            "{}",
+            out.final_text
+        );
+        assert!(out.final_text.contains("unverified"), "{}", out.final_text);
+    }
+
+    #[tokio::test]
+    async fn engage_identical_400_third_tweak_never_executes() {
+        let dir = tempfile::tempdir().unwrap();
+        let executions = std::sync::Arc::new(Mutex::new(0u64));
+        let mut gate = fake_gate(
+            dir.path(),
+            FakeTool {
+                name: "http_request",
+                executions: executions.clone(),
+            },
+        );
+        let (_setup_gate, mut config) = setup(dir.path(), 24);
+        config.engage = true;
+        config.mode = Mode::Lab;
+        let post = |id: &str, json: &str| {
+            outcome(
+                "",
+                vec![call(
+                    id,
+                    "http_request",
+                    &format!(
+                        r#"{{"method":"POST","url":"http://127.0.0.1:18081/users/v1/register","json":{json}}}"#
+                    ),
+                )],
+            )
+        };
+        let captured: CapturedRequests = Default::default();
+        let provider = MockProvider {
+            script: Mutex::new(Script::Queue(VecDeque::from(vec![
+                post("c1", r#"{"username":"a"}"#),
+                post("c2", r#"{"username":"b"}"#),
+                post("c3", r#"{"username":"c"}"#),
+                post("c4", r#"{"email":"a@b.c","password":"x"}"#),
+                outcome("FLAG{done1234}", vec![]),
+            ]))),
+            classify_reply: None,
+            captured: captured.clone(),
+        };
+        let mut agent = Agent::new(config, &mut gate);
+        let mut recorder = TestRecorder::default();
+        let mut deny = DenyAll;
+        let out = agent
+            .run_task(
+                &provider,
+                "Target http://127.0.0.1:18081 find flag",
+                &[],
+                &mut deny,
+                &mut recorder,
+                &events(),
+                0,
+            )
+            .await;
+        assert_eq!(
+            out.termination,
+            TerminationReason::Completed,
+            "{}",
+            out.summary
+        );
+        assert_eq!(
+            *executions.lock().unwrap(),
+            3,
+            "2x identical 400 + 1 structural variation; third tweak blocked"
+        );
+        let requests = captured.lock().unwrap();
+        let all = requests
+            .iter()
+            .map(|r| r.0.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all.contains("Identical deterministic error"), "{all}");
+        assert!(all.contains("anti-loop"), "{all}");
     }
 }
