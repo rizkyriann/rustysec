@@ -1,7 +1,8 @@
 //! Per-class proof helpers (AX Phase 3/4): general deterministic
 //! probes producing minimum proof. Intrusive, scope-checked in Rust.
 use crate::http_tools::{
-    HttpArgs, do_http, parse_url, prepared, spec, url_encode, validate_session, validate_url,
+    HttpArgs, do_http, parse_url, prepared, spec, surface_digest, url_encode, validate_session,
+    validate_url,
 };
 use crate::{
     Counts, ErrorCode, PreparedCall, ScopeCheck, Tool, ToolContext, ToolError, ToolOutcome,
@@ -163,7 +164,10 @@ fn execute_class(ctx: &ToolContext, class: &str, a: &ClassArgs) -> ToolOutcome {
                 }
                 rows.push(
                     json!({"payload":payload,"status":r.status,"len":r.body.len(),
-                    "diff":diff,"marker":text.contains(&m)}),
+                    "diff":diff,"marker":text.contains(&m),
+                    "preview":if diff || text.contains(&m) {
+                        rustysec_core::redact::truncate(&rustysec_core::redact::redact(&text), 320)
+                    } else { String::new() }}),
                 );
                 raw.extend_from_slice(&r.body);
                 texts.push(text);
@@ -175,9 +179,40 @@ fn execute_class(ctx: &ToolContext, class: &str, a: &ClassArgs) -> ToolOutcome {
         }
     }
     let (proven, why) = verdict(class, &m, &rows, &texts);
+    let best = rows
+        .iter()
+        .skip(1)
+        .find(|r| r["diff"] == json!(true) || r["marker"] == json!(true))
+        .cloned()
+        .unwrap_or(json!({}));
+    let best_url = best
+        .get("payload")
+        .and_then(|v| v.as_str())
+        .map(|pl| a.url_template.replace("{PAYLOAD}", &url_encode(pl)))
+        .unwrap_or_default();
+    let diffs = rows.iter().filter(|r| r["diff"] == json!(true)).count();
+    let verdict_label = if proven {
+        "proven"
+    } else if diffs > 0 {
+        "differential"
+    } else {
+        "no-differential"
+    };
     ToolOutcome::ok(
-        format!("{class} probe proven={proven} ({why})"),
-        json!({"class":class,"proven":proven,"reason":why,"rows":rows}),
+        format!(
+            "{class} probe proven={proven} verdict={verdict_label} ({why}) best_url={best_url} best_payload={}; next={}",
+            best.get("payload").and_then(|v| v.as_str()).unwrap_or(""),
+            if proven {
+                "fetch/report proof"
+            } else if diffs > 0 {
+                "deepen differing row one variable"
+            } else {
+                "rotate hypothesis/endpoint"
+            }
+        ),
+        json!({"class":class,"proven":proven,"verdict":verdict_label,"reason":why,"best":best,"best_url":best_url,
+            "next_action":if proven{"exploit best_url: vary payload/path/object one variable with http_request/http_probe_set to complete proof; do not rerun helper"}else if diffs>0{"deepen differing row one variable"}else{"rotate hypothesis/endpoint"},
+            "rows":rows}),
         Counts {
             shown: rows.len() as u64,
             total: rows.len() as u64,
@@ -225,10 +260,29 @@ impl Tool for IdorCheck {
                 let mut rows = Vec::new();
                 let mut proven = false;
                 let mut raw = Vec::new();
-                for id in &a.ids {
+                let mut distinct_objects: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                let mut distinct_unauth: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                let mut ids = a.ids.clone();
+                if ids.len() < 6 {
+                    for n in 0..=10u64 {
+                        let v = n.to_string();
+                        if !ids.contains(&v) {
+                            ids.push(v);
+                        }
+                    }
+                }
+                for id in &ids {
                     let url = a.url_template.replace("{ID}", &url_encode(id));
                     let ra = do_http(ctx, &http("GET", url.clone(), a.session_a.clone()));
-                    let rb = do_http(ctx, &http("GET", url, a.session_b.clone()));
+                    let rb = do_http(ctx, &http("GET", url.clone(), a.session_b.clone()));
+                    let ru = do_http(ctx, &http("GET", url.clone(), None));
+                    if let Ok((u, _, _)) = &ru
+                        && u.status == 200
+                    {
+                        distinct_unauth.insert(crate::sha256_hex(&u.body));
+                    }
                     if let (Ok((x, _, _)), Ok((y, _, _))) = (&ra, &rb) {
                         let same = x.status == 200
                             && y.status == 200
@@ -236,19 +290,63 @@ impl Tool for IdorCheck {
                                 &String::from_utf8_lossy(&x.body),
                                 &String::from_utf8_lossy(&y.body),
                             );
-                        if same && a.session_a != a.session_b {
+                        // Same object for A and B is proof only when
+                        // unauthenticated access is denied/different;
+                        // otherwise it is a public object.
+                        let unauth_same = matches!(&ru, Ok((u,_,_)) if u.status == 200 && !bodies_differ(&String::from_utf8_lossy(&u.body), &String::from_utf8_lossy(&x.body)));
+                        if same && a.session_a != a.session_b && !unauth_same {
                             proven = true;
                         }
+                        if x.status == 200 {
+                            distinct_objects.insert(crate::sha256_hex(&x.body));
+                        }
+                        let preview = rustysec_core::redact::truncate(
+                            &rustysec_core::redact::redact(&String::from_utf8_lossy(&x.body)),
+                            320,
+                        );
                         rows.push(json!({"id":id,"a_status":x.status,"b_status":y.status,
-                            "a_len":x.body.len(),"b_len":y.body.len(),"same_object":same}));
+                            "unauth_status":ru.as_ref().map(|(u,_,_)|u.status).unwrap_or(0),
+                            "a_len":x.body.len(),"b_len":y.body.len(),"same_object":same,
+                            "preview":preview,
+                            "surface":surface_digest(&String::from_utf8_lossy(&x.body), &url)}));
                         raw.extend_from_slice(&y.body);
                     } else {
                         rows.push(json!({"id":id,"error":"request failed"}));
                     }
                 }
+                let unauthenticated_objects = distinct_unauth.len() > 1;
+                if unauthenticated_objects {
+                    proven = true;
+                }
+                let verdict_label = if proven {
+                    "proven"
+                } else if distinct_objects.len() > 1 {
+                    "differential"
+                } else {
+                    "no-differential"
+                };
+                let best = rows
+                    .iter()
+                    .find(|r| r["same_object"] == json!(true))
+                    .or_else(|| rows.first())
+                    .cloned()
+                    .unwrap_or(json!({}));
                 ToolOutcome::ok(
-                    format!("idor proven={proven}"),
-                    json!({"class":"idor","proven":proven,"rows":rows}),
+                    format!(
+                        "idor proven={proven} verdict={verdict_label} distinct_objects={} best_id={}; next={}",
+                        best.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                        distinct_objects.len(),
+                        if proven {
+                            "vary object id/session with http_request to complete proof; do not rerun helper"
+                        } else {
+                            "try adjacent ids or a second own session, then rotate"
+                        }
+                    ),
+                    json!({"class":"idor","proven":proven,"verdict":verdict_label,
+                        "distinct_objects":distinct_objects.len(),"distinct_unauth_objects":distinct_unauth.len(),
+                        "best":best,"next_action":if proven{"vary object id/session with http_request to complete proof; do not rerun helper"}
+                            else{"try adjacent ids or second own session, then rotate"},
+                        "rows":rows}),
                     Counts {
                         shown: rows.len() as u64,
                         total: rows.len() as u64,
@@ -271,6 +369,8 @@ struct UploadArgs {
     session: Option<String>,
     #[serde(default)]
     check_url_template: Option<String>,
+    #[serde(default)]
+    extra_fields: BTreeMap<String, String>,
 }
 pub struct UploadProbe;
 impl Tool for UploadProbe {
@@ -278,7 +378,7 @@ impl Tool for UploadProbe {
         spec(
             "upload_probe",
             "Upload marker file (ext/MIME matrix), optionally fetch {NAME} check URL.",
-            json!({"type":"object","properties":{"url":{"type":"string"},"field":{"type":"string"},"session":{"type":"string"},"check_url_template":{"type":"string"}},"required":["url","field"],"additionalProperties":false}),
+            json!({"type":"object","properties":{"url":{"type":"string"},"field":{"type":"string"},"session":{"type":"string"},"check_url_template":{"type":"string"},"extra_fields":{"type":"object","additionalProperties":{"type":"string"}}},"required":["url","field"],"additionalProperties":false}),
             RiskClass::Intrusive,
         )
     }
@@ -302,11 +402,27 @@ impl Tool for UploadProbe {
                     ("php5", "image/png"),
                     ("phtml", "image/jpeg"),
                     ("svg", "image/svg+xml"),
+                    ("php.txt", "text/plain"),
+                    ("txt.php", "image/png"),
+                    ("PHP", "image/png"),
                 ] {
                     let name = format!("{m}.{ext}");
                     let boundary = format!("----rsx{m}");
-                    let body = format!(
-                        "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"; filename=\"{name}\"\r\nContent-Type: {mime}\r\n\r\n{m}\r\n--{boundary}--\r\n",
+                    let mut body = String::new();
+                    for (k, v) in &a.extra_fields {
+                        body += &format!(
+                            "--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n"
+                        );
+                    }
+                    // Harmless evaluated canary: executed server code
+                    // emits 42<marker>; inert storage echoes source.
+                    let content = if matches!(ext, "php" | "php5" | "phtml" | "PHP" | "txt.php") {
+                        format!("<?php echo 6*7; ?>{m}")
+                    } else {
+                        m.clone()
+                    };
+                    body += &format!(
+                        "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"; filename=\"{name}\"\r\nContent-Type: {mime}\r\n\r\n{content}\r\n--{boundary}--\r\n",
                         a.field
                     );
                     let mut h = http("POST", a.url.clone(), a.session.clone());
@@ -319,28 +435,148 @@ impl Tool for UploadProbe {
                         Ok((r, _, _)) => {
                             let text = String::from_utf8_lossy(&r.body).to_string();
                             let mut accessible = false;
+                            let mut executed = false;
+                            let mut stored_url = String::new();
+                            let mut check_urls = Vec::new();
                             if let Some(t) = &a.check_url_template {
-                                let cu = t.replace("{NAME}", &name);
-                                if let Ok((cr, _, _)) =
-                                    do_http(ctx, &http("GET", cu, a.session.clone()))
-                                {
-                                    accessible = String::from_utf8_lossy(&cr.body).contains(&m);
-                                    raw.extend_from_slice(&cr.body);
+                                check_urls.push(t.replace("{NAME}", &name));
+                            }
+                            // Generic stored-file discovery: locations
+                            // echoed in body/headers, plus conventional
+                            // sibling directories relative to upload URL.
+                            for token in text.split(|c: char| {
+                                c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '(' | ')')
+                            }) {
+                                let t = token.trim_matches(|c| matches!(c, ',' | ';'));
+                                if t.contains(&name) && t.len() <= 300 {
+                                    check_urls.push(t.to_string());
                                 }
                             }
-                            if accessible && ext != "txt" {
+                            if let Some(loc) = r.headers.get("location") {
+                                check_urls.push(loc.clone());
+                            }
+                            if let Some(p) = parse_url(&a.url) {
+                                let origin = format!("{}://{}:{}", p.scheme, p.host, p.port);
+                                let dir = p.path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                                for d in [
+                                    "uploads",
+                                    "upload",
+                                    "files",
+                                    "file",
+                                    "media",
+                                    "static/uploads",
+                                    "public/uploads",
+                                ] {
+                                    check_urls.push(format!("{origin}/{d}/{name}"));
+                                    if !dir.is_empty() {
+                                        check_urls.push(format!("{origin}{dir}/{d}/{name}"));
+                                    }
+                                }
+                                check_urls.push(format!("{origin}/{name}"));
+                                if !dir.is_empty() {
+                                    check_urls.push(format!("{origin}{dir}/{name}"));
+                                }
+                            }
+                            check_urls.sort();
+                            check_urls.dedup();
+                            let mut checked = Vec::new();
+                            for cu in check_urls.into_iter().take(24) {
+                                let absolute = if cu.starts_with("http://")
+                                    || cu.starts_with("https://")
+                                {
+                                    cu
+                                } else if let Some(path) = cu.strip_prefix('/') {
+                                    match parse_url(&a.url) {
+                                        Some(p) => {
+                                            format!("{}://{}:{}/{}", p.scheme, p.host, p.port, path)
+                                        }
+                                        None => continue,
+                                    }
+                                } else if cu.contains('/') {
+                                    match a.url.rsplit_once('/') {
+                                        Some((base, _)) => format!("{base}/{cu}"),
+                                        None => continue,
+                                    }
+                                } else {
+                                    continue;
+                                };
+                                if let Ok((cr, final_url, _)) =
+                                    do_http(ctx, &http("GET", absolute, a.session.clone()))
+                                {
+                                    let body_text = String::from_utf8_lossy(&cr.body);
+                                    let hit = body_text.contains(&m);
+                                    if hit {
+                                        accessible = true;
+                                        stored_url = final_url.clone();
+                                        if body_text.contains(&format!("42{m}")) {
+                                            executed = true;
+                                        }
+                                    }
+                                    checked.push(
+                                        json!({"url":final_url,"status":cr.status,"marker":hit}),
+                                    );
+                                    raw.extend_from_slice(&cr.body);
+                                    if hit {
+                                        break;
+                                    }
+                                }
+                            }
+                            if executed || (accessible && ext != "txt") {
                                 proven = true;
                             }
                             rows.push(json!({"ext":ext,"status":r.status,
-                                "name_echoed":text.contains(&name),"accessible":accessible}));
+                                "name_echoed":text.contains(&name),"accessible":accessible,
+                                "executed":executed,"stored_url":stored_url,
+                                "checked":checked,
+                                "preview":rustysec_core::redact::truncate(
+                                    &rustysec_core::redact::redact(&text), 320)}));
                             raw.extend_from_slice(&r.body);
                         }
                         Err(e) => rows.push(json!({"ext":ext,"error":e})),
                     }
                 }
+                let accepted = rows
+                    .iter()
+                    .filter(|r| {
+                        r["name_echoed"] == json!(true)
+                            || matches!(r["status"].as_u64(), Some(200..=399))
+                    })
+                    .count();
+                let verdict_label = if proven {
+                    "proven"
+                } else if accepted > 0 {
+                    "accepted-unverified"
+                } else {
+                    "rejected"
+                };
+                let best = rows
+                    .iter()
+                    .find(|r| r["executed"] == json!(true))
+                    .or_else(|| rows.iter().find(|r| r["accessible"] == json!(true)))
+                    .cloned()
+                    .unwrap_or(json!({}));
                 ToolOutcome::ok(
-                    format!("upload proven={proven}"),
-                    json!({"class":"upload","proven":proven,"rows":rows}),
+                    format!(
+                        "upload proven={proven} verdict={verdict_label} stored_url={} executed={}; next={}",
+                        best.get("stored_url")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(""),
+                        best.get("executed")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                        if proven {
+                            "fetch stored_url from rows; execution canary 42<marker> means code executed"
+                        } else if accepted > 0 {
+                            "locate stored file from echoed name/check rows; vary field/session once"
+                        } else {
+                            "rotate hypothesis/endpoint"
+                        }
+                    ),
+                    json!({"class":"upload","proven":proven,"verdict":verdict_label,"best":best,
+                        "next_action":if proven{"fetch stored_url from rows and report proof"}
+                            else if accepted>0{"locate stored file; vary field/session once"}
+                            else{"rotate hypothesis/endpoint"},
+                        "rows":rows}),
                     Counts {
                         shown: rows.len() as u64,
                         total: rows.len() as u64,

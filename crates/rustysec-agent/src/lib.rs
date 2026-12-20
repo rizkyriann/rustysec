@@ -90,6 +90,8 @@ pub const ENGAGE_TOOLS: &[&str] = &[
     "http_request",
     "http_probe_set",
     "auth_login",
+    "site_map",
+    "auth_register",
     "httpx_probe",
     "katana_crawl",
     "ffuf_discover",
@@ -576,7 +578,14 @@ const CLASS_HELPERS: &[(&[&str], &str, &str)] = &[
         "command-injection",
     ),
     (
-        &["search", "query", "sql", "database", "login"],
+        &[
+            "search",
+            "search-query",
+            "query",
+            "sql",
+            "database",
+            "login",
+        ],
         "sqli_probe",
         "sqli",
     ),
@@ -587,7 +596,21 @@ const CLASS_HELPERS: &[(&[&str], &str, &str)] = &[
         "lfi",
     ),
     (
-        &["id=", "profile", "account", "order", "idor"],
+        &[
+            "id=",
+            "user_id",
+            "account_id",
+            "object-id",
+            "profile",
+            "account",
+            "order",
+            "invoice",
+            "document",
+            "/users/",
+            "/user/",
+            "/orders/",
+            "idor",
+        ],
         "idor_check",
         "idor",
     ),
@@ -633,13 +656,24 @@ struct EngageGuard {
     class_attempts: HashMap<&'static str, u64>,
     class_cooldown_until: HashMap<&'static str, u64>,
     seen_signatures: HashSet<String>,
+    seen_features: HashSet<String>,
     evidence_digest: Vec<String>,
     progress_score: i64,
+    active_class: Option<&'static str>,
+    active_since_step: u64,
+    active_actions: u64,
+    active_no_evidence: u64,
+    last_verdict: Option<String>,
+    helper_target_attempts: HashMap<String, u64>,
+    site_mapped: bool,
+    authenticated: bool,
+    proven_classes: HashSet<&'static str>,
+    proven_next: Option<String>,
 }
 
 impl EngageGuard {
-    const MAX_EVIDENCE_SLICES: u64 = 10;
-    const MAX_SLICES_PER_EVIDENCE: u64 = 2;
+    const MAX_EVIDENCE_SLICES: u64 = 4;
+    const MAX_SLICES_PER_EVIDENCE: u64 = 1;
     const CLASS_ATTEMPT_LIMIT: u64 = 3;
     const CLASS_COOLDOWN_STEPS: u64 = 6;
 
@@ -656,6 +690,34 @@ impl EngageGuard {
             .map(|(i, (kws, tool, class))| {
                 let hits = kws.iter().filter(|k| h.contains(**k)).count() as i64;
                 let attempts = *self.class_attempts.get(class).unwrap_or(&0) as i64;
+                let object_signal = *class == "idor"
+                    && (h.contains("object-id")
+                        || h.split(|c: char| {
+                            !c.is_ascii_alphanumeric() && c != '=' && c != '/' && c != '_'
+                        })
+                        .any(|w| {
+                            (w.starts_with("id=") || w.contains("_id="))
+                                && w.rsplit('=').next().is_some_and(|v| {
+                                    !v.is_empty() && v.chars().all(|c| c.is_ascii_digit())
+                                })
+                        })
+                        || h.split('/').any(|seg| {
+                            !seg.is_empty()
+                                && seg.chars().all(|c| c.is_ascii_digit())
+                                && h.contains("/users/")
+                        }));
+                let signal_boost = match *class {
+                    "lfi" if h.contains("file-param") => 12,
+                    "upload" if h.contains("\"upload\"") => 12,
+                    "idor" if h.contains("object-id") => 12,
+                    "sqli" if h.contains("search-query") => 6,
+                    _ => 0,
+                };
+                let active_boost = if self.active_class == Some(class) {
+                    4
+                } else {
+                    0
+                };
                 // Rotation tie-break: classes take turns leading when
                 // no signal separates them, so an opaque prompt still
                 // cycles through every class across steps.
@@ -664,7 +726,15 @@ impl EngageGuard {
                 } else {
                     0
                 };
-                (hits * 3 - attempts * 2 + rotation, i, *tool)
+                (
+                    hits * 3 - attempts * 2
+                        + rotation
+                        + signal_boost
+                        + active_boost
+                        + if object_signal { 9 } else { 0 },
+                    i,
+                    *tool,
+                )
             })
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
@@ -681,6 +751,51 @@ impl EngageGuard {
         out
     }
 
+    fn phase(&self, step: u64, max_steps: u64) -> &'static str {
+        if self.active_class.is_some() && step > 4 {
+            if step * 4 >= max_steps * 3 {
+                "finish"
+            } else {
+                "exploit"
+            }
+        } else if step <= (max_steps / 4).clamp(4, 12) {
+            "explore"
+        } else if step * 4 >= max_steps * 3 {
+            "finish"
+        } else {
+            "exploit"
+        }
+    }
+    fn strategy_hint(&self, step: u64, max_steps: u64, helpers: &[&str]) -> String {
+        let remaining = max_steps.saturating_sub(step);
+        format!(
+            "Phase={} step={}/{} remaining={} active={} verdict={} site_mapped={} authenticated={}. Helpers={}. {}",
+            self.phase(step, max_steps),
+            step,
+            max_steps,
+            remaining,
+            self.active_class.unwrap_or("none"),
+            self.last_verdict.as_deref().unwrap_or("none"),
+            self.site_mapped,
+            self.authenticated,
+            helpers.join(","),
+            if self.proven_classes.is_empty() {
+                match self.phase(step, max_steps) {
+                    "explore" => {
+                        "site_map first; if auth wall auth_register session=engage-a then site_map session=engage-a; choose ONE strongest hypothesis."
+                    }
+                    "exploit" => {
+                        "complete active hypothesis: helper/http_probe_set one variable at a time; do not broaden or re-read evidence."
+                    }
+                    _ => {
+                        "finish: spend remaining steps only on best proof path; fetch/report proof, no new recon."
+                    }
+                }
+            } else {
+                "PROVEN hypothesis exists: exploit best row now with http_request/http_probe_set, vary payload/path/object/session one variable to complete proof; never rerun proven helper or broaden recon."
+            }
+        )
+    }
     fn evidence_budget_exhausted(&self) -> bool {
         self.evidence_slices_total >= Self::MAX_EVIDENCE_SLICES
     }
@@ -697,6 +812,16 @@ impl EngageGuard {
 
     /// Pre-execution block reason, if this proposal is a loop.
     fn precheck(&self, tool: &str, arguments: &str, dedup_key: &str, step: u64) -> Option<String> {
+        if let Some(class) = class_of(tool)
+            && self.proven_classes.contains(class)
+        {
+            return Some(format!(
+                "class {class} already proven; do not rerun helper. Exploit best row with http_request/http_probe_set: {}",
+                self.proven_next
+                    .as_deref()
+                    .unwrap_or("vary payload/path/object one variable")
+            ));
+        }
         if let Some(class) = class_of(tool)
             && let Some(until) = self.class_cooldown_until.get(class)
             && step < *until
@@ -738,6 +863,22 @@ impl EngageGuard {
                 return Some(format!(
                     "evidence {id} already sliced {} times; use the digest in context and emit a new probe",
                     Self::MAX_SLICES_PER_EVIDENCE
+                ));
+            }
+        }
+        if let Some(class) = class_of(tool) {
+            let target_key = format!(
+                "{class}:{}",
+                arguments.chars().take(180).collect::<String>()
+            );
+            let attempts = self
+                .helper_target_attempts
+                .get(&target_key)
+                .copied()
+                .unwrap_or(0);
+            if attempts >= 2 && self.active_class != Some(class) {
+                return Some(format!(
+                    "class {class} already tested twice on this target without a differential verdict; rotate hypothesis or change endpoint/parameter/session"
                 ));
             }
         }
@@ -789,49 +930,221 @@ impl EngageGuard {
             envelope.status.as_str(),
             envelope.summary.chars().take(120).collect::<String>()
         );
-        let novel = self.seen_signatures.insert(signature);
-        let proof_signal = contains_flag(&envelope.summary)
-            || contains_flag(&envelope.data.to_string())
-            || ["vulnerable", "confirmed", "proof", "flag{"]
-                .iter()
-                .any(|k| envelope.summary.to_ascii_lowercase().contains(k));
-        if novel && envelope.status == Status::Ok {
-            self.progress_score += if proof_signal { 5 } else { 1 };
+        let novel_signature = self.seen_signatures.insert(signature);
+        let data_text = envelope.data.to_string();
+        let proven = envelope
+            .data
+            .get("proven")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let verdict = envelope
+            .data
+            .get("verdict")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let proof_signal = proven
+            || contains_flag(&envelope.summary)
+            || contains_flag(&data_text)
+            || verdict == "proven";
+        let differential = matches!(verdict, "differential" | "accepted-unverified")
+            || envelope
+                .data
+                .get("diff_count")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+                > 0;
+        // Progress is new decision-relevant features, not a new URL
+        // returning the same page: endpoints, forms, params, signals,
+        // status, auth state, differential/proof verdicts.
+        let mut features = Vec::new();
+        if let Some(t) = &envelope.target {
+            let path = t.split('?').next().unwrap_or(t);
+            features.push(format!("endpoint:{path}"));
+            for pair in t.split('?').nth(1).unwrap_or("").split('&') {
+                if let Some((k, _)) = pair.split_once('=') {
+                    features.push(format!("param:{k}"));
+                }
+            }
+        }
+        features.push(format!(
+            "status:{}",
+            envelope
+                .data
+                .get("status")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+        ));
+        let surface = envelope
+            .data
+            .get("surface")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        for key in ["links", "forms", "params", "signals"] {
+            if let Some(items) = surface.get(key).and_then(|v| v.as_array()) {
+                for item in items.iter().take(24) {
+                    features.push(format!(
+                        "{key}:{}",
+                        item.to_string().chars().take(100).collect::<String>()
+                    ));
+                }
+            }
+        }
+        if tool == "site_map" {
+            self.site_mapped = true;
+            if let Some(forms) = envelope.data.get("forms").and_then(|v| v.as_array()) {
+                for f in forms {
+                    features.push(format!(
+                        "form:{}",
+                        f.to_string().chars().take(120).collect::<String>()
+                    ));
+                }
+            }
+            if let Some(sigs) = envelope.data.get("signals").and_then(|v| v.as_array()) {
+                for x in sigs {
+                    features.push(format!("signal:{x}"));
+                }
+            }
+        }
+        if tool == "auth_register"
+            && (envelope
+                .data
+                .get("cookie_count")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+                > 0
+                || envelope
+                    .data
+                    .get("bearer_present")
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+                || envelope.data.get("authenticated").and_then(|v| v.as_bool()) == Some(true))
+        {
+            self.authenticated = true;
+            features.push("auth:authenticated".into());
+        }
+        if differential {
+            features.push(format!(
+                "differential:{tool}:{}",
+                envelope.target.as_deref().unwrap_or("")
+            ));
+        }
+        if proof_signal {
+            features.push(format!("proof:{tool}"));
+        }
+        let new_features = features
+            .into_iter()
+            .filter(|f| self.seen_features.insert(f.clone()))
+            .count();
+        let novel = envelope.status == Status::Ok
+            && (proof_signal
+                || differential
+                || new_features >= 2
+                || (novel_signature && new_features >= 1));
+        if novel {
+            self.progress_score += if proof_signal {
+                10
+            } else if differential {
+                5
+            } else {
+                new_features.min(4) as i64
+            };
             let line = format!(
                 "{} {} {}",
                 tool,
                 envelope.evidence_id.as_deref().unwrap_or("-"),
-                envelope.summary.chars().take(90).collect::<String>()
+                envelope.summary.chars().take(110).collect::<String>()
             );
             if !self.evidence_digest.contains(&line) {
                 self.evidence_digest.push(line);
-                if self.evidence_digest.len() > 4 {
+                if self.evidence_digest.len() > 6 {
                     self.evidence_digest.remove(0);
                 }
             }
         }
         let mut nudge = None;
         if let Some(class) = class_of(tool) {
+            let target_key = format!(
+                "{class}:{}",
+                arguments.chars().take(180).collect::<String>()
+            );
+            *self.helper_target_attempts.entry(target_key).or_insert(0) += 1;
+            if self.active_class != Some(class) {
+                self.active_class = Some(class);
+                self.active_since_step = step;
+                self.active_actions = 0;
+                self.active_no_evidence = 0;
+            }
+            self.active_actions += 1;
             if proof_signal {
+                self.proven_classes.insert(class);
+                self.proven_next = envelope
+                    .data
+                    .get("next_action")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+            }
+            if proof_signal || differential {
+                self.active_no_evidence = 0;
                 self.class_attempts.remove(class);
                 self.class_cooldown_until.remove(class);
+                self.last_verdict = Some(format!(
+                    "{class}:{}",
+                    if proof_signal {
+                        "proven"
+                    } else {
+                        "differential"
+                    }
+                ));
+                nudge = Some(format!(
+                    "Helper verdict {class}={}. Stay on this hypothesis and complete it now: {}",
+                    if proof_signal {
+                        "proven"
+                    } else {
+                        "differential"
+                    },
+                    envelope
+                        .data
+                        .get("next_action")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("deepen one variable and fetch proof")
+                ));
             } else {
+                self.active_no_evidence += 1;
+                self.last_verdict = Some(format!("{class}:no-differential"));
                 let attempts = {
                     let a = self.class_attempts.entry(class).or_insert(0);
                     *a += 1;
                     *a
                 };
-                if attempts >= Self::CLASS_ATTEMPT_LIMIT {
+                if attempts >= Self::CLASS_ATTEMPT_LIMIT || self.active_no_evidence >= 3 {
                     self.class_cooldown_until
                         .insert(class, step + Self::CLASS_COOLDOWN_STEPS);
                     self.class_attempts.insert(class, 0);
+                    self.active_class = None;
                     nudge = Some(format!(
-                        "Hypothesis rotation: class {class} failed {attempts} attempts without proof and is on cooldown. Record the negative result, then test a different class next."
+                        "Hypothesis rotation: class {class} produced no differential evidence after {attempts} attempts and is on cooldown. Record the negative result, then test a different class/endpoint next."
+                    ));
+                } else {
+                    nudge = Some(format!(
+                        "Helper verdict {class}=no-differential. One confirmation variant maximum (different endpoint/parameter/session), then rotate; do not repeat the same helper target."
                     ));
                 }
             }
+        } else if self.active_class.is_some() && matches!(tool, "http_request" | "http_probe_set") {
+            self.active_actions += 1;
+            if novel {
+                self.active_no_evidence = 0;
+            } else {
+                self.active_no_evidence += 1;
+            }
+            if self.active_actions >= 10 && self.active_no_evidence >= 4 {
+                let class = self.active_class.take().unwrap_or("active");
+                nudge = Some(format!(
+                    "Active hypothesis {class} exhausted its completion budget without new evidence; rotate to the next strongest signal."
+                ));
+            }
         }
-        (novel && envelope.status == Status::Ok, nudge)
+        (novel, nudge)
     }
 }
 
@@ -854,7 +1167,7 @@ fn slim_schema(spec: &rustysec_tools::ToolSpec) -> ToolSchema {
     }
     ToolSchema {
         name: spec.name.to_string(),
-        description: spec.description.chars().take(110).collect(),
+        description: spec.description.chars().take(72).collect(),
         parameters: prune(&spec.parameters),
     }
 }
@@ -1530,8 +1843,8 @@ impl<'a> Agent<'a> {
         let context_cap = if self.config.optimization.phase4_mechanisms() {
             Some(if self.config.engage {
                 // Messages cap; slim schemas counted separately.
-                // Total target <=2,800/step excluding provider extras.
-                self.config.max_context_tokens.unwrap_or(1900).min(1900)
+                // Lean engage context; deterministic surface digest replaces re-reads.
+                self.config.max_context_tokens.unwrap_or(1600).min(1600)
             } else {
                 self.config
                     .max_context_tokens
@@ -1868,20 +2181,33 @@ impl<'a> Agent<'a> {
                     }
                 }
                 let helpers = engage_guard.helpers(&signal, steps);
+                let phase = engage_guard.phase(steps, self.config.max_steps);
                 let mut set: std::collections::HashSet<String> = [
                     "http_request",
                     "http_probe_set",
                     "auth_login",
+                    "auth_register",
                     "hypothesis_record",
                 ]
                 .iter()
                 .map(|x| x.to_string())
                 .collect();
-                if !engage_guard.evidence_budget_exhausted() {
+                if phase == "explore" || !engage_guard.site_mapped {
+                    set.insert("site_map".to_string());
+                }
+                if !engage_guard.evidence_budget_exhausted() && phase != "finish" {
                     set.insert("evidence_slice".to_string());
                 }
-                for h in &helpers {
+                let helper_limit = 3;
+                for h in helpers.iter().take(helper_limit) {
                     set.insert(h.to_string());
+                }
+                if let Some(active) = engage_guard.active_class {
+                    for (_, tool, class) in CLASS_HELPERS {
+                        if *class == active {
+                            set.insert(tool.to_string());
+                        }
+                    }
                 }
                 tool_schemas = self
                     .gate
@@ -1890,8 +2216,8 @@ impl<'a> Agent<'a> {
                     .map(slim_schema)
                     .collect();
                 engage_hint = Some(format!(
-                    "Goal not reached. Suggested helpers: {}. Prefer a class helper/http_probe_set over evidence_slice; record hypothesis; continue until flag/proof or cap.{}",
-                    helpers.join(", "),
+                    "{}{}",
+                    engage_guard.strategy_hint(steps, self.config.max_steps, &helpers),
                     engage_guard.digest_hint()
                 ));
             }
@@ -2222,6 +2548,58 @@ impl<'a> Agent<'a> {
             let mut step_progress = false;
             let mut step_termination: Option<TerminationReason> = None;
 
+            let proposals: Vec<ToolCallProposal> = proposals
+                .into_iter()
+                .map(|mut proposal| {
+                    if self.config.engage
+                        && let Ok(mut v) =
+                            serde_json::from_str::<serde_json::Value>(&proposal.arguments)
+                    {
+                        for _ in 0..3 {
+                            let Some(inner) = v.get("arguments").cloned() else {
+                                break;
+                            };
+                            if inner.is_object() {
+                                v = inner;
+                            } else if let Some(text) = inner.as_str()
+                                && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text)
+                                && parsed.is_object()
+                            {
+                                v = parsed;
+                            } else {
+                                break;
+                            }
+                        }
+                        if let Some(obj) = v.as_object_mut() {
+                            if matches!(
+                                proposal.name.as_str(),
+                                "http_request"
+                                    | "http_probe_set"
+                                    | "site_map"
+                                    | "upload_probe"
+                                    | "lfi_probe"
+                                    | "sqli_probe"
+                                    | "ssti_probe2"
+                                    | "xss_probe"
+                                    | "cmdi_probe"
+                                    | "ssrf_check"
+                                    | "deser_probe"
+                            ) && !obj.contains_key("session")
+                            {
+                                obj.insert("session".into(), serde_json::json!("engage-a"));
+                            }
+                            if proposal.name == "idor_check" {
+                                obj.entry("session_a")
+                                    .or_insert_with(|| serde_json::json!("engage-a"));
+                                obj.entry("session_b")
+                                    .or_insert_with(|| serde_json::json!("engage-b"));
+                            }
+                        }
+                        proposal.arguments = v.to_string();
+                    }
+                    proposal
+                })
+                .collect();
             for proposal in &proposals {
                 if tool_calls >= self.config.max_tool_calls {
                     step_termination = Some(TerminationReason::ToolCallLimit);
@@ -2435,7 +2813,11 @@ impl<'a> Agent<'a> {
                 // Engage gets more room to rotate classes before the
                 // no-progress stop; anti-loop blocks already force
                 // rotation each step.
-                let limit = if self.config.engage { 8 } else { 3 };
+                if self.config.engage && no_progress_steps == 5 {
+                    pending_nudge = Some("No new evidence for 5 steps. Rotate now: record negative hypothesis, choose a different advertised class helper or a different endpoint/parameter/session; do not repeat cached probes or evidence reads.".into());
+                    require_tool_next = true;
+                }
+                let limit = if self.config.engage { 10 } else { 3 };
                 if no_progress_steps >= limit {
                     termination = TerminationReason::NoProgress;
                     break 'outer;
@@ -3923,28 +4305,29 @@ mod tests {
         );
         let mut chars = 0usize;
         let mut present = 0;
+        // Actual per-step advertised set: core + site_map/auth +
+        // top helpers, never the whole catalog at once.
         for name in [
             "http_request",
             "http_probe_set",
             "auth_login",
-            "httpx_probe",
-            "katana_crawl",
-            "ffuf_discover",
+            "auth_register",
+            "site_map",
             "evidence_slice",
             "hypothesis_record",
             "idor_check",
             "upload_probe",
             "lfi_probe",
-            "sqli_probe",
         ] {
             if let Some(spec) = registry.spec(name) {
                 present += 1;
+                let slim = slim_schema(&spec);
                 chars +=
-                    spec.name.len() + spec.description.len() + spec.parameters.to_string().len();
+                    slim.name.len() + slim.description.len() + slim.parameters.to_string().len();
             }
         }
         let schema_tokens = chars / 4;
-        assert!(present >= 12, "engage tools present: {present}");
+        assert!(present >= 10, "engage tools present: {present}");
         assert!(
             schema_tokens + 600 + 800 <= 2800,
             "schema tokens {schema_tokens} + system/ledger exceeds 2800"
@@ -3976,14 +4359,11 @@ mod tests {
         guard.record("evidence_slice", args, &env, 1);
         // Exact slice repeat blocked.
         assert!(guard.precheck("evidence_slice", args, "k1", 2).is_some());
-        // Second distinct slice of same evidence allowed, third not.
+        // One slice per evidence: digest replaces re-reads.
         let args2 = r#"{"evidence_id":"ev1","start_line":50}"#;
-        assert!(guard.precheck("evidence_slice", args2, "k2", 2).is_none());
-        guard.record("evidence_slice", args2, &env, 2);
-        let args3 = r#"{"evidence_id":"ev1","start_line":90}"#;
-        assert!(guard.precheck("evidence_slice", args3, "k3", 3).is_some());
+        assert!(guard.precheck("evidence_slice", args2, "k2", 2).is_some());
         // Total budget: fill to cap with distinct evidence.
-        for i in 0..8 {
+        for i in 0..3 {
             let a = format!(r#"{{"evidence_id":"evx{i}","start_line":1}}"#);
             guard.record("evidence_slice", &a, &env, 3);
         }
@@ -4011,8 +4391,17 @@ mod tests {
                 .helpers("login sql database", 4)
                 .contains(&"sqli_probe")
         );
-        // Cooldown expires.
-        assert!(guard.precheck("sqli_probe", "{}", "ks", 10).is_none());
+        // Cooldown expires; a changed target may be tested again.
+        assert!(
+            guard
+                .precheck(
+                    "sqli_probe",
+                    r#"{"url_template":"http://127.0.0.1/other?q={PAYLOAD}"}"#,
+                    "ks2",
+                    10
+                )
+                .is_none()
+        );
         // Identical-call repeats blocked after two dedup hits.
         guard.record_repeat("same");
         assert!(guard.precheck("http_request", "{}", "same", 4).is_none());
@@ -4032,6 +4421,30 @@ mod tests {
         let (novel2, _) = guard.record("http_request", "{}", &env, 2);
         assert!(!novel2, "same signature is not progress");
         assert!(guard.digest_hint().contains("ev9"));
+    }
+
+    #[test]
+    fn engage_guard_structural_proof_and_idor_signal() {
+        let mut guard = EngageGuard::default();
+        assert!(
+            guard
+                .helpers("object-id /users/42 id=42", 5)
+                .contains(&"idor_check")
+        );
+        let mut env = CompactToolResult::blocked("upload_probe", None, ErrorCode::Validation, "x");
+        env.status = Status::Ok;
+        env.summary = "upload proven=true verdict=proven".into();
+        env.data =
+            serde_json::json!({"proven":true,"verdict":"proven","next_action":"fetch proof"});
+        let (progress, nudge) = guard.record("upload_probe", "{}", &env, 5);
+        assert!(progress);
+        assert!(nudge.unwrap().contains("Stay on this hypothesis"));
+        assert_eq!(guard.active_class, Some("upload"));
+        assert!(
+            guard
+                .strategy_hint(30, 80, &["upload_probe"])
+                .contains("Phase=exploit")
+        );
     }
 
     #[tokio::test]

@@ -17,7 +17,8 @@ rustysec engage --scope scope.toml --lab-preapprove \
   by code. Every action is audited. Bug bounty mode keeps
   approve-each for intrusive actions.
 - No raw LLM shell. The model proposes typed tools only:
-  `http_request`, `http_probe_set`, `auth_login`, per-class proof
+  `site_map`, `http_request`, `http_probe_set`, `auth_register`,
+  `auth_login`, per-class proof
   helpers (IDOR, upload, LFI, SQLi, SSTI, JWT, XSS, deserialization,
   crypto, smuggling, SSRF, command injection), optional operator
   browser DOM, and `hypothesis_record`.
@@ -30,7 +31,15 @@ rustysec engage --scope scope.toml --lab-preapprove \
 
 ## Planner and ledger
 
-Observe → hypothesize → probe → verify → ledger update. The
+Explore → exploit → finish, with step allocation enforced in Rust:
+deterministic `site_map` surface extraction (links/forms/params/signals)
+first, own-account `auth_register` when an auth wall is present, then one
+active hypothesis completed from structural helper verdicts
+(proven/differential/no-differential) before rotation. Evidence re-reads
+are tightly capped because surface/verdict digests ride in context.
+Progress counts new endpoints/forms/params/auth-state/proof features,
+not response novelty alone. Observe → hypothesize → probe → verify →
+ledger update. The
 hypothesis ledger persists in SQLite (migration 0012) with request
 dedupe hashes and proof bindings; the model receives a compact ledger
 summary instead of raw transcript. Identical requests are deduped,
@@ -39,8 +48,9 @@ rotation is forced after repeated probes without progress.
 
 ## Budgets
 
-Context per step is capped at 2,800 tokens in engage mode with a
-slim dynamic tool set. Token, wall-clock, and request caps come from
+Context per step is capped at 1,600 message tokens in engage mode
+with a slim phase-scoped dynamic tool set; engage allows at least
+80 steps while token/wall budgets remain hard caps. Token, wall-clock, and request caps come from
 the normal budget flags (`--budget-tokens`); pricing in
 `models.pricing` makes cost accounting measurable. ffuf first pass is
 capped at 500 requests.

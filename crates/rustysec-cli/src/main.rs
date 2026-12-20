@@ -5730,7 +5730,7 @@ fn run_agent_task(
         cheap_tier: Tier::Cheap,
         routing_reason: ctx.routing_reason.clone(),
         max_steps: if ctx.options.engage {
-            cfg.agent.max_steps_per_task.max(40)
+            cfg.agent.max_steps_per_task.max(80)
         } else {
             cfg.agent.max_steps_per_task
         },

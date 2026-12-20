@@ -67,12 +67,12 @@ pub fn header_support(tool: &str) -> HeaderSupport {
     use HeaderSupport::*;
     match tool {
         // Native typed HTTP (http_tools::do_http / deep_recon::typed_fetch).
-        "http_request" | "http_probe_set" | "auth_login" | "sqli_probe" | "ssti_probe2"
-        | "lfi_probe" | "xss_probe" | "cmdi_probe" | "ssrf_check" | "deser_probe"
-        | "idor_check" | "upload_probe" | "jwt_probe" | "smuggling_check" | "js_analyze"
-        | "param_discover" | "ssrf_probe" | "ssti_probe" | "idor_probe" | "race_probe"
-        | "cache_probe" | "smuggling_probe" | "timing_probe" | "bypass_probe"
-        | "reflection_triage" => Native,
+        "http_request" | "http_probe_set" | "auth_login" | "site_map" | "auth_register"
+        | "sqli_probe" | "ssti_probe2" | "lfi_probe" | "xss_probe" | "cmdi_probe"
+        | "ssrf_check" | "deser_probe" | "idor_check" | "upload_probe" | "jwt_probe"
+        | "smuggling_check" | "js_analyze" | "param_discover" | "ssrf_probe" | "ssti_probe"
+        | "idor_probe" | "race_probe" | "cache_probe" | "smuggling_probe" | "timing_probe"
+        | "bypass_probe" | "reflection_triage" => Native,
         // Existing 0600 header-file channel (DX-13).
         "httpx_probe" | "nuclei_scan" | "katana_crawl" | "wafw00f_fingerprint" => HeaderFile,
         // Existing argv header channel (DX-13, disclosed).
