@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo.png" alt="RustySec — AI Cybersecurity Agent" width="320">
+  <img src="assets/logo.png" alt="RustySec — AI Cybersecurity Agent" width="160">
 </p>
 
 # RustySec
