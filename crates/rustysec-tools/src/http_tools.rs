@@ -1315,19 +1315,43 @@ fn execute_login(ctx: &ToolContext, a: &LoginArgs) -> ToolOutcome {
         token_from_auth: false,
         verification: None,
     };
-    // Form login first (classic apps), preserving extra fields
-    // such as CSRF tokens supplied by the operator.
+    // Form login first (classic apps): GET the login page so
+    // hidden CSRF/user_token and submit fields are preserved,
+    // then POST the discovered form. Fall back to the named
+    // fields when no password form is present.
+    let mut login_target = a.url.clone();
     let mut form = a.extra_form.clone();
+    if let Ok((page, final_url, _)) = do_http(
+        ctx,
+        &http_args("GET", a.url.clone(), Some(a.session.clone())),
+    ) {
+        let text = String::from_utf8_lossy(&page.body);
+        if let Some(discovered) = parse_forms(&text)
+            .into_iter()
+            .find(|f| f.fields.iter().any(|x| x.kind == "password"))
+        {
+            let mut filled = fill_form(&discovered, &identity);
+            filled.extend(a.extra_form.clone());
+            form = filled;
+            if !discovered.action.is_empty()
+                && let Some(action) = absolutize(&final_url, &discovered.action)
+            {
+                login_target = action;
+            } else {
+                login_target = final_url;
+            }
+        }
+    }
     form.insert(a.username_field.clone(), user.clone());
     form.insert(a.password_field.clone(), pass.clone());
-    let mut args = http_args("POST", a.url.clone(), Some(a.session.clone()));
+    let mut args = http_args("POST", login_target.clone(), Some(a.session.clone()));
     args.form = Some(form);
-    if let Some(res) = flow.post("form-login", &a.url, "form", args, &identity)
+    if let Some(res) = flow.post("form-login", &login_target, "form", args, &identity)
         && res.successish
     {
-        flow.login_url = a.url.clone();
+        flow.login_url = login_target.clone();
         flow.method = "form-login".into();
-        flow.maybe_verify(&a.url, &identity, &res);
+        flow.maybe_verify(&login_target, &identity, &res);
     }
     // JSON login fallback for SPA/API endpoints: the named
     // fields as JSON keys first, then email/username shapes.
