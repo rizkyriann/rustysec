@@ -57,11 +57,12 @@ jobs:
       - name: Surface test failures
         if: failure()
         run: |
-          grep -E 'FAILED|panicked at' -A 8 \
-            "$RUNNER_TEMP/cargo-test.log" | head -80 | while IFS= read -r line; do
-            esc=$(printf '%s' "$line" | sed 's/%/%25/g')
-            echo "::error::$esc"
-          done
+          # One multiline annotation: GitHub caps annotations at
+          # 10 per step, so per-line errors would be truncated.
+          grep -E 'panicked at' -A 6 "$RUNNER_TEMP/cargo-test.log" \
+            | head -70 | sed 's/%/%25/g' | paste -sd'|' - \
+            | sed 's/|/%0A/g' | cut -c1-8000 \
+            | sed 's/^/::error::/'
 
   msrv:
     # Matches the workspace rust-version. The locked rusqlite 0.43
