@@ -1576,6 +1576,9 @@ pub fn execute_plan(
         while Instant::now() < deadline {
             match listener.accept() {
                 Ok((mut stream, _peer)) => {
+                    // BSD/macOS accept inherits O_NONBLOCK from the
+                    // listener; the callback read must block (2s cap).
+                    let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                     let mut buf = [0u8; 4096];
                     let read = stream.read(&mut buf).unwrap_or(0);

@@ -1443,6 +1443,11 @@ fn parse_request_head(
 }
 
 fn handle_connection(shared: Arc<Shared>, stream: TcpStream) {
+    // The listener is nonblocking for stop polling; on BSD/macOS
+    // accept() inherits O_NONBLOCK (Linux does not), which would
+    // make every handshake/read that must wait fail with EAGAIN.
+    // Connection handling is blocking-with-timeouts by design.
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(shared.config.io_timeout));
     let _ = stream.set_write_timeout(Some(shared.config.io_timeout));
     let _ = stream.set_nodelay(true);
