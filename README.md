@@ -6,7 +6,7 @@
   <a href="https://github.com/rizkyriann/rustysec/actions/workflows/ci.yml"><img src="https://github.com/rizkyriann/rustysec/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="License: MIT OR Apache-2.0"></a>
   <img src="https://img.shields.io/badge/Rust-1.89%2B-orange.svg" alt="Rust 1.89+">
-  <img src="https://img.shields.io/badge/platform-Linux-lightgrey.svg" alt="Platform: Linux">
+  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey.svg" alt="Platform: Linux | macOS">
 </p>
 
 # RustySec
@@ -139,9 +139,12 @@ autonomous pentester, and these results should be read that way.
 
 ## Install
 
-Requirements: **Linux** (headless/low-resource fine; no GPU, no local LLM,
-no daemon) and **Rust stable ≥ 1.89** to build from source (the locked
-`rusqlite` 0.43 sets this floor). No downloadable release package yet.
+Requirements: **Linux or macOS** (headless/low-resource fine; no GPU, no
+local LLM, no daemon) and **Rust stable ≥ 1.89** to build from source (the
+locked `rusqlite` 0.43 sets this floor). CI builds and tests on both
+(Ubuntu + macOS arm64); Linux is the primary target, and some external-tool
+install hints and privileged nmap profiles are Linux-oriented. No
+downloadable release package yet.
 
 ```sh
 git clone https://github.com/rizkyriann/rustysec.git
@@ -156,7 +159,8 @@ chat/TUI/scan/audit run — no manual copy step. Existing files are
 never overwritten, so your edits there always win (delete a file to
 get the current embedded default back on the next run).
 `cargo install` puts the binary in `~/.cargo/bin`; if `rustysec` is not
-found, add `export PATH="$HOME/.cargo/bin:$PATH"` to `~/.bashrc` and open
+found, add `export PATH="$HOME/.cargo/bin:$PATH"` to your shell rc
+(`~/.bashrc` on Linux, `~/.zshrc` on macOS) and open
 a new terminal. Update later with `git pull` + the same install command.
 
 Optional external pentest tools (Debian/Ubuntu/Kali, sudo,
