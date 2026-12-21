@@ -3327,7 +3327,7 @@ mod tests {
             ("nuclei_scan", "nuclei", "3.3.0"),
         ] {
             let body = format!(
-                "prev=\"\"; for a in \"$@\"; do if [ \"$prev\" = \"-H\" ]; then stat -c '%a' \"$a\" >> \"{}/argv.log\"; grep -c '^Cookie:' \"$a\" >> \"{}/argv.log\"; fi; prev=\"$a\"; done; echo '{{\"url\":\"https://www.example.com\",\"host\":\"www.example.com\",\"status_code\":302,\"location\":\"/login.php\",\"title\":\"Login PHPSESSID=synthetic-session-value-0001\",\"template-id\":\"t\",\"info\":{{\"severity\":\"info\",\"name\":\"x\"}},\"matched-at\":\"https://www.example.com\",\"host\":\"https://www.example.com\"}}'",
+                "prev=\"\"; for a in \"$@\"; do if [ \"$prev\" = \"-H\" ]; then (stat -c '%a' \"$a\" 2>/dev/null || stat -f '%Lp' \"$a\") >> \"{}/argv.log\"; grep -c '^Cookie:' \"$a\" >> \"{}/argv.log\"; fi; prev=\"$a\"; done; echo '{{\"url\":\"https://www.example.com\",\"host\":\"www.example.com\",\"status_code\":302,\"location\":\"/login.php\",\"title\":\"Login PHPSESSID=synthetic-session-value-0001\",\"template-id\":\"t\",\"info\":{{\"severity\":\"info\",\"name\":\"x\"}},\"matched-at\":\"https://www.example.com\",\"host\":\"https://www.example.com\"}}'",
                 dir.path().display(),
                 dir.path().display()
             );

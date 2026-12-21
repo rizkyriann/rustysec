@@ -108,7 +108,17 @@ pub fn resolve_confined(roots: &[PathBuf], requested: &str) -> Result<PathBuf, S
     for part in tail.iter().rev() {
         resolved.push(part);
     }
-    if roots.iter().any(|root| is_under(&resolved, root)) {
+    // Compare canonical-to-canonical: `resolved` is canonical, so a
+    // root reached through a symlink (macOS /var -> /private/var is
+    // the everyday case) must be canonicalized too, or every path
+    // under it falsely "resolves outside". Callers are expected to
+    // pass canonicalize_roots output, but not all do (hunt roots),
+    // and confinement must not depend on that courtesy.
+    let canon_roots: Vec<PathBuf> = roots
+        .iter()
+        .map(|root| std::fs::canonicalize(root).unwrap_or_else(|_| root.clone()))
+        .collect();
+    if canon_roots.iter().any(|root| is_under(&resolved, root)) {
         Ok(resolved)
     } else {
         Err(format!(
@@ -922,6 +932,15 @@ rate_limit_per_target_per_minute = 30
             assert!(resolve_confined(&roots, "inside-link.txt").is_ok());
             std::os::unix::fs::symlink("/etc", root.join("etc-link")).unwrap();
             assert!(resolve_confined(&roots, "etc-link/passwd").is_err());
+            // Regression (macOS CI): a root passed through a symlink
+            // alias (/var -> /private/var) without canonicalize_roots
+            // must still confine correctly, not reject everything.
+            let alias = dir.path().join("root-alias");
+            std::os::unix::fs::symlink(&root, &alias).unwrap();
+            let raw_roots = vec![alias];
+            assert!(resolve_confined(&raw_roots, ".").is_ok());
+            assert!(resolve_confined(&raw_roots, "sub/file.txt").is_ok());
+            assert!(resolve_confined(&raw_roots, "../outside.txt").is_err());
         }
     }
 }

@@ -1830,7 +1830,7 @@ mod tests {
         let katana_fixture =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/katana/endpoints.jsonl");
         let body = format!(
-            "prev=\"\"; for a in \"$@\"; do if [ \"$prev\" = \"-H\" ]; then stat -c '%a' \"$a\" >> \"{}/argv.log\"; grep -c '^Cookie:' \"$a\" >> \"{}/argv.log\"; fi; prev=\"$a\"; done; cat \"{}\"",
+            "prev=\"\"; for a in \"$@\"; do if [ \"$prev\" = \"-H\" ]; then (stat -c '%a' \"$a\" 2>/dev/null || stat -f '%Lp' \"$a\") >> \"{}/argv.log\"; grep -c '^Cookie:' \"$a\" >> \"{}/argv.log\"; fi; prev=\"$a\"; done; cat \"{}\"",
             dir.path().display(),
             dir.path().display(),
             katana_fixture.display()
