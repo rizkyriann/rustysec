@@ -42,7 +42,8 @@ is the short version; AGENTS.md wins where they differ.
 
 ## Development setup
 
-Requirements: Linux and Rust stable ≥ 1.89 (the locked
+Requirements: Linux or macOS (CI tests Ubuntu + macOS arm64;
+Linux is the primary target) and Rust stable ≥ 1.89 (the locked
 `rusqlite` 0.43 sets this floor). No GPU, local LLM, database
 server, or Docker needed; SQLite is embedded.
 
