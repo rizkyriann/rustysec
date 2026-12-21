@@ -4343,9 +4343,14 @@ fn bb_wave_b_manual_intent_slices_timers_phase() {
     )
     .unwrap();
     let cfg = home.join("config.toml");
+    // Hermetic: built-in network adapters (cert_mining queries
+    // crt.sh) must not run here — whether crt.sh answers decides
+    // recon vs map, which made this test flaky by network
+    // (issue #1). External adapters are already missing via the
+    // hermetic PATH in run().
     std::fs::write(
         &cfg,
-        "[provider]\nbase_url=\"https://provider.invalid/v1\"\n[models]\ncheap=\"mock-cheap\"\nstandard=\"mock-standard\"\nstrong=\"mock-strong\"\n[agent]\nmode=\"lab\"\nautonomy=\"assisted\"\n",
+        "[provider]\nbase_url=\"https://provider.invalid/v1\"\n[models]\ncheap=\"mock-cheap\"\nstandard=\"mock-standard\"\nstrong=\"mock-strong\"\n[agent]\nmode=\"lab\"\nautonomy=\"assisted\"\n[tools]\ndisabled_tools=[\"archive_urls\",\"cert_mining\",\"dns_resolve\",\"js_analyze\",\"param_discover\"]\n",
     )
     .unwrap();
     // Compat skills fixture: bb-methodology (authority) + hunt-xss.
@@ -4422,8 +4427,12 @@ fn bb_wave_b_manual_intent_slices_timers_phase() {
             .contains("lab")
     );
 
-    // Seed graph via a short hunt (no tools available: plan seeds
-    // scope assets, then no valid intents / interest pause stops).
+    // Seed graph via a short hunt (no tools available: external
+    // adapters missing via hermetic PATH, built-in network
+    // adapters disabled above, so the plan only seeds scope
+    // assets, then stops with no valid intents in recon; with a
+    // working cert_mining the new surface would move it to map,
+    // which is correct product behavior but not this fixture).
     let out = run_args(&[
         "--json",
         "hunt",
@@ -4453,6 +4462,8 @@ fn bb_wave_b_manual_intent_slices_timers_phase() {
         serde_json::from_str(text[text.rfind("\n{\n").map(|i| i + 1).unwrap_or(0)..].trim())
             .unwrap();
     assert_eq!(summary["phase"], "recon", "{summary}");
+    assert_eq!(summary["stop_reason"], "no_valid_intents", "{summary}");
+    assert_eq!(summary["stats"]["intents_executed"], 0, "{summary}");
     assert!(
         summary["methodology"]["phase_transitions"]
             .as_array()
