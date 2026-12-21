@@ -1638,7 +1638,7 @@ fn handle_connect(
         Err(_) => return,
     };
     let mut tls = rustls::StreamOwned::new(conn, stream);
-    if tls.conn.complete_io(&mut tls.sock).is_err() {
+    if let Err(handshake_err) = tls.conn.complete_io(&mut tls.sock) {
         // Client rejected our CA (pinning / CA not trusted by the
         // tool): disclosed as a blocked capture, never downgraded.
         let url = format!("https://{}", authority_display(&host, port, "https"));
@@ -1660,10 +1660,9 @@ fn handle_connect(
             port,
             status: None,
             outcome: "blocked".into(),
-            block_reason: Some(
-                "TLS handshake with client failed (CA not trusted by tool or certificate pinning); disclosed, not downgraded"
-                    .into(),
-            ),
+            block_reason: Some(format!(
+                "TLS handshake with client failed (CA not trusted by tool or certificate pinning); disclosed, not downgraded: {handshake_err}"
+            )),
             request_redacted,
             response_redacted: Vec::new(),
             request_body_bytes: 0,
@@ -2361,7 +2360,20 @@ mod tests {
         )
         .unwrap();
         let mut tls = rustls::StreamOwned::new(conn, stream);
-        tls.conn.complete_io(&mut tls.sock).unwrap();
+        if let Err(e) = tls.conn.complete_io(&mut tls.sock) {
+            // Let the proxy record its block reason before failing,
+            // so a platform-specific handshake failure is diagnosable
+            // from the panic message alone (macOS CI, 2026-12-21).
+            std::thread::sleep(Duration::from_millis(200));
+            let reasons: Vec<Option<String>> = sink
+                .records
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|r| r.block_reason.clone())
+                .collect();
+            panic!("client TLS handshake failed: {e}; proxy records: {reasons:?}");
+        }
         tls.write_all(
             format!("GET /vuln HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\nCookie: PHPSESSID=synthetic-tls-cookie\r\nConnection: close\r\n\r\n")
                 .as_bytes(),
